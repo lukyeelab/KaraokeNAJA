@@ -54,12 +54,16 @@ def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
 
 
 def _supabase_headers() -> dict[str, str]:
-    return {
+    headers = {
         "apikey": config.supabase_service_key,
-        "Authorization": f"Bearer {config.supabase_service_key}",
         "Content-Type": "application/json",
         "Prefer": "return=minimal",
     }
+    # Only legacy JWT service_role keys (eyJ...) should be passed in Authorization: Bearer.
+    # New Supabase opaque sb_secret_ keys authenticate strictly via the `apikey` header.
+    if config.supabase_service_key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {config.supabase_service_key}"
+    return headers
 
 
 def _update_supabase_song(song_id: str, payload: dict) -> None:
