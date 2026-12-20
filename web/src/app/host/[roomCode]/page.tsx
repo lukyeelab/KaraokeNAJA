@@ -10,7 +10,6 @@ import { QueuePanel } from '@/components/QueuePanel';
 import { AddSongDialog } from '@/components/AddSongDialog';
 import { QrShareDialog } from '@/components/QrShareDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
-import { createDemoFourStems } from '@/lib/audio/demo-synth-stems';
 import { StemMixerEngine, type StemMeterSnapshot } from '@/lib/audio/stem-mixer-engine';
 import { karaokeCache, type CacheStats } from '@/lib/cache/indexeddb-cache';
 import { detectTabletWebGpuCapability, type TabletCapabilityReport } from '@/lib/ai/tablet-capability';
@@ -376,42 +375,6 @@ export default function HostStagePage() {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  const handleLoadDemo = async () => {
-    const eng = engineRef.current;
-    if (!eng) return;
-    const ctx = eng.getAudioContext();
-    const demo = createDemoFourStems(ctx);
-    await eng.loadBuffers(demo.buffers);
-    setStageTitle(demo.title);
-    setStageArtist(demo.artist);
-    setStageYoutubeId(null);
-    setStageMode('stem_ai');
-    setStageLyrics(demo.lyrics);
-    setSyncOffsetMs(0);
-    await eng.play();
-    syncEngineSnapshot();
-    showToast('เริ่มเพลงทดสอบ 4 Stems — ลองหมุนลด Vocals / Guitar / Drums และปรับ Pitch ได้เลย!');
-  };
-
-  const handleUploadLocalFile = async (file: File) => {
-    const eng = engineRef.current;
-    if (!eng) return;
-    try {
-      await eng.loadSingleFileAsDemoSplit(file);
-      const cleanName = file.name.replace(/\.[^.]+$/, '');
-      setStageTitle(cleanName);
-      setStageArtist('ไฟล์ในเครื่อง (Local Audio)');
-      setStageYoutubeId(null);
-      setStageMode('stem_ai');
-      setStageLyrics([]);
-      await eng.play();
-      syncEngineSnapshot();
-      showToast(`เปิดไฟล์ "${file.name}" แล้ว (ปรับ Pitch/Tempo ได้สดๆ)`);
-    } catch {
-      showToast('ไม่สามารถถอดรหัสไฟล์เสียงนี้ได้');
-    }
-  };
-
   const handleUpdateSettings = async (patch: Partial<RoomSettings>) => {
     setRoom((prev) =>
       prev ? { ...prev, settings: { ...prev.settings, ...patch } } : prev
@@ -528,8 +491,6 @@ export default function HostStagePage() {
             onSkipNext={() => void handleSkipNext()}
             onAdjustSyncOffset={(delta) => setSyncOffsetMs((prev) => prev + delta)}
             onResetSyncOffset={() => setSyncOffsetMs(0)}
-            onLoadDemo={() => void handleLoadDemo()}
-            onUploadLocalFile={(f) => void handleUploadLocalFile(f)}
           />
 
           <BandBoxMixer

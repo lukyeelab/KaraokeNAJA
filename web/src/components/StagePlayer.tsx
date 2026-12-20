@@ -6,9 +6,7 @@ import {
   Music2,
   Pause,
   Play,
-  Sparkles,
   Tv,
-  Upload,
 } from 'lucide-react';
 import { findActiveLyric } from '@/lib/lrc-parser';
 import type { QueueMode, SyncedLine } from '@/lib/types';
@@ -31,8 +29,6 @@ interface StagePlayerProps {
   onSkipNext: () => void;
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
-  onLoadDemo: () => void;
-  onUploadLocalFile: (file: File) => void;
 }
 
 declare global {
@@ -93,13 +89,10 @@ export function StagePlayer({
   onSkipNext,
   onAdjustSyncOffset,
   onResetSyncOffset,
-  onLoadDemo,
-  onUploadLocalFile,
 }: StagePlayerProps) {
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const ytReadyRef = useRef(false);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Initialize YouTube IFrame Player when a YouTube videoId is active
   useEffect(() => {
@@ -219,7 +212,7 @@ export function StagePlayer({
             <p className="mt-1 max-w-md text-xs text-slate-400">
               {hasAudioLoaded
                 ? artist || 'กำลังใช้เสียง 4 แทร็กแบบ Real-time'
-                : 'กดปุ่ม "ทดสอบเพลง 4 Stems ทันที" ด้านล่าง หรือเพิ่มลิงก์ YouTube / อัปโหลดไฟล์เสียงเข้าคิวได้เลย'}
+                : 'กดปุ่ม "+ เพิ่มเพลงเข้าคิว" ด้านบนแผงคิวทางขวา หรือให้เพื่อนสแกน QR เพื่อเริ่มร้องได้เลย'}
             </p>
           </div>
         )}
@@ -363,35 +356,6 @@ export function StagePlayer({
               <FastForward className="h-4 w-4" />
               ข้ามไปเพลงถัดไป
             </button>
-
-            <button
-              type="button"
-              onClick={onLoadDemo}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              ทดสอบเพลง 4 Stems ทันที
-            </button>
-
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/10"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              เปิดไฟล์เพลงในเครื่อง
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="audio/*"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) onUploadLocalFile(f);
-                e.target.value = '';
-              }}
-            />
           </div>
 
           {/* Live Lyrics Sync Offset Controls */}

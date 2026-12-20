@@ -65,6 +65,25 @@ export function QueuePanel({
 }: QueuePanelProps) {
   return (
     <aside className="flex h-full flex-col rounded-2xl border border-white/10 bg-[#131722]/95 p-4 shadow-2xl">
+      {/* Prominent Full-Width Add Song CTA right above the Queue */}
+      <button
+        type="button"
+        onClick={onAddSongClick}
+        className="mb-4 flex w-full items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-[#ff5a1f] to-[#ff7a2f] px-4 py-3.5 text-white shadow-lg shadow-[#ff5a1f]/35 ring-1 ring-white/20 transition hover:brightness-110 active:scale-[0.99]"
+      >
+        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-black/20">
+          <Plus className="h-5 w-5 stroke-[2.5]" />
+        </span>
+        <span className="text-left">
+          <span className="block font-display text-base font-bold leading-tight">
+            เพิ่มเพลงเข้าคิว
+          </span>
+          <span className="block text-[11px] font-medium text-white/90">
+            วางลิงก์ YouTube • ค้นหาเพลง • เลือกโหมดคาราโอเกะ
+          </span>
+        </span>
+      </button>
+
       <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
         <div className="flex items-center gap-2">
           <ListMusic className="h-5 w-5 text-[#ff7a2f]" />
@@ -77,15 +96,6 @@ export function QueuePanel({
             </p>
           </div>
         </div>
-
-        <button
-          type="button"
-          onClick={onAddSongClick}
-          className="inline-flex items-center gap-1 rounded-xl bg-[#ff5a1f] px-3 py-1.5 text-xs font-bold text-white shadow hover:bg-[#ff6d38]"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          เพิ่มเพลง
-        </button>
       </div>
 
       {/* Currently Playing Card */}
