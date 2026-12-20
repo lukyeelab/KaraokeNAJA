@@ -98,6 +98,7 @@ export default function HostStagePage() {
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [activeVoiceId, setActiveVoiceId] = useState<string | null>(null);
   const [isSwappingVoice, setIsSwappingVoice] = useState(false);
+  const [localhostUpgradeUrl, setLocalhostUpgradeUrl] = useState<string | null>(null);
   const [workerStatus, setWorkerStatus] = useState<WorkerHealthStatus | null>(null);
   const [tabletCapability, setTabletCapability] = useState<TabletCapabilityReport | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStats>({ songCount: 0, totalBytes: 0, entries: [] });
@@ -146,11 +147,20 @@ export default function HostStagePage() {
     setLockDrumsPitch(st.lockDrumsPitch);
   }, []);
 
-  // Initialize room & host token (auto-creates room in local dev if visited directly)
+  // Initialize room & host token (supports #ht=<token> handoff from LAN IP -> localhost, auto-creates room if missing)
   useEffect(() => {
     let active = true;
     const init = async () => {
-      const storedToken = localStorage.getItem(`bandbox_host_token_${roomCode}`) || '';
+      let storedToken = localStorage.getItem(`bandbox_host_token_${roomCode}`) || '';
+      if (typeof window !== 'undefined' && window.location.hash.length > 1) {
+        const hashParams = new URLSearchParams(window.location.hash.slice(1));
+        const hashToken = hashParams.get('ht');
+        if (hashToken) {
+          storedToken = hashToken;
+          localStorage.setItem(`bandbox_host_token_${roomCode}`, hashToken);
+          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        }
+      }
       const checkRes = await fetch(`/api/rooms?code=${encodeURIComponent(roomCode)}`);
       if (!checkRes.ok) {
         const createRes = await fetch('/api/rooms', {
@@ -178,6 +188,19 @@ export default function HostStagePage() {
       active = false;
     };
   }, [roomCode, refreshCacheStats, refreshWorkerStatus]);
+
+  // Offer 1-click upgrade from plain HTTP LAN IP -> http://localhost:3000 (unlocks Mic + AudioWorklet while keeping hostToken)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const host = window.location.hostname;
+    if (!window.isSecureContext && host !== 'localhost' && host !== '127.0.0.1') {
+      const port = window.location.port || '3000';
+      const hash = hostToken ? `#ht=${encodeURIComponent(hostToken)}` : '';
+      setLocalhostUpgradeUrl(`http://localhost:${port}${window.location.pathname}${hash}`);
+    } else {
+      setLocalhostUpgradeUrl(null);
+    }
+  }, [hostToken]);
 
   const fetchHostQueue = useCallback(async () => {
     try {
@@ -974,6 +997,7 @@ export default function HostStagePage() {
             onSelectVoice={(vid) => void handleSelectVoice(vid)}
             onOpenVoiceStudio={() => setVoiceOpen(true)}
             onExportFullCover={handleExportFullCover}
+            localhostUpgradeUrl={localhostUpgradeUrl}
           />
         </div>
 
@@ -1062,6 +1086,7 @@ export default function HostStagePage() {
         onExportFullCover={handleExportFullCover}
         onRefreshRoom={() => void fetchHostQueue()}
         onToast={showToast}
+        localhostUpgradeUrl={localhostUpgradeUrl}
         onClose={() => setVoiceOpen(false)}
       />
     </div>

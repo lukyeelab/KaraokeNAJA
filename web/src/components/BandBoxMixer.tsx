@@ -66,6 +66,7 @@ interface BandBoxMixerProps {
   onSelectVoice?: (voiceId: string | null) => void;
   onOpenVoiceStudio?: () => void;
   onExportFullCover?: (voiceId: string, outFormat: 'mp3' | 'flac') => void;
+  localhostUpgradeUrl?: string | null;
 }
 
 const STEM_UI: Record<
@@ -124,6 +125,7 @@ export function BandBoxMixer({
   onSelectVoice,
   onOpenVoiceStudio,
   onExportFullCover,
+  localhostUpgradeUrl,
 }: BandBoxMixerProps) {
   const anySolo = STEM_NAMES.some((s) => solo[s]);
   const formatMeta = AUDIO_FORMAT_META[audioFormat];
@@ -199,11 +201,19 @@ export function BandBoxMixer({
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                 4-CH STEM AI พร้อมใช้งาน — ปรับเสียง Vocals / Guitar / Drums / Others ได้ทันที!
               </span>
-              {engineBackend === 'web-audio-fallback' && (
-                <span className="text-[11px] text-amber-200/90">
-                  โหมด WebAudio (เปิดผ่าน localhost หรือ HTTPS เพื่อปรับคีย์แยกความเร็ว)
-                </span>
-              )}
+              {engineBackend === 'web-audio-fallback' &&
+                (localhostUpgradeUrl ? (
+                  <a
+                    href={localhostUpgradeUrl}
+                    className="rounded-lg bg-amber-400/20 px-2.5 py-1 text-[11px] font-bold text-amber-200 underline hover:bg-amber-400/30"
+                  >
+                    สลับไป localhost เพื่อปรับคีย์แยกความเร็ว &amp; อัดไมค์ →
+                  </a>
+                ) : (
+                  <span className="text-[11px] text-amber-200/90">
+                    โหมด WebAudio (เปิดผ่าน localhost หรือ HTTPS เพื่อปรับคีย์แยกความเร็ว)
+                  </span>
+                ))}
             </div>
             {driveUploadWarning && (
               <div className="flex items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-200">

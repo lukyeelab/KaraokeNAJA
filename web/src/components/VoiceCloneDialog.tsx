@@ -27,6 +27,7 @@ interface VoiceCloneDialogProps {
   onExportFullCover: (voiceId: string, outFormat: 'mp3' | 'flac') => void;
   onRefreshRoom: () => void;
   onToast: (msg: string) => void;
+  localhostUpgradeUrl?: string | null;
   onClose: () => void;
 }
 
@@ -42,6 +43,7 @@ export function VoiceCloneDialog({
   onExportFullCover,
   onRefreshRoom,
   onToast,
+  localhostUpgradeUrl,
   onClose,
 }: VoiceCloneDialogProps) {
   const titleId = useId();
@@ -851,33 +853,54 @@ export function VoiceCloneDialog({
                 />
               </label>
 
-              <button
-                type="button"
-                onClick={() => void handleStartStopRecording()}
-                className={`flex flex-col items-center justify-center rounded-2xl border p-5 text-center transition ${
-                  isRecording
-                    ? 'border-rose-400 bg-rose-500/20 text-rose-100 animate-pulse'
-                    : 'border-white/20 bg-white/5 text-slate-200 hover:bg-white/10'
-                }`}
-              >
-                {isRecording ? (
-                  <>
-                    <Square className="mb-2 h-6 w-6 text-rose-400" />
-                    <span className="text-xs font-bold">
-                      กำลังอัดเสียง ({Math.floor(recordSeconds / 60)}:
-                      {String(recordSeconds % 60).padStart(2, '0')}) — กดเพื่อหยุด
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="mb-2 h-6 w-6 text-cyan-300" />
-                    <span className="text-xs font-bold">อัดเสียงสดจากไมโครโฟน</span>
-                    <span className="mt-1 text-[11px] text-slate-400">
-                      (ใช้ได้บน localhost หรือ HTTPS)
-                    </span>
-                  </>
-                )}
-              </button>
+              {localhostUpgradeUrl ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-amber-400/40 bg-amber-500/10 p-4 text-center">
+                  <Mic className="mb-1.5 h-6 w-6 text-amber-300" />
+                  <p className="text-xs font-bold text-amber-100">
+                    Chrome บล็อกไมค์บนลิงก์ LAN HTTP
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-300">
+                    ถ้าเปิดบนคอมเครื่องนี้ กดปุ่มด้านล่างเพื่อสลับไป localhost (สิทธิ์ห้องเดิมยังอยู่ครบ + ปลดล็อกไมค์และ Pitch เต็มระบบ!)
+                  </p>
+                  <a
+                    href={localhostUpgradeUrl}
+                    className="mt-2.5 inline-flex items-center gap-1 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 shadow hover:bg-amber-300"
+                  >
+                    สลับเปิดบน localhost:3000 เพื่ออัดไมค์ทันที →
+                  </a>
+                  <p className="mt-1.5 text-[10px] text-slate-400">
+                    (หรืออัดด้วยแอปบันทึกเสียงในเครื่องแล้วกดอัปโหลดฝั่งซ้ายได้เลย)
+                  </p>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleStartStopRecording()}
+                  className={`flex flex-col items-center justify-center rounded-2xl border p-5 text-center transition ${
+                    isRecording
+                      ? 'border-rose-400 bg-rose-500/20 text-rose-100 animate-pulse'
+                      : 'border-white/20 bg-white/5 text-slate-200 hover:bg-white/10'
+                  }`}
+                >
+                  {isRecording ? (
+                    <>
+                      <Square className="mb-2 h-6 w-6 text-rose-400" />
+                      <span className="text-xs font-bold">
+                        กำลังอัดเสียง ({Math.floor(recordSeconds / 60)}:
+                        {String(recordSeconds % 60).padStart(2, '0')}) — กดเพื่อหยุด
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="mb-2 h-6 w-6 text-cyan-300" />
+                      <span className="text-xs font-bold">อัดเสียงสดจากไมโครโฟน</span>
+                      <span className="mt-1 text-[11px] text-slate-400">
+                        พร้อมใช้งาน (กดเพื่อเริ่มอัดได้เลย)
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
 
             {trainFiles.length > 0 && (
