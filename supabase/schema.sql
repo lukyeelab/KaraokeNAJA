@@ -39,7 +39,7 @@ create table if not exists public.rooms (
   host_secret_hash text not null,
   settings jsonb not null default '{
     "audioFormat": "flac",
-    "replaceExistingFormat": true,
+    "replaceExistingFormat": false,
     "allowGuestReorder": false,
     "allowTabletWebGpu": true,
     "maxGuestQueuePerUser": 10,
@@ -205,6 +205,17 @@ grant all privileges on all sequences in schema public to service_role;
 grant execute on function public.claim_next_job(text, boolean) to service_role;
 grant select on public.songs_cache, public.rooms, public.queue_items to anon, authenticated;
 
--- Enable Realtime ONLY on queue_items and songs_cache (Host tablet subscribes; Guests use Edge-cached API)
-alter publication supabase_realtime add table public.queue_items;
-alter publication supabase_realtime add table public.songs_cache;
+-- Enable Realtime ONLY on queue_items and songs_cache (idempotent so re-running schema.sql never throws 42710)
+do $$
+begin
+  alter publication supabase_realtime add table public.queue_items;
+exception
+  when duplicate_object then null;
+end $$;
+
+do $$
+begin
+  alter publication supabase_realtime add table public.songs_cache;
+exception
+  when duplicate_object then null;
+end $$;

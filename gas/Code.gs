@@ -1,11 +1,12 @@
 /**
  * BandBox Web Karaoke — Google Drive 5TB Gateway (Google Apps Script)
  *
- * Security & Architecture:
+ * Security & Folder Structure:
  * - Uses ONLY `https://www.googleapis.com/auth/drive.file` scope (cannot see personal files outside this app).
- * - Never streams large audio binaries through Apps Script (bypasses the 50MB payload & 6-min execution limits).
+ * - Organizes 1 folder per song under `KaraokeApp-Cache/` (e.g. `ถ้าเธอรักฉันจริง - Three Man Down [yt_JBAuRoIRAs8]/`)
+ *   containing all 4 tracks (`vocals.flac`, `guitar.flac`, `drums.flac`, `others.flac`) plus any additional formats
+ *   (`vocals.opus`, `vocals.wav`, etc.) side-by-side WITHOUT deleting previous formats!
  * - Initializes Google Drive Resumable Upload sessions so Worker/Tablet PUTs 256KiB-aligned chunks DIRECTLY to Drive.
- * - Supports `replaceExisting: true` to trash old stem files when switching audio format (FLAC / Opus / WAV).
  * - Issues short-lived `drive.file` tokens ONLY to authenticated Host API requests for direct download into IndexedDB.
  */
 
@@ -72,16 +73,15 @@ function handlePing() {
 }
 
 /**
- * Initializes a Google Drive Resumable Upload Session URI.
- * Client/Worker then PUTs 256KiB-aligned chunks (e.g., 8 MiB) directly to `sessionUrl`.
+ * Initializes a Google Drive Resumable Upload Session URI inside the song's dedicated 1-song folder.
+ * Keeps existing formats intact (only deduplicates exact same filename such as vocals.flac -> vocals.flac).
  */
 function handleInitResumableUpload(body) {
-  const canonicalKey = sanitizeName(body.canonicalKey || 'unknown-song');
-  const fileName = sanitizeName(body.fileName || 'stem.flac');
-  const stemPrefix = body.stemName ? sanitizeName(body.stemName) + '.' : null;
+  const canonicalKey = sanitizeKey(body.canonicalKey || 'unknown-song');
+  const folderDisplayName = buildSongFolderName(body.songFolderLabel, canonicalKey);
+  const fileName = sanitizeFileName(body.fileName || 'stem.flac');
   const mimeType = String(body.mimeType || 'audio/flac');
   const fileSize = Number(body.fileSize || 0);
-  const replaceExisting = Boolean(body.replaceExisting);
   const origin = body.origin ? String(body.origin) : null;
 
   if (!fileSize || fileSize <= 0) {
@@ -90,18 +90,15 @@ function handleInitResumableUpload(body) {
 
   const token = ScriptApp.getOAuthToken();
   const rootFolderId = ensureFolder(ROOT_FOLDER_NAME, null, token);
-  const songFolderId = ensureFolder(canonicalKey, rootFolderId, token);
+  const songFolderId = ensureSongFolder(folderDisplayName, canonicalKey, rootFolderId, token);
 
+  // Deduplicate ONLY exact same filename (never delete other formats like .flac when adding .opus!)
   const trashedFileIds = [];
-  if (replaceExisting && stemPrefix) {
-    const existing = listFilesInFolder(songFolderId, token);
-    for (let i = 0; i < existing.length; i++) {
-      const f = existing[i];
-      if (f.name === fileName || f.name.indexOf(stemPrefix) === 0) {
-        if (trashDriveFile(f.id, token)) {
-          trashedFileIds.push(f.id);
-        }
-      }
+  const existing = listFilesInFolder(songFolderId, token);
+  for (let i = 0; i < existing.length; i++) {
+    const f = existing[i];
+    if (f.name === fileName && trashDriveFile(f.id, token)) {
+      trashedFileIds.push(f.id);
     }
   }
 
@@ -118,7 +115,6 @@ function handleInitResumableUpload(body) {
     'X-Upload-Content-Length': String(fileSize)
   };
 
-  // Passing Origin tells Google Drive to allow browser CORS PUT requests from Vercel
   if (origin) {
     headers['Origin'] = origin;
   }
@@ -142,6 +138,7 @@ function handleInitResumableUpload(body) {
       ok: true,
       sessionUrl: sessionUrl,
       folderId: songFolderId,
+      folderName: folderDisplayName,
       trashedFileIds: trashedFileIds
     });
   }
@@ -153,10 +150,6 @@ function handleInitResumableUpload(body) {
   });
 }
 
-/**
- * Returns a short-lived OAuth token scoped strictly to `drive.file` for the Host Tablet
- * so the Host downloads stems directly from Google Drive API into IndexedDB.
- */
 function handleGetHostToken() {
   const token = ScriptApp.getOAuthToken();
   return jsonResponse({
@@ -182,9 +175,47 @@ function handleDeleteFiles(body) {
   return jsonResponse({ ok: true, deleted: deleted });
 }
 
+/**
+ * Guarantees strictly 1 folder per song by looking up `[canonicalKey]` suffix first,
+ * even if the song's title is edited slightly later.
+ */
+function ensureSongFolder(folderDisplayName, canonicalKey, rootFolderId, token) {
+  const keyTag = '[' + canonicalKey + ']';
+  const escapedTag = keyTag.replace(/'/g, "\\'");
+  const q =
+    "mimeType='application/vnd.google-apps.folder' and '" +
+    rootFolderId +
+    "' in parents and name contains '" +
+    escapedTag +
+    "' and trashed=false";
+
+  const searchUrl =
+    'https://www.googleapis.com/drive/v3/files?q=' +
+    encodeURIComponent(q) +
+    '&fields=files(id,name)&pageSize=1';
+
+  const searchRes = UrlFetchApp.fetch(searchUrl, {
+    method: 'get',
+    headers: { Authorization: 'Bearer ' + token },
+    muteHttpExceptions: true
+  });
+
+  if (searchRes.getResponseCode() === 200) {
+    const parsed = JSON.parse(searchRes.getContentText());
+    if (parsed.files && parsed.files.length > 0) {
+      return parsed.files[0].id;
+    }
+  }
+
+  return ensureFolder(folderDisplayName, rootFolderId, token);
+}
+
 function ensureFolder(folderName, parentId, token) {
   const escaped = folderName.replace(/'/g, "\\'");
-  let q = "mimeType='application/vnd.google-apps.folder' and name='" + escaped + "' and trashed=false";
+  let q =
+    "mimeType='application/vnd.google-apps.folder' and name='" +
+    escaped +
+    "' and trashed=false";
   if (parentId) {
     q += " and '" + parentId + "' in parents";
   }
@@ -265,7 +296,23 @@ function trashDriveFile(fileId, token) {
   return code === 200 || code === 204;
 }
 
-function sanitizeName(value) {
+function buildSongFolderName(label, canonicalKey) {
+  const cleanLabel = String(label || '')
+    .replace(/[\\/:*?"<>|']/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  if (cleanLabel) {
+    return cleanLabel + ' [' + canonicalKey + ']';
+  }
+  return '[' + canonicalKey + ']';
+}
+
+function sanitizeKey(value) {
+  return String(value).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+}
+
+function sanitizeFileName(value) {
   return String(value).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
 }
 

@@ -4,14 +4,21 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import {
   CheckCircle2,
+  ChevronDown,
   ChevronUpCircle,
+  Edit3,
   ListMusic,
   Loader2,
   Plus,
   Radio,
   Search,
   Trash2,
+  User,
 } from 'lucide-react';
+import {
+  getGuestProfile,
+  saveGuestProfile,
+} from '@/lib/cache/guest-profile-idb';
 import type { QueueItem, QueueMode, RoomRecord, SlimQueueSong } from '@/lib/types';
 import type { YouTubeSearchItem } from '@/lib/youtube-search';
 
@@ -30,8 +37,16 @@ export default function GuestJoinPage() {
   const [room, setRoom] = useState<RoomRecord | null>(null);
   const [playing, setPlaying] = useState<QueueItem | null>(null);
   const [queued, setQueued] = useState<QueueItem[]>([]);
-  const [nickname, setNickname] = useState('เพื่อน');
+
+  // IndexedDB Guest Name Profile (asks on first scan, remembers on IndexedDB, allows switching anytime)
+  const [profileReady, setProfileReady] = useState(false);
+  const [nickname, setNickname] = useState('');
+  const [draftNickname, setDraftNickname] = useState('');
+  const [editingName, setEditingName] = useState(false);
+
   const [sourceInput, setSourceInput] = useState('');
+  const [resultLimit, setResultLimit] = useState(8);
+  const [hasMore, setHasMore] = useState(false);
   const [selectedUrl, setSelectedUrl] = useState('');
   const [selectedDurationSec, setSelectedDurationSec] = useState(0);
   const [title, setTitle] = useState('');
@@ -40,11 +55,41 @@ export default function GuestJoinPage() {
   const [playNext, setPlayNext] = useState(false);
 
   const [searching, setSearching] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [cachedMatches, setCachedMatches] = useState<SlimQueueSong[]>([]);
   const [youtubeResults, setYoutubeResults] = useState<YouTubeSearchItem[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Load saved Guest name from IndexedDB on first mount
+  useEffect(() => {
+    let active = true;
+    void getGuestProfile().then((profile) => {
+      if (!active) return;
+      if (profile?.name) {
+        setNickname(profile.name);
+        setDraftNickname(profile.name);
+        setEditingName(false);
+      } else {
+        setEditingName(true);
+      }
+      setProfileReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveNickname = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = draftNickname.trim();
+    if (!cleaned) return;
+    const saved = await saveGuestProfile(cleaned);
+    setNickname(saved.name);
+    setDraftNickname(saved.name);
+    setEditingName(false);
+  };
 
   // Edge-cached queue refresh — automatically pauses when phone screen is off / backgrounded!
   const loadQueue = useCallback(async () => {
@@ -85,29 +130,36 @@ export default function GuestJoinPage() {
     };
   }, [loadQueue]);
 
-  const runSearch = useCallback(async (q: string) => {
+  const runSearch = useCallback(async (q: string, limit = 8, isMore = false) => {
     const trimmed = q.trim();
     if (trimmed.length < 2) {
       setCachedMatches([]);
       setYoutubeResults([]);
+      setHasMore(false);
       return;
     }
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    setSearching(true);
+    if (isMore) setLoadingMore(true);
+    else setSearching(true);
+
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
-        signal: ctrl.signal,
-      });
+      const res = await fetch(
+        `/api/search?q=${encodeURIComponent(trimmed)}&limit=${limit}`,
+        { signal: ctrl.signal }
+      );
       if (!res.ok) return;
       const data = (await res.json()) as {
+        hasMore: boolean;
         youtubeProbe: YouTubeSearchItem | null;
         cached: SlimQueueSong[];
         youtubeResults: YouTubeSearchItem[];
       };
       setCachedMatches(data.cached || []);
       setYoutubeResults(data.youtubeResults || []);
+      setHasMore(Boolean(data.hasMore));
+      setResultLimit(limit);
       if (data.youtubeProbe) {
         setSelectedUrl(data.youtubeProbe.sourceUrl);
         setSelectedDurationSec(data.youtubeProbe.durationSec);
@@ -118,7 +170,10 @@ export default function GuestJoinPage() {
     } catch {
       // ignore aborted or network error
     } finally {
-      if (!ctrl.signal.aborted) setSearching(false);
+      if (!ctrl.signal.aborted) {
+        setSearching(false);
+        setLoadingMore(false);
+      }
     }
   }, []);
 
@@ -126,9 +181,10 @@ export default function GuestJoinPage() {
     if (sourceInput.trim().length < 2) {
       setCachedMatches([]);
       setYoutubeResults([]);
+      setHasMore(false);
       return;
     }
-    const t = setTimeout(() => void runSearch(sourceInput), 450);
+    const t = setTimeout(() => void runSearch(sourceInput, 8, false), 450);
     return () => clearTimeout(t);
   }, [sourceInput, runSearch]);
 
@@ -166,6 +222,7 @@ export default function GuestJoinPage() {
       setArtist('');
       setYoutubeResults([]);
       setCachedMatches([]);
+      setHasMore(false);
       setPlayNext(false);
       setFeedback(
         data.deduplicatedCacheHit
@@ -205,77 +262,139 @@ export default function GuestJoinPage() {
     }
   };
 
+  // First-time QR Scan Name Prompt (remembered in IndexedDB; switchable anytime!)
+  if (profileReady && editingName) {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-4 py-8">
+        <form
+          onSubmit={handleSaveNickname}
+          className="space-y-4 rounded-3xl border border-[#ff5a1f]/40 bg-[#131722] p-6 shadow-2xl"
+        >
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-2 font-display text-sm font-bold text-[#ff8c3a]">
+              <Radio className="h-4 w-4" />
+              ห้อง {roomCode}
+            </span>
+            {nickname && (
+              <button
+                type="button"
+                onClick={() => setEditingName(false)}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                ใช้ชื่อเดิม ({nickname})
+              </button>
+            )}
+          </div>
+
+          <div>
+            <h1 className="font-display text-2xl font-bold text-white">
+              พิมพ์ชื่อของคุณก่อนขอเพลง
+            </h1>
+            <p className="mt-1 text-xs text-slate-400">
+              ระบบจะจำชื่อนี้ไว้ในเครื่อง (IndexedDB) เพื่อให้หน้าจอ Host รู้ว่าใครเป็นคนขอเพลง และสามารถเปลี่ยนชื่อใหม่ได้ทุกเมื่อ
+            </p>
+          </div>
+
+          <div>
+            <label htmlFor="guest-welcome-name" className="mb-1.5 block text-xs font-semibold text-slate-300">
+              ชื่อเล่นของคุณ
+            </label>
+            <input
+              id="guest-welcome-name"
+              type="text"
+              autoFocus
+              required
+              maxLength={28}
+              value={draftNickname}
+              onChange={(e) => setDraftNickname(e.target.value)}
+              placeholder="เช่น ต้น, มายด์, โต๊ะ 2"
+              className="w-full rounded-xl border border-white/15 bg-black/40 px-4 py-3 text-base text-white focus:border-[#ff5a1f] focus:outline-none"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={!draftNickname.trim()}
+            className="w-full rounded-xl bg-gradient-to-r from-[#ff5a1f] to-[#ff7a2f] py-3 text-sm font-bold text-white shadow-lg shadow-[#ff5a1f]/30 disabled:opacity-40"
+          >
+            เข้าสู่ห้องคาราโอเกะ
+          </button>
+        </form>
+      </main>
+    );
+  }
+
   return (
-    <main className="mx-auto min-h-screen max-w-xl px-4 py-5">
-      <header className="mb-4 flex items-center justify-between rounded-2xl border border-white/10 bg-[#131722] px-4 py-3">
+    <main className="mx-auto min-h-screen max-w-2xl px-4 py-5">
+      {/* Header with Room on Left + Remembered Guest Name & Rename Button on Top-Right */}
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/10 bg-[#131722] px-4 py-3">
         <div>
           <div className="flex items-center gap-2">
             <Radio className="h-4 w-4 text-[#ff5a1f]" />
             <h1 className="font-display text-base font-bold text-white">
               {room?.name || `ห้อง ${roomCode}`}
             </h1>
+            <span className="rounded-md bg-[#ff5a1f]/20 px-2 py-0.5 font-mono-tech text-[11px] font-bold text-[#ff8c3a]">
+              {roomCode}
+            </span>
           </div>
-          <p className="text-[11px] text-slate-400">ค้นหาเพลง YouTube &amp; คลังเพลง (เบาพิเศษ)</p>
+          <p className="text-[11px] text-slate-400">ค้นหาเพลง YouTube &amp; คลังเพลง</p>
         </div>
-        <span className="rounded-lg bg-[#ff5a1f]/20 px-2.5 py-1 font-mono-tech text-xs font-bold text-[#ff8c3a]">
-          {roomCode}
-        </span>
+
+        <button
+          type="button"
+          onClick={() => {
+            setDraftNickname(nickname);
+            setEditingName(true);
+          }}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/8 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15"
+          title="เปลี่ยนชื่อผู้ขอเพลง"
+        >
+          <User className="h-3.5 w-3.5 text-[#ff8c3a]" />
+          <span>{nickname || 'Guest'}</span>
+          <Edit3 className="h-3 w-3 text-slate-400" />
+        </button>
       </header>
 
       <form
         onSubmit={handleAddSong}
-        className="mb-5 space-y-3 rounded-2xl border border-white/10 bg-[#131722] p-4 shadow-xl"
+        className="mb-5 space-y-4 rounded-2xl border border-white/10 bg-[#131722] p-4 shadow-xl"
       >
-        <div className="grid grid-cols-3 gap-2">
-          <div className="col-span-2">
-            <label htmlFor="guest-source" className="mb-1 block text-xs text-slate-300">
-              ค้นหาชื่อเพลง / วางลิงก์ YouTube
-            </label>
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                id="guest-source"
-                type="text"
-                value={sourceInput}
-                onChange={(e) => {
-                  setSourceInput(e.target.value);
-                  setSelectedUrl('');
-                }}
-                placeholder="เช่น ถ้าเธอรักฉันจริง"
-                className="w-full rounded-xl border border-white/15 bg-black/40 py-2 pl-8 pr-2.5 text-sm text-white focus:border-[#ff5a1f] focus:outline-none"
-              />
-            </div>
-          </div>
-          <div>
-            <label htmlFor="guest-nick" className="mb-1 block text-xs text-slate-300">
-              ชื่อของคุณ
-            </label>
+        <div>
+          <label htmlFor="guest-source" className="mb-1.5 block text-xs font-semibold text-slate-300">
+            ค้นหาชื่อเพลง / ศิลปิน หรือวางลิงก์ YouTube
+          </label>
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
-              id="guest-nick"
+              id="guest-source"
               type="text"
-              value={nickname}
-              onChange={(e) => setNickname(e.target.value)}
-              maxLength={24}
-              className="w-full rounded-xl border border-white/15 bg-black/40 px-2.5 py-2 text-sm text-white"
+              value={sourceInput}
+              onChange={(e) => {
+                setSourceInput(e.target.value);
+                setSelectedUrl('');
+              }}
+              placeholder="เช่น ถ้าเธอรักฉันจริง"
+              className="w-full rounded-xl border border-white/15 bg-black/40 py-2.5 pl-9 pr-3 text-sm text-white focus:border-[#ff5a1f] focus:outline-none"
             />
           </div>
         </div>
 
         {/* Cached Library Hits First */}
         {cachedMatches.length > 0 && (
-          <div className="space-y-1.5 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-2.5">
-            <p className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300">
+          <div className="space-y-2 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-3">
+            <p className="inline-flex items-center gap-1 text-xs font-bold text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5" />
               มีในคลังพร้อมเล่นทันที:
             </p>
-            {cachedMatches.slice(0, 4).map((s) => (
+            {cachedMatches.map((s) => (
               <div
                 key={s.id}
                 className="flex items-center justify-between gap-2 rounded-lg bg-[#131722] p-2 text-xs"
               >
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-semibold text-white">{s.title}</p>
-                  <p className="truncate text-[10px] text-slate-400">
+                  <p className="truncate text-[11px] text-slate-400">
                     {s.artist} • {s.audioFormat.toUpperCase()}
                   </p>
                 </div>
@@ -293,7 +412,7 @@ export default function GuestJoinPage() {
                       songMode: s.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                     })
                   }
-                  className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-slate-950"
+                  className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950"
                 >
                   + เพิ่มเลย
                 </button>
@@ -302,24 +421,25 @@ export default function GuestJoinPage() {
           </div>
         )}
 
-        {/* Live YouTube Search Cards */}
+        {/* Full-Width YouTube Cards (Single Page Scroll, Large Thumbnails + Title Underneath) */}
         {(searching || youtubeResults.length > 0) && (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span>ผลลัพธ์จาก YouTube</span>
+          <div className="space-y-3">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>ผลลัพธ์จาก YouTube ({youtubeResults.length} คลิป)</span>
               {searching && (
                 <span className="inline-flex items-center gap-1 text-cyan-300">
-                  <Loader2 className="h-3 w-3 animate-spin" /> กำลังค้นหา...
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> กำลังค้นหา...
                 </span>
               )}
             </div>
-            <div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {youtubeResults.map((item) => (
-                <div
+                <article
                   key={item.youtubeId}
-                  className="flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/35 p-2"
+                  className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0e121b]"
                 >
-                  <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-md bg-black">
+                  <div className="relative aspect-video w-full bg-black">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={item.thumbnailUrl}
@@ -327,39 +447,63 @@ export default function GuestJoinPage() {
                       className="h-full w-full object-cover"
                     />
                     {item.durationText && (
-                      <span className="absolute bottom-0.5 right-0.5 rounded bg-black/85 px-1 font-mono-tech text-[9px] text-white">
+                      <span className="absolute bottom-2 right-2 rounded bg-black/85 px-1.5 py-0.5 font-mono-tech text-[11px] font-bold text-white">
                         {item.durationText}
                       </span>
                     )}
+                    {item.cachedSong?.status === 'ready' && (
+                      <span className="absolute left-2 top-2 rounded bg-emerald-500/95 px-2 py-0.5 font-mono-tech text-[10px] font-bold text-slate-950">
+                        มีในคลังแล้ว!
+                      </span>
+                    )}
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="line-clamp-2 text-xs font-semibold leading-tight text-white">
-                      {item.rawTitle}
-                    </p>
-                    <p className="mt-0.5 truncate text-[10px] text-slate-400">
-                      {item.channel}
-                      {item.cachedSong?.status === 'ready' ? ' • มีในคลังแล้ว!' : ''}
-                    </p>
+                  <div className="flex flex-1 flex-col justify-between gap-2.5 p-3">
+                    <div>
+                      <p className="line-clamp-2 text-xs font-bold leading-snug text-white">
+                        {item.rawTitle}
+                      </p>
+                      <p className="mt-1 truncate text-[11px] text-slate-400">
+                        {item.channel}
+                        {item.viewsText ? ` • ${item.viewsText}` : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() =>
+                        void submitSongPayload({
+                          sourceUrl: item.sourceUrl,
+                          songTitle: item.title,
+                          songArtist: item.artist,
+                          durationSec: item.durationSec,
+                          songMode: item.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                        })
+                      }
+                      className="inline-flex w-full items-center justify-center gap-1 rounded-xl bg-[#ff5a1f] py-2 text-xs font-bold text-white"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      เพิ่มเข้าคิว
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() =>
-                      void submitSongPayload({
-                        sourceUrl: item.sourceUrl,
-                        songTitle: item.title,
-                        songArtist: item.artist,
-                        durationSec: item.durationSec,
-                        songMode: item.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
-                      })
-                    }
-                    className="shrink-0 rounded-lg bg-[#ff5a1f] px-2.5 py-1.5 text-[11px] font-bold text-white"
-                  >
-                    + เพิ่ม
-                  </button>
-                </div>
+                </article>
               ))}
             </div>
+
+            {hasMore && (
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => void runSearch(sourceInput, Math.min(24, resultLimit + 8), true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/8 py-2.5 text-xs font-bold text-white hover:bg-white/15"
+              >
+                {loadingMore ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ChevronDown className="h-4 w-4" />
+                )}
+                ดูคลิปเพิ่มเติม (More +8 คลิป)
+              </button>
+            )}
           </div>
         )}
 

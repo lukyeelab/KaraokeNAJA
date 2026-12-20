@@ -120,8 +120,7 @@ export function SettingsDialog({
               className="h-4 w-4 accent-[#ff5a1f]"
             />
             <span>
-              <strong>แทนที่ไฟล์เดิมอัตโนมัติ (Replace Existing)</strong> — ลบไฟล์ฟอร์แมตเก่าบน Drive
-              แล้วอัปโหลดฟอร์แมตที่เลือกใหม่แทนที่
+              <strong>สร้างฟอร์แมตใหม่เพิ่มเมื่อสลับรูปแบบ (เก็บไฟล์เดิมไว้ด้วย)</strong> — เก็บทุกฟอร์แมตไว้ในโฟลเดอร์เพลงเดียวกันบน Drive 5TB โดยไม่ลบไฟล์เดิม
             </span>
           </label>
         </section>

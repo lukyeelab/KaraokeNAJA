@@ -67,6 +67,21 @@ def _supabase_headers() -> dict[str, str]:
     return headers
 
 
+def _get_existing_drive_files(song_id: str) -> dict:
+    if not config.supabase_url or not config.supabase_service_key:
+        return {}
+    url = f"{config.supabase_url}/rest/v1/songs_cache?id=eq.{song_id}&select=drive_files"
+    try:
+        res = requests.get(url, headers=_supabase_headers(), timeout=10)
+        if res.status_code == 200:
+            rows = res.json()
+            if isinstance(rows, list) and rows and isinstance(rows[0].get("drive_files"), dict):
+                return rows[0]["drive_files"]
+    except Exception:
+        pass
+    return {}
+
+
 def _update_supabase_song(song_id: str, payload: dict) -> None:
     if not config.supabase_url or not config.supabase_service_key:
         return
@@ -119,13 +134,19 @@ def _run_pipeline_sync(
         )
         stems, vocals_wav = separate_to_four_stems(audio_path, job_dir, config, audio_format=audio_format)
         lyrics_synced, lyrics_source = build_synced_lyrics(title, artist, str(vocals_wav), config)
-        drive_files = upload_stems_to_drive(
+        folder_label = f"{title} - {artist}".strip(" -") if artist else title
+        uploaded = upload_stems_to_drive(
             config=config,
             canonical_key=canonical_key,
             stems=stems,
             audio_format=audio_format,
-            replace_existing=replace_existing,
+            song_folder_label=folder_label,
         )
+        # Preserve all previously generated formats inside drive_files["formats"]
+        existing_drive_files = _get_existing_drive_files(song_id)
+        formats_map = dict(existing_drive_files.get("formats") or {})
+        formats_map[audio_format] = uploaded
+        drive_files = {**uploaded, "formats": formats_map}
 
         result = {
             "song_id": song_id,

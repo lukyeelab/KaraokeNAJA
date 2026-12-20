@@ -25,7 +25,7 @@ def init_resumable_session(
     stem_name: str,
     file_path: Path,
     mime_type: str,
-    replace_existing: bool,
+    song_folder_label: str = "",
 ) -> str:
     if not config.gas_webapp_url or not config.gas_shared_secret:
         raise RuntimeError("GAS_WEBAPP_URL and GAS_SHARED_SECRET must be set to upload to Drive")
@@ -34,11 +34,11 @@ def init_resumable_session(
         "secret": config.gas_shared_secret,
         "action": "initResumableUpload",
         "canonicalKey": canonical_key,
+        "songFolderLabel": song_folder_label,
         "stemName": stem_name,
         "fileName": file_path.name,
         "mimeType": mime_type,
         "fileSize": file_path.stat().st_size,
-        "replaceExisting": replace_existing,
     }
     res = requests.post(config.gas_webapp_url, json=payload, timeout=30)
     res.raise_for_status()
@@ -107,7 +107,7 @@ def upload_stems_to_drive(
     canonical_key: str,
     stems: Dict[str, Path],
     audio_format: str,
-    replace_existing: bool,
+    song_folder_label: str = "",
 ) -> Dict[str, dict]:
     mime_type = FORMAT_SPEC[audio_format]["mime"]
     uploaded: Dict[str, dict] = {}
@@ -118,7 +118,7 @@ def upload_stems_to_drive(
             stem_name=stem_name,
             file_path=file_path,
             mime_type=mime_type,
-            replace_existing=replace_existing,
+            song_folder_label=song_folder_label,
         )
         uploaded[stem_name] = upload_file_in_chunks(file_path, session_url, mime_type)
     return uploaded

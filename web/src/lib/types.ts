@@ -37,7 +37,9 @@ export interface DriveStemFile {
   mimeType: string;
 }
 
-export type DriveFilesMap = Partial<Record<StemName, DriveStemFile>>;
+export type DriveFilesMap = Partial<Record<StemName, DriveStemFile>> & {
+  formats?: Partial<Record<AudioFormat, Partial<Record<StemName, DriveStemFile>>>>;
+};
 
 export interface SongRecord {
   id: string;
@@ -142,7 +144,7 @@ export interface WorkerHealthStatus {
 
 export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
   audioFormat: 'flac',
-  replaceExistingFormat: true,
+  replaceExistingFormat: false,
   allowGuestReorder: false,
   allowTabletWebGpu: true,
   maxGuestQueuePerUser: 10,

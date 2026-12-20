@@ -333,14 +333,18 @@ export async function addSongToQueue(
 
     if (existingRow) {
       song = mapSupabaseSong(existingRow as Record<string, unknown>);
-      const formatMatches = song.audioFormat === desiredFormat;
+      const hasFormatAlready =
+        song.audioFormat === desiredFormat ||
+        Boolean(song.driveFiles?.formats?.[desiredFormat]?.vocals?.fileId);
       if (mode === 'karaoke_direct') {
         deduplicatedCacheHit = true;
-      } else if (song.status === 'ready' && (formatMatches || !replaceExisting)) {
+      } else if (song.status === 'ready' && hasFormatAlready) {
+        deduplicatedCacheHit = true;
+      } else if (song.status === 'ready' && !replaceExisting) {
         deduplicatedCacheHit = true;
       } else {
         needsProcessing = true;
-        if (replaceExisting && !formatMatches) {
+        if (replaceExisting && !hasFormatAlready) {
           const { data: updated } = await sb
             .from('songs_cache')
             .update({ audio_format: desiredFormat, status: 'pending' })
@@ -459,14 +463,16 @@ export async function addSongToQueue(
 
   if (existingSongId && state.songs.has(existingSongId)) {
     song = state.songs.get(existingSongId)!;
-    const formatMatches = song.audioFormat === desiredFormat;
+    const hasFormatAlready =
+      song.audioFormat === desiredFormat ||
+      Boolean(song.driveFiles?.formats?.[desiredFormat]?.vocals?.fileId);
     if (mode === 'karaoke_direct') {
       deduplicatedCacheHit = true;
-    } else if (song.status === 'ready' && (formatMatches || !replaceExisting)) {
+    } else if (song.status === 'ready' && (hasFormatAlready || !replaceExisting)) {
       deduplicatedCacheHit = true;
     } else {
       needsProcessing = true;
-      if (replaceExisting && !formatMatches) {
+      if (replaceExisting && !hasFormatAlready) {
         song.audioFormat = desiredFormat;
         song.status = 'pending';
         song.updatedAt = now;

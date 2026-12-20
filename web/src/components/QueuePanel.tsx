@@ -188,10 +188,10 @@ export function QueuePanel({
                         type="button"
                         onClick={() => onReprocessFormat(item.id)}
                         className="inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
-                        title={`แปลงใหม่แทนที่ไฟล์เดิมเป็น ${roomAudioFormat.toUpperCase()}`}
+                        title={`สร้างไฟล์เพิ่มในรูปแบบ ${roomAudioFormat.toUpperCase()} (เก็บของเดิมไว้ด้วย)`}
                       >
                         <RefreshCw className="h-3 w-3" />
-                        แทนที่ ({roomAudioFormat.toUpperCase()})
+                        + สร้าง ({roomAudioFormat.toUpperCase()})
                       </button>
                     )}
                   </div>

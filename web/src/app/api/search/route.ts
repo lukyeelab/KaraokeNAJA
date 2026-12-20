@@ -13,6 +13,8 @@ import { searchYouTubeVideos, type YouTubeSearchItem } from '@/lib/youtube-searc
 
 export async function GET(req: NextRequest) {
   const q = (req.nextUrl.searchParams.get('q') || '').trim();
+  const requestedLimit = Number(req.nextUrl.searchParams.get('limit') || '8');
+  const limit = Math.max(1, Math.min(24, Number.isFinite(requestedLimit) ? requestedLimit : 8));
   const cached = await searchCachedSongs(q);
 
   const ytId = parseYouTubeId(q);
@@ -53,7 +55,7 @@ export async function GET(req: NextRequest) {
       cachedSong: matched[canonical.canonicalKey] || null,
     };
   } else if (q.length >= 2) {
-    const rawResults = await searchYouTubeVideos(q, 8);
+    const rawResults = await searchYouTubeVideos(q, limit);
     const matchedByKey = await findCachedSongsByCanonicalKeys(
       rawResults.map((r) => r.canonicalKey)
     );
@@ -66,6 +68,8 @@ export async function GET(req: NextRequest) {
   return NextResponse.json(
     {
       query: q,
+      limit,
+      hasMore: youtubeResults.length >= limit && limit < 24,
       youtubeProbe,
       cached,
       youtubeResults,

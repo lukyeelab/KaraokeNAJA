@@ -18,6 +18,7 @@ export async function POST(req: NextRequest) {
       roomCode?: string;
       hostToken?: string;
       canonicalKey?: string;
+      songFolderLabel?: string;
       stemName?: string;
       fileName?: string;
       mimeType?: string;
@@ -43,6 +44,7 @@ export async function POST(req: NextRequest) {
       secret: gasSecret,
       action: body.action,
       canonicalKey: body.canonicalKey,
+      songFolderLabel: body.songFolderLabel,
       stemName: body.stemName,
       fileName: body.fileName,
       mimeType: body.mimeType,
