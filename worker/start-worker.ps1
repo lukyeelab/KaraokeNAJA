@@ -6,10 +6,11 @@ $ErrorActionPreference = 'Continue'
 $WorkerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $WorkerDir
 
-# Refresh PATH from Machine + User registry so ffmpeg and cloudflared work at Windows logon
+# Refresh PATH from Machine + User registry and prepend worker\.venv\Scripts so yt-dlp, ffmpeg, and cloudflared always resolve
+$VenvScripts = Join-Path $WorkerDir '.venv\Scripts'
 $machinePath = [System.Environment]::GetEnvironmentVariable('Path', 'Machine')
 $userPath = [System.Environment]::GetEnvironmentVariable('Path', 'User')
-$env:Path = "$machinePath;$userPath"
+$env:Path = "$VenvScripts;$machinePath;$userPath"
 
 # Keep all AI model weights & temp files on Drive D:
 $CacheDir = Join-Path $WorkerDir '.cache'

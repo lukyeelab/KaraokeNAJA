@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+from config import resolve_binary
 
 KARAOKE_KEYWORDS = (
     "คาราโอเกะ",
@@ -53,7 +56,7 @@ def parse_artist_title(raw_title: str) -> tuple[str, str]:
 
 def probe_duration_sec(audio_path: Path) -> float:
     cmd = [
-        "ffprobe",
+        resolve_binary("ffprobe"),
         "-v",
         "error",
         "-show_entries",
@@ -83,7 +86,9 @@ def fetch_audio_from_youtube(
     output_template = str(job_dir / "source.%(ext)s")
 
     cmd = [
-        "yt-dlp",
+        sys.executable,
+        "-m",
+        "yt_dlp",
         "--no-playlist",
         "-f",
         "bestaudio/best",
@@ -95,8 +100,14 @@ def fetch_audio_from_youtube(
         "--print-json",
         "-o",
         output_template,
-        source_url,
     ]
+    node_bin = Path(resolve_binary("node"))
+    cmd.extend(["--js-runtimes", f"node:{node_bin}" if node_bin.exists() else "node"])
+    cmd.extend(["--remote-components", "ejs:github"])
+    ffmpeg_bin = Path(resolve_binary("ffmpeg"))
+    if ffmpeg_bin.exists():
+        cmd.extend(["--ffmpeg-location", str(ffmpeg_bin.parent)])
+    cmd.append(source_url)
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"yt-dlp failed ({res.returncode}): {res.stderr.strip()[:500]}")

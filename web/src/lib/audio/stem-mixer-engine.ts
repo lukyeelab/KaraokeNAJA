@@ -11,6 +11,7 @@ export interface StemMeterSnapshot {
 export interface MixerEngineState {
   loaded: boolean;
   engineBackend: 'signalsmith-stretch' | 'web-audio-fallback' | 'idle';
+  audioContextState: AudioContextState | 'uninitialized';
   isPlaying: boolean;
   durationSec: number;
   currentTimeSec: number;
@@ -167,11 +168,47 @@ export class StemMixerEngine {
     });
   }
 
-  async play(): Promise<void> {
-    if (this.backend === 'idle' || this.isPlaying) return;
+  async unlockAudio(): Promise<boolean> {
     const ctx = this.getAudioContext();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
+    if (ctx.state === 'running') return true;
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => setTimeout(resolve, 250)),
+      ]);
+    } catch {
+      // Autoplay blocked until user gesture
+    }
+    return (ctx.state as AudioContextState) === 'running';
+  }
+
+  async unload(): Promise<void> {
+    await this.stopInternal();
+    for (const stem of STEM_NAMES) {
+      const node = this.stretchNodes[stem];
+      if (node) {
+        try {
+          await node.stop();
+          node.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.stretchNodes = {};
+    this.buffers = {};
+    this.backend = 'idle';
+    this.durationSec = 0;
+    this.anchorInputSec = 0;
+  }
+
+  async play(): Promise<boolean> {
+    if (this.backend === 'idle') return false;
+    if (this.isPlaying) return true;
+    const unlocked = await this.unlockAudio();
+    const ctx = this.getAudioContext();
+    if (!unlocked || ctx.state !== 'running') {
+      return false;
     }
 
     if (this.anchorInputSec >= this.durationSec - 0.05) {
@@ -202,6 +239,7 @@ export class StemMixerEngine {
     }
 
     this.startEndedWatcher();
+    return true;
   }
 
   async pause(): Promise<void> {
@@ -335,6 +373,7 @@ export class StemMixerEngine {
     return {
       loaded: this.backend !== 'idle',
       engineBackend: this.backend,
+      audioContextState: this.ctx ? this.ctx.state : 'uninitialized',
       isPlaying: this.isPlaying,
       durationSec: this.durationSec,
       currentTimeSec: this.getCurrentTime(),

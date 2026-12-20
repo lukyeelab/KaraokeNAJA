@@ -38,9 +38,11 @@ export async function POST(req: NextRequest) {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
       });
       if (res.ok) {
-        return NextResponse.json({ ok: true, tier: 'home_pc', lane });
+        const workerData = await res.json().catch(() => ({}));
+        return NextResponse.json({ ok: true, tier: 'home_pc', lane, worker: workerData });
       }
     } catch {
       // Fall through to Tier 3 if Lane 1

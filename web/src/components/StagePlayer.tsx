@@ -24,6 +24,8 @@ export interface StagePlayerHandle {
   ytPlay: () => void;
   ytPause: () => void;
   ytSeek: (sec: number) => void;
+  ytGetCurrentTime: () => number;
+  ytSetVolume: (vol: number) => void;
 }
 
 interface StagePlayerProps {
@@ -85,6 +87,7 @@ interface YTPlayerInstance {
   getPlayerState: () => number;
   mute: () => void;
   unMute: () => void;
+  setVolume?: (volume: number) => void;
   setPlaybackRate: (rate: number) => void;
   destroy: () => void;
 }
@@ -132,12 +135,15 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   const onClockTickRef = useRef(onYoutubeClockTick);
   const onEndedRef = useRef(onYoutubeEnded);
   const stemAudioMasterRef = useRef(hasAudioLoaded && mode === 'stem_ai');
+  const currentTimeSecRef = useRef(currentTimeSec);
+  const lastDriftSeekAtRef = useRef(0);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   onClockTickRef.current = onYoutubeClockTick;
   onEndedRef.current = onYoutubeEnded;
   stemAudioMasterRef.current = hasAudioLoaded && mode === 'stem_ai';
+  currentTimeSecRef.current = currentTimeSec;
 
   useImperativeHandle(ref, () => ({
     ytPlay: () => {
@@ -162,6 +168,25 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       if (ytPlayerRef.current && ytReadyRef.current) {
         try {
           ytPlayerRef.current.seekTo(Math.max(0, sec), true);
+        } catch {
+          // ignore
+        }
+      }
+    },
+    ytGetCurrentTime: () => {
+      if (ytPlayerRef.current && ytReadyRef.current) {
+        try {
+          return ytPlayerRef.current.getCurrentTime?.() ?? 0;
+        } catch {
+          return 0;
+        }
+      }
+      return 0;
+    },
+    ytSetVolume: (vol: number) => {
+      if (ytPlayerRef.current && ytReadyRef.current) {
+        try {
+          ytPlayerRef.current.setVolume?.(Math.max(0, Math.min(100, Math.round(vol))));
         } catch {
           // ignore
         }
@@ -345,7 +370,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     return () => clearInterval(timer);
   }, [youtubeId, hasAudioLoaded, mode]);
 
-  // When 4 Stems ARE loaded in Web Audio: mute YouTube & lockstep-sync video to 4-stem clock
+  // When 4 Stems ARE loaded in Web Audio: mute YouTube & control play/pause/rate (without 60fps re-triggers!)
   useEffect(() => {
     const player = ytPlayerRef.current;
     if (!player || !ytReadyRef.current || !youtubeId) return;
@@ -360,8 +385,9 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       if (isPlaying) {
         player.playVideo();
         const ytTime = player.getCurrentTime?.() ?? 0;
-        if (Math.abs(ytTime - currentTimeSec) > 0.35) {
-          player.seekTo(currentTimeSec, true);
+        if (Math.abs(ytTime - currentTimeSecRef.current) > 0.6) {
+          lastDriftSeekAtRef.current = Date.now();
+          player.seekTo(currentTimeSecRef.current, true);
         }
       } else {
         player.pauseVideo();
@@ -374,7 +400,30 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         // ignore
       }
     }
-  }, [youtubeId, hasAudioLoaded, mode, isPlaying, currentTimeSec, tempoRate]);
+  }, [youtubeId, hasAudioLoaded, mode, isPlaying, tempoRate]);
+
+  // Gentle 1Hz video drift correction while 4-stem Web Audio is master clock
+  useEffect(() => {
+    if (!youtubeId || !hasAudioLoaded || mode !== 'stem_ai' || !isPlaying) return;
+
+    const timer = setInterval(() => {
+      const player = ytPlayerRef.current;
+      if (!player || !ytReadyRef.current) return;
+      if (Date.now() - lastDriftSeekAtRef.current < 2000) return;
+      try {
+        const ytTime = player.getCurrentTime?.() ?? 0;
+        const target = currentTimeSecRef.current;
+        if (Math.abs(ytTime - target) > 0.6) {
+          lastDriftSeekAtRef.current = Date.now();
+          player.seekTo(target, true);
+        }
+      } catch {
+        // ignore transient iframe errors
+      }
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [youtubeId, hasAudioLoaded, mode, isPlaying]);
 
   const activeLyric = findActiveLyric(lyrics, currentTimeSec, syncOffsetMs);
   const canControlPlayback = hasAudioLoaded || Boolean(youtubeId);

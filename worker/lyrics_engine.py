@@ -8,15 +8,19 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import urllib.parse
 from typing import Any
 
+import numpy as np
 import requests
 
-from config import WorkerConfig
+from config import WorkerConfig, resolve_binary
 
 LRC_LINE_RE = re.compile(r"^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$")
 WORD_TAG_RE = re.compile(r"<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>\s*([^<]+)")
+BRACKET_NOISE_RE = re.compile(r"\s*[\[\(「『].*?[\]\)」』]")
 
 
 def _ts_to_sec(minutes: str, seconds: str, frac: str | None) -> float:
@@ -114,14 +118,12 @@ def fetch_sponsorblock_intro_sec(youtube_id: str | None) -> float:
     return 0.0
 
 
-def fetch_lrclib(
-    title: str, artist: str = ""
-) -> tuple[list[dict[str, Any]], str | None, float]:
-    """Queries LRCLIB for synced lyrics first, returning (lines, plainLyrics, studioDurationSec)."""
-    query = f"{artist} {title}".strip() if artist else title.strip()
-    if not query:
-        return [], None, 0.0
+def _clean_search_term(text: str) -> str:
+    cleaned = BRACKET_NOISE_RE.sub(" ", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
 
+
+def _query_lrclib_once(query: str) -> tuple[list[dict[str, Any]], str | None, float]:
     url = f"https://lrclib.net/api/search?q={urllib.parse.quote(query)}"
     try:
         res = requests.get(url, headers={"User-Agent": "BandBoxKaraoke/1.0"}, timeout=8)
@@ -144,31 +146,113 @@ def fetch_lrclib(
         return [], None, 0.0
 
 
+def fetch_lrclib(
+    title: str, artist: str = ""
+) -> tuple[list[dict[str, Any]], str | None, float]:
+    """Queries LRCLIB for synced lyrics first, returning (lines, plainLyrics, studioDurationSec)."""
+    clean_title = _clean_search_term(title)
+    clean_artist = _clean_search_term(artist)
+    queries: list[str] = []
+    if clean_artist and clean_title:
+        queries.append(f"{clean_artist} {clean_title}")
+    if clean_title:
+        queries.append(clean_title)
+
+    plain_fallback: str | None = None
+    dur_fallback = 0.0
+    for q in queries:
+        lines, plain, dur = _query_lrclib_once(q)
+        if lines:
+            return lines, plain, dur
+        if plain and not plain_fallback:
+            plain_fallback = plain
+            dur_fallback = dur
+
+    return [], plain_fallback, dur_fallback
+
+
+def _load_mono_16k_float32(audio_path: str) -> np.ndarray:
+    """Decodes audio to 16 kHz mono float32 PCM via FFmpeg, bypassing PyAV/faster-whisper incompatibilities."""
+    cmd = [
+        resolve_binary("ffmpeg"),
+        "-v",
+        "error",
+        "-i",
+        audio_path,
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0 or not res.stdout:
+        err = res.stderr.decode("utf-8", errors="ignore").strip()[:300]
+        raise RuntimeError(f"FFmpeg 16k decode failed ({res.returncode}): {err}")
+    return np.frombuffer(res.stdout, dtype=np.float32).copy()
+
+
+def _create_whisper_model(config: WorkerConfig, force_cpu: bool = False):
+    from faster_whisper import WhisperModel
+
+    device = "cpu"
+    if not force_cpu:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                device = "cuda"
+        except Exception:
+            device = "cpu"
+
+    if device == "cuda":
+        try:
+            return WhisperModel(
+                config.whisper_model,
+                device="cuda",
+                compute_type=config.whisper_compute_type,
+            ), "cuda"
+        except Exception as exc:
+            print(
+                f"[WARN] Whisper CUDA init failed, falling back to CPU int8: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    return WhisperModel(config.whisper_model, device="cpu", compute_type="int8"), "cpu"
+
+
 def detect_first_vocal_onset_sec(vocals_wav_path: str, config: WorkerConfig) -> float | None:
     """Uses faster-whisper VAD on isolated vocals stem to locate when singing actually starts in an MV."""
     try:
-        from faster_whisper import WhisperModel
-    except ImportError:
+        audio_16k = _load_mono_16k_float32(vocals_wav_path)
+    except Exception as exc:
+        print(f"[WARN] Vocal onset decode failed: {exc}", file=sys.stderr, flush=True)
         return None
 
-    device = "cpu"
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            device = "cuda"
-    except Exception:
-        pass
-
-    compute_type = config.whisper_compute_type if device == "cuda" else "int8"
-    model = WhisperModel(config.whisper_model, device=device, compute_type=compute_type)
-    try:
-        segments, _ = model.transcribe(vocals_wav_path, vad_filter=True, word_timestamps=False)
-        for seg in segments:
-            if (seg.text or "").strip():
-                return float(seg.start)
-    finally:
-        del model
+    for force_cpu in (False, True):
+        model = None
+        used_device = "cpu"
+        try:
+            model, used_device = _create_whisper_model(config, force_cpu=force_cpu)
+            segments, _ = model.transcribe(audio_16k, vad_filter=True, word_timestamps=False)
+            for seg in segments:
+                if (seg.text or "").strip():
+                    return float(seg.start)
+            return None
+        except Exception as exc:
+            print(
+                f"[WARN] Whisper onset detection failed on {used_device}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if used_device == "cpu" or force_cpu:
+                return None
+        finally:
+            if model is not None:
+                del model
     return None
 
 
@@ -179,58 +263,63 @@ def align_with_whisper_vocals(
 ) -> list[dict[str, Any]]:
     """Generates word-level karaoke timestamps from isolated vocals using faster-whisper."""
     try:
-        from faster_whisper import WhisperModel
-    except ImportError:
+        audio_16k = _load_mono_16k_float32(vocals_wav_path)
+    except Exception as exc:
+        print(f"[WARN] Whisper audio decode failed: {exc}", file=sys.stderr, flush=True)
         return []
 
-    device = "cpu"
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            device = "cuda"
-    except Exception:
-        pass
-
-    compute_type = config.whisper_compute_type if device == "cuda" else "int8"
-    model = WhisperModel(config.whisper_model, device=device, compute_type=compute_type)
     initial_prompt = (plain_lyrics_hint or "")[:400] if plain_lyrics_hint else None
 
-    segments, _info = model.transcribe(
-        vocals_wav_path,
-        word_timestamps=True,
-        vad_filter=True,
-        initial_prompt=initial_prompt,
-    )
+    for force_cpu in (False, True):
+        model = None
+        used_device = "cpu"
+        try:
+            model, used_device = _create_whisper_model(config, force_cpu=force_cpu)
+            segments, _info = model.transcribe(
+                audio_16k,
+                word_timestamps=True,
+                vad_filter=True,
+                initial_prompt=initial_prompt,
+            )
 
-    lines: list[dict[str, Any]] = []
-    for seg in segments:
-        text = (seg.text or "").strip()
-        if not text:
-            continue
-        words = []
-        if getattr(seg, "words", None):
-            for w in seg.words:
-                w_text = (w.word or "").strip()
-                if w_text:
-                    words.append(
-                        {
-                            "start": round(float(w.start), 3),
-                            "end": round(float(w.end), 3),
-                            "text": w_text,
-                        }
-                    )
-        lines.append(
-            {
-                "start": round(float(seg.start), 3),
-                "end": round(float(seg.end), 3),
-                "text": text,
-                "words": words,
-            }
-        )
-
-    del model
-    return lines
+            lines: list[dict[str, Any]] = []
+            for seg in segments:
+                text = (seg.text or "").strip()
+                if not text:
+                    continue
+                words = []
+                if getattr(seg, "words", None):
+                    for w in seg.words:
+                        w_text = (w.word or "").strip()
+                        if w_text:
+                            words.append(
+                                {
+                                    "start": round(float(w.start), 3),
+                                    "end": round(float(w.end), 3),
+                                    "text": w_text,
+                                }
+                            )
+                lines.append(
+                    {
+                        "start": round(float(seg.start), 3),
+                        "end": round(float(seg.end), 3),
+                        "text": text,
+                        "words": words,
+                    }
+                )
+            return lines
+        except Exception as exc:
+            print(
+                f"[WARN] Whisper transcription failed on {used_device}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if used_device == "cpu" or force_cpu:
+                return []
+        finally:
+            if model is not None:
+                del model
+    return []
 
 
 def build_synced_lyrics(

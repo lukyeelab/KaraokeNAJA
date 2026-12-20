@@ -9,7 +9,10 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
+import sys
+import traceback
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,16 +20,22 @@ from typing import Literal, Optional
 
 import requests
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from audio_fetcher import fetch_audio_from_youtube, prepare_uploaded_audio
 from config import AudioFormat, load_config
 from drive_uploader import upload_stems_to_drive
 from lyrics_engine import build_synced_lyrics
-from stem_separator import release_gpu_memory, separate_to_four_stems
+from stem_separator import FORMAT_SPEC, release_gpu_memory, separate_to_four_stems
+
+SAFE_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,100}$")
+VALID_STEMS = ("vocals", "guitar", "drums", "others")
 
 config = load_config()
 lane1_lock = asyncio.Lock()
+lane1_queue: asyncio.Queue["ProcessRequest"] = asyncio.Queue()
+queued_song_ids: set[str] = set()
 state = {
     "busy_lane1": False,
     "busy_lane2": False,
@@ -113,6 +122,42 @@ def _claim_supabase_job() -> Optional[dict]:
     return rows[0] if isinstance(rows, list) and rows else None
 
 
+def _safe_key(val: str) -> str:
+    cleaned = val.strip()
+    if not SAFE_KEY_RE.match(cleaned) or ".." in cleaned:
+        raise HTTPException(status_code=400, detail="Invalid canonical_key")
+    return cleaned
+
+
+def _local_stem_path(canonical_key: str, audio_format: AudioFormat, stem: str) -> Path:
+    safe_key = _safe_key(canonical_key)
+    if audio_format not in FORMAT_SPEC:
+        raise HTTPException(status_code=400, detail="Invalid audio_format")
+    if stem not in VALID_STEMS:
+        raise HTTPException(status_code=400, detail="Invalid stem name")
+    ext = FORMAT_SPEC[audio_format]["ext"]
+    return config.stems_cache_dir / safe_key / audio_format / f"{stem}.{ext}"
+
+
+def _persist_local_stems(
+    canonical_key: str,
+    audio_format: AudioFormat,
+    stems: dict[str, Path],
+) -> dict[str, Path]:
+    safe_key = re.sub(r"[^a-zA-Z0-9._-]", "_", canonical_key)[:100]
+    target_dir = config.stems_cache_dir / safe_key / audio_format
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ext = FORMAT_SPEC[audio_format]["ext"]
+    saved: dict[str, Path] = {}
+    for stem_name, src_path in stems.items():
+        if stem_name not in VALID_STEMS or not src_path.exists():
+            continue
+        dest = target_dir / f"{stem_name}.{ext}"
+        shutil.copy2(src_path, dest)
+        saved[stem_name] = dest
+    return saved
+
+
 def _run_pipeline_sync(
     song_id: str,
     canonical_key: str,
@@ -130,31 +175,68 @@ def _run_pipeline_sync(
     try:
         _update_supabase_song(
             song_id,
-            {"status": "processing_lane1" if lane == 1 else "processing_lane2", "processing_tier": tier},
+            {
+                "status": "processing_lane1" if lane == 1 else "processing_lane2",
+                "processing_tier": tier,
+                "error_message": None,
+            },
         )
         stems, vocals_wav = separate_to_four_stems(audio_path, job_dir, config, audio_format=audio_format)
+        # Immediately persist to local Drive D: cache so Host LAN playback works with zero latency
+        local_stems = _persist_local_stems(canonical_key, audio_format, stems)
+
         yt_id = canonical_key[3:] if canonical_key.startswith("yt_") else None
-        lyrics_synced, lyrics_source = build_synced_lyrics(
-            title,
-            artist,
-            str(vocals_wav),
-            config,
-            youtube_id=yt_id,
-            actual_duration_sec=duration_sec,
-        )
+        try:
+            lyrics_synced, lyrics_source = build_synced_lyrics(
+                title,
+                artist,
+                str(vocals_wav),
+                config,
+                youtube_id=yt_id,
+                actual_duration_sec=duration_sec,
+            )
+        except Exception as lyrics_exc:
+            print(
+                f"[WARN] Lyrics alignment failed for {canonical_key} (continuing with 4-stem audio): {lyrics_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            lyrics_synced, lyrics_source = [], "none"
         folder_label = f"{title} - {artist}".strip(" -") if artist else title
-        uploaded = upload_stems_to_drive(
-            config=config,
-            canonical_key=canonical_key,
-            stems=stems,
-            audio_format=audio_format,
-            song_folder_label=folder_label,
-        )
+        drive_upload_error: str | None = None
+        try:
+            uploaded = upload_stems_to_drive(
+                config=config,
+                canonical_key=canonical_key,
+                stems=stems,
+                audio_format=audio_format,
+                song_folder_label=folder_label,
+            )
+        except Exception as drive_exc:
+            drive_upload_error = str(drive_exc)[:300]
+            print(
+                f"[WARN] Google Drive upload failed for {canonical_key} (serving from local cache): {drive_upload_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            mime_type = FORMAT_SPEC[audio_format]["mime"]
+            uploaded = {}
+            for stem_name, local_path in local_stems.items():
+                uploaded[stem_name] = {
+                    "fileId": "",
+                    "name": local_path.name,
+                    "bytes": local_path.stat().st_size,
+                    "mimeType": mime_type,
+                    "localOnly": True,
+                }
+
         # Preserve all previously generated formats inside drive_files["formats"]
         existing_drive_files = _get_existing_drive_files(song_id)
         formats_map = dict(existing_drive_files.get("formats") or {})
         formats_map[audio_format] = uploaded
-        drive_files = {**uploaded, "formats": formats_map}
+        drive_files: dict = {**uploaded, "formats": formats_map, "localCached": True}
+        if drive_upload_error:
+            drive_files["driveUploadError"] = drive_upload_error
 
         result = {
             "song_id": song_id,
@@ -166,6 +248,7 @@ def _run_pipeline_sync(
             "lyrics_source": lyrics_source,
             "status": "ready",
             "processing_tier": tier,
+            "drive_upload_error": drive_upload_error,
         }
         _update_supabase_song(
             song_id,
@@ -177,13 +260,14 @@ def _run_pipeline_sync(
                 "lyrics_source": lyrics_source,
                 "status": "ready",
                 "processing_tier": tier,
-                "error_message": None,
+                "error_message": drive_upload_error,
             },
         )
-        _update_supabase_job(song_id, "done", None)
+        _update_supabase_job(song_id, "done", drive_upload_error)
         return result
     except Exception as exc:
         err_msg = str(exc)[:500]
+        traceback.print_exc(file=sys.stderr)
         _update_supabase_song(song_id, {"status": "failed", "error_message": err_msg})
         _update_supabase_job(song_id, "failed", err_msg)
         raise
@@ -192,10 +276,52 @@ def _run_pipeline_sync(
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
+async def _lane1_worker_loop() -> None:
+    while True:
+        req = await lane1_queue.get()
+        fmt: AudioFormat = req.audio_format or config.default_audio_format
+        async with lane1_lock:
+            state["busy_lane1"] = True
+            state["current_song_id"] = req.song_id
+            work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
+            try:
+                fetched = await asyncio.to_thread(
+                    fetch_audio_from_youtube, req.source_url, work_dir, req.title, req.artist
+                )
+                await asyncio.to_thread(
+                    _run_pipeline_sync,
+                    req.song_id,
+                    req.canonical_key,
+                    fetched.audio_path,
+                    fetched.title,
+                    fetched.artist,
+                    fetched.duration_sec,
+                    fmt,
+                    req.replace_existing,
+                    req.lane,
+                    "home_pc",
+                )
+            except Exception as exc:
+                err_msg = str(exc)[:500]
+                traceback.print_exc(file=sys.stderr)
+                await asyncio.to_thread(
+                    _update_supabase_song,
+                    req.song_id,
+                    {"status": "failed", "error_message": err_msg},
+                )
+                await asyncio.to_thread(_update_supabase_job, req.song_id, "failed", err_msg)
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                queued_song_ids.discard(req.song_id)
+                state["busy_lane1"] = False
+                state["current_song_id"] = None
+                lane1_queue.task_done()
+
+
 async def _lane2_idle_loop() -> None:
     while True:
         await asyncio.sleep(config.lane2_poll_interval_sec)
-        if not config.enable_lane2_idle or lane1_lock.locked():
+        if not config.enable_lane2_idle or lane1_lock.locked() or not lane1_queue.empty():
             continue
         job = await asyncio.to_thread(_claim_supabase_job)
         if not job:
@@ -226,8 +352,15 @@ async def _lane2_idle_loop() -> None:
                     int(job.get("lane", 2)),
                     "home_pc",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                err_msg = str(exc)[:500]
+                traceback.print_exc(file=sys.stderr)
+                await asyncio.to_thread(
+                    _update_supabase_song,
+                    job["song_id"],
+                    {"status": "failed", "error_message": err_msg},
+                )
+                await asyncio.to_thread(_update_supabase_job, job["song_id"], "failed", err_msg)
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
                 state["busy_lane2"] = False
@@ -236,9 +369,11 @@ async def _lane2_idle_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    task = asyncio.create_task(_lane2_idle_loop())
+    lane1_task = asyncio.create_task(_lane1_worker_loop())
+    lane2_task = asyncio.create_task(_lane2_idle_loop())
     yield
-    task.cancel()
+    lane1_task.cancel()
+    lane2_task.cancel()
 
 
 app = FastAPI(title="BandBox Karaoke Local GPU Worker", lifespan=lifespan)
@@ -255,7 +390,9 @@ def search_youtube(q: str, limit: int = 8) -> dict:
         return {"items": []}
     capped = max(1, min(15, int(limit)))
     cmd = [
-        "yt-dlp",
+        sys.executable,
+        "-m",
+        "yt_dlp",
         "--flat-playlist",
         "--dump-single-json",
         f"ytsearch{capped}:{query}",
@@ -316,34 +453,43 @@ def health() -> dict:
     }
 
 
-@app.post("/process", dependencies=[Depends(_verify_token)])
+@app.get("/stems/{canonical_key}/{audio_format}/{stem}", dependencies=[Depends(_verify_token)])
+def serve_cached_stem(canonical_key: str, audio_format: AudioFormat, stem: str) -> FileResponse:
+    path = _local_stem_path(canonical_key, audio_format, stem)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Stem not found in local worker cache")
+    mime = FORMAT_SPEC[audio_format]["mime"]
+    return FileResponse(path=path, media_type=mime, filename=path.name)
+
+
+@app.post("/process", status_code=202, dependencies=[Depends(_verify_token)])
 async def process_song(req: ProcessRequest) -> dict:
-    fmt: AudioFormat = req.audio_format or config.default_audio_format
-    async with lane1_lock:
-        state["busy_lane1"] = True
-        state["current_song_id"] = req.song_id
-        work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
-        try:
-            fetched = await asyncio.to_thread(
-                fetch_audio_from_youtube, req.source_url, work_dir, req.title, req.artist
-            )
-            return await asyncio.to_thread(
-                _run_pipeline_sync,
-                req.song_id,
-                req.canonical_key,
-                fetched.audio_path,
-                fetched.title,
-                fetched.artist,
-                fetched.duration_sec,
-                fmt,
-                req.replace_existing,
-                req.lane,
-                "home_pc",
-            )
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
-            state["busy_lane1"] = False
-            state["current_song_id"] = None
+    if state["current_song_id"] == req.song_id or req.song_id in queued_song_ids:
+        return {
+            "ok": True,
+            "accepted": True,
+            "alreadyQueued": True,
+            "song_id": req.song_id,
+        }
+
+    queued_song_ids.add(req.song_id)
+    await asyncio.to_thread(
+        _update_supabase_song,
+        req.song_id,
+        {
+            "status": "processing_lane1" if req.lane == 1 else "processing_lane2",
+            "processing_tier": "home_pc",
+            "error_message": None,
+        },
+    )
+    await lane1_queue.put(req)
+    return {
+        "ok": True,
+        "accepted": True,
+        "alreadyQueued": False,
+        "song_id": req.song_id,
+        "queueDepth": lane1_queue.qsize(),
+    }
 
 
 @app.post("/process-upload", dependencies=[Depends(_verify_token)])

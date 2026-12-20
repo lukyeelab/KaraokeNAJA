@@ -35,10 +35,13 @@ export interface DriveStemFile {
   name: string;
   bytes: number;
   mimeType: string;
+  localOnly?: boolean;
 }
 
 export type DriveFilesMap = Partial<Record<StemName, DriveStemFile>> & {
   formats?: Partial<Record<AudioFormat, Partial<Record<StemName, DriveStemFile>>>>;
+  localCached?: boolean;
+  driveUploadError?: string | null;
 };
 
 export interface SongRecord {

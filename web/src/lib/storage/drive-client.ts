@@ -1,4 +1,4 @@
-import type { DriveStemFile } from '../types';
+import type { AudioFormat, DriveStemFile, StemName } from '../types';
 import type { StorageAdapter, UploadInitParams } from './adapter';
 
 /** Google Drive requires every non-final resumable chunk to be a multiple of 256 KiB. */
@@ -178,6 +178,39 @@ export class GoogleDriveGasAdapter implements StorageAdapter {
     };
 
     return data.accessToken;
+  }
+
+  /**
+   * Downloads a stem through the authenticated Next.js server-side proxy
+   * (tries Home PC local cache first for instant LAN speed, then Google Drive 5TB with zero CORS issues).
+   */
+  async downloadStemViaProxy(
+    params: {
+      canonicalKey: string;
+      format: AudioFormat;
+      stem: StemName;
+      fileId?: string;
+    },
+    hostToken: string
+  ): Promise<Blob> {
+    const qs = new URLSearchParams({
+      roomCode: this.roomCode,
+      canonicalKey: params.canonicalKey,
+      format: params.format,
+      stem: params.stem,
+    });
+    if (params.fileId) qs.set('fileId', params.fileId);
+
+    const res = await fetch(`/api/stems/download?${qs.toString()}`, {
+      method: 'GET',
+      headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+    });
+
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error || `โหลดไฟล์เสียง ${params.stem} ไม่สำเร็จ (${res.status})`);
+    }
+    return res.blob();
   }
 
   /**

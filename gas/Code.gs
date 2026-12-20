@@ -86,7 +86,7 @@ function resolveRootFolderId(token) {
     const checkUrl =
       'https://www.googleapis.com/drive/v3/files/' +
       encodeURIComponent(configuredId) +
-      '?fields=id,name,trashed';
+      '?fields=id,name,trashed&supportsAllDrives=true';
     const res = UrlFetchApp.fetch(checkUrl, {
       method: 'get',
       headers: { Authorization: 'Bearer ' + token },
@@ -169,7 +169,7 @@ function handleInitResumableUpload(body) {
   }
 
   const res = UrlFetchApp.fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,mimeType',
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,mimeType',
     {
       method: 'post',
       headers: headers,
@@ -241,7 +241,7 @@ function ensureSongFolder(folderDisplayName, canonicalKey, rootFolderId, token) 
   const searchUrl =
     'https://www.googleapis.com/drive/v3/files?q=' +
     encodeURIComponent(q) +
-    '&fields=files(id,name)&pageSize=1';
+    '&fields=files(id,name)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true';
 
   const searchRes = UrlFetchApp.fetch(searchUrl, {
     method: 'get',
@@ -272,7 +272,7 @@ function ensureFolder(folderName, parentId, token) {
   const searchUrl =
     'https://www.googleapis.com/drive/v3/files?q=' +
     encodeURIComponent(q) +
-    '&fields=files(id,name)&pageSize=1';
+    '&fields=files(id,name)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true';
 
   const searchRes = UrlFetchApp.fetch(searchUrl, {
     method: 'get',
@@ -295,7 +295,7 @@ function ensureFolder(folderName, parentId, token) {
     payload.parents = [parentId];
   }
 
-  const createRes = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+  const createRes = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files?fields=id&supportsAllDrives=true', {
     method: 'post',
     headers: {
       Authorization: 'Bearer ' + token,
@@ -317,7 +317,7 @@ function listFilesInFolder(folderId, token) {
   const url =
     'https://www.googleapis.com/drive/v3/files?q=' +
     encodeURIComponent(q) +
-    '&fields=files(id,name,mimeType)&pageSize=50';
+    '&fields=files(id,name,mimeType)&pageSize=50&supportsAllDrives=true&includeItemsFromAllDrives=true';
 
   const res = UrlFetchApp.fetch(url, {
     method: 'get',
@@ -331,7 +331,10 @@ function listFilesInFolder(folderId, token) {
 }
 
 function trashDriveFile(fileId, token) {
-  const url = 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(fileId);
+  const url =
+    'https://www.googleapis.com/drive/v3/files/' +
+    encodeURIComponent(fileId) +
+    '?supportsAllDrives=true';
   const res = UrlFetchApp.fetch(url, {
     method: 'patch',
     headers: {

@@ -3,6 +3,7 @@ import {
   addSongToQueue,
   getRoomByCode,
   getRoomQueue,
+  getSongById,
   mutateQueueItem,
   verifyHostToken,
 } from '@/lib/data/room-store';
@@ -169,6 +170,23 @@ export async function PATCH(
       audioFormat: body.audioFormat,
       replaceExisting: body.replaceExisting,
     });
+
+    if (result.promotedToLane1SongId) {
+      const promotedSong = await getSongById(result.promotedToLane1SongId);
+      if (promotedSong && promotedSong.sourceType === 'youtube') {
+        void triggerLane1Dispatch(req.nextUrl.origin, {
+          song_id: promotedSong.id,
+          canonical_key: promotedSong.canonicalKey,
+          source_url: promotedSong.sourceUrl,
+          title: promotedSong.title,
+          artist: promotedSong.artist,
+          audio_format: body.audioFormat ?? promotedSong.audioFormat,
+          replace_existing: body.replaceExisting ?? room.settings.replaceExistingFormat,
+          lane: 1,
+        });
+      }
+    }
+
     return NextResponse.json(result);
   } catch (err) {
     return NextResponse.json(

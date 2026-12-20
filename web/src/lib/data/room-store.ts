@@ -852,6 +852,19 @@ export async function mutateQueueItem(
   return { ok: false };
 }
 
+export async function getSongById(songId: string): Promise<SongRecord | null> {
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data } = await sb
+      .from('songs_cache')
+      .select('*')
+      .eq('id', songId)
+      .maybeSingle();
+    return data ? mapSupabaseSong(data as Record<string, unknown>) : null;
+  }
+  return getDevState().songs.get(songId) ?? null;
+}
+
 export async function searchCachedSongs(query: string): Promise<SlimQueueSong[]> {
   const q = query.trim().toLowerCase();
   const sb = getSupabaseServerClient();

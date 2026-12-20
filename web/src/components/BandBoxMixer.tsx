@@ -1,11 +1,25 @@
 'use client';
 
 import type { CSSProperties } from 'react';
-import { Disc3, Drum, Guitar, Mic2, RotateCcw, Sliders, Volume2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Disc3,
+  Drum,
+  Guitar,
+  Loader2,
+  Mic2,
+  RotateCcw,
+  Sliders,
+  Volume2,
+  Zap,
+} from 'lucide-react';
 import {
   AUDIO_FORMAT_META,
   STEM_NAMES,
   type AudioFormat,
+  type SongStatus,
   type StemFlags,
   type StemLevels,
   type StemName,
@@ -23,6 +37,14 @@ interface BandBoxMixerProps {
   lockDrumsPitch: boolean;
   audioFormat: AudioFormat;
   engineBackend: string;
+  engineLoaded: boolean;
+  audioUnlockNeeded?: boolean;
+  songStatus?: SongStatus | null;
+  songErrorMessage?: string | null;
+  driveUploadWarning?: string | null;
+  isLoadingStems?: boolean;
+  isDispatchingAi?: boolean;
+  hasActiveSong?: boolean;
   disabled?: boolean;
   onLevelChange: (stem: StemName, value: number) => void;
   onToggleMute: (stem: StemName) => void;
@@ -33,6 +55,8 @@ interface BandBoxMixerProps {
   onToggleLockDrumsPitch: () => void;
   onResetAll: () => void;
   onOpenSettings: () => void;
+  onTriggerAiSeparation?: () => void;
+  onUnlockAudio?: () => void;
 }
 
 const STEM_UI: Record<
@@ -65,6 +89,14 @@ export function BandBoxMixer({
   lockDrumsPitch,
   audioFormat,
   engineBackend,
+  engineLoaded,
+  audioUnlockNeeded,
+  songStatus,
+  songErrorMessage,
+  driveUploadWarning,
+  isLoadingStems,
+  isDispatchingAi,
+  hasActiveSong,
   disabled,
   onLevelChange,
   onToggleMute,
@@ -75,9 +107,14 @@ export function BandBoxMixer({
   onToggleLockDrumsPitch,
   onResetAll,
   onOpenSettings,
+  onTriggerAiSeparation,
+  onUnlockAudio,
 }: BandBoxMixerProps) {
   const anySolo = STEM_NAMES.some((s) => solo[s]);
   const formatMeta = AUDIO_FORMAT_META[audioFormat];
+  const stemsDisabled = Boolean(disabled || !engineLoaded);
+  const isProcessing =
+    songStatus === 'processing_lane1' || songStatus === 'processing_lane2' || Boolean(isDispatchingAi);
 
   return (
     <section
@@ -113,7 +150,7 @@ export function BandBoxMixer({
           <button
             type="button"
             onClick={onResetAll}
-            disabled={disabled}
+            disabled={stemsDisabled}
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -122,8 +159,93 @@ export function BandBoxMixer({
         </div>
       </div>
 
+      {/* Live Engine / AI Separation Status Banner */}
+      <div className="mb-4">
+        {disabled ? (
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span>
+              โหมด <strong>Karaoke Direct</strong> (คลิปนี้เป็นคาราโอเกะอยู่แล้ว — ข้ามการแยกเสียง 4 แทร็ก)
+            </span>
+          </div>
+        ) : audioUnlockNeeded && engineLoaded ? (
+          <button
+            type="button"
+            onClick={onUnlockAudio}
+            className="flex w-full animate-pulse items-center justify-center gap-2 rounded-xl border border-[#ff5a1f]/60 bg-[#ff5a1f]/20 px-4 py-3 text-sm font-bold text-amber-100 shadow-lg hover:bg-[#ff5a1f]/30"
+          >
+            <Zap className="h-4 w-4 text-[#ff8c3a]" />
+            แยกเสียงเสร็จแล้ว! กดเพื่อเปิดเสียง 4 แทร็กและเริ่มปรับเสียง
+          </button>
+        ) : engineLoaded ? (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
+              <span className="inline-flex items-center gap-2 font-semibold">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                4-CH STEM AI พร้อมใช้งาน — ปรับเสียง Vocals / Guitar / Drums / Others ได้ทันที!
+              </span>
+              {engineBackend === 'web-audio-fallback' && (
+                <span className="text-[11px] text-amber-200/90">
+                  โหมด WebAudio (เปิดผ่าน localhost หรือ HTTPS เพื่อปรับคีย์แยกความเร็ว)
+                </span>
+              )}
+            </div>
+            {driveUploadWarning && (
+              <div className="flex items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span className="truncate">
+                  แยก 4 แทร็กเล่นได้แล้ว (เก็บในคอมบ้าน) — ยังอัปขึ้น Google Drive ไม่ได้: {driveUploadWarning}
+                </span>
+              </div>
+            )}
+          </div>
+        ) : isLoadingStems ? (
+          <div className="flex items-center gap-2.5 rounded-xl border border-cyan-400/35 bg-cyan-500/10 px-3.5 py-2.5 text-xs text-cyan-200">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-cyan-300" />
+            <span>กำลังโหลดไฟล์ 4 แทร็ก ({formatMeta.badge}) เข้าเครื่อง...</span>
+          </div>
+        ) : isProcessing ? (
+          <div className="flex items-center gap-2.5 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />
+            <span>
+              กำลังแยกเสียง 4 แทร็กด้วยการ์ดจอ GTX 1060 (~30–50 วินาที)... เสร็จแล้วจะสลับมาปรับเสียงได้ทันที!
+            </span>
+          </div>
+        ) : hasActiveSong ? (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              <div className="min-w-0">
+                <p className="font-semibold">
+                  ตอนนี้กำลังเล่นเสียงจาก YouTube ปกติ จึงยังปรับแยกชิ้นไม่ได้ (รอแยก 4 แทร็กก่อน)
+                </p>
+                {songErrorMessage && (
+                  <p className="mt-0.5 truncate text-[11px] text-rose-300">
+                    สาเหตุล่าสุด: {songErrorMessage}
+                  </p>
+                )}
+              </div>
+            </div>
+            {onTriggerAiSeparation && (
+              <button
+                type="button"
+                onClick={onTriggerAiSeparation}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#ff5a1f] px-3.5 py-2 text-xs font-bold text-white shadow-lg shadow-[#ff5a1f]/30 transition hover:bg-[#ff6d38]"
+              >
+                <Zap className="h-3.5 w-3.5" />
+                แยก 4 แทร็กด้วย GTX 1060 ตอนนี้
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-slate-400">
+            เพิ่มเพลงจากคิวด้านขวา ระบบจะแยกเสียง 4 ช่องให้ปรับอิสระอัตโนมัติ
+          </div>
+        )}
+      </div>
+
       {/* 4 Stem Channel Strips */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 ${stemsDisabled ? 'opacity-55' : ''}`}>
         {STEM_NAMES.map((stem) => {
           const ui = STEM_UI[stem];
           const Icon = ui.icon;
@@ -190,7 +312,7 @@ export function BandBoxMixer({
                 max={100}
                 step={1}
                 value={level}
-                disabled={disabled}
+                disabled={stemsDisabled}
                 aria-valuetext={`${level}%`}
                 onChange={(e) => onLevelChange(stem, Number(e.target.value))}
                 className="studio-slider"
@@ -202,25 +324,25 @@ export function BandBoxMixer({
                 <div className="flex gap-1">
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={stemsDisabled}
                     onClick={() => onLevelChange(stem, 0)}
-                    className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10"
+                    className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
                   >
                     0%
                   </button>
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={stemsDisabled}
                     onClick={() => onLevelChange(stem, 50)}
-                    className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10"
+                    className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
                   >
                     50%
                   </button>
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={stemsDisabled}
                     onClick={() => onLevelChange(stem, 100)}
-                    className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10"
+                    className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
                   >
                     100%
                   </button>
@@ -229,9 +351,9 @@ export function BandBoxMixer({
                 <div className="flex gap-1">
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={stemsDisabled}
                     onClick={() => onToggleMute(stem)}
-                    className={`rounded px-2 py-1 font-mono-tech text-[11px] font-bold transition ${
+                    className={`rounded px-2 py-1 font-mono-tech text-[11px] font-bold transition disabled:opacity-40 ${
                       isMuted
                         ? 'bg-rose-500 text-white'
                         : 'bg-white/8 text-slate-300 hover:bg-white/15'
@@ -241,9 +363,9 @@ export function BandBoxMixer({
                   </button>
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={stemsDisabled}
                     onClick={() => onToggleSolo(stem)}
-                    className={`rounded px-2 py-1 font-mono-tech text-[11px] font-bold transition ${
+                    className={`rounded px-2 py-1 font-mono-tech text-[11px] font-bold transition disabled:opacity-40 ${
                       isSolo
                         ? 'bg-amber-400 text-slate-950'
                         : 'bg-white/8 text-slate-300 hover:bg-white/15'
@@ -261,7 +383,7 @@ export function BandBoxMixer({
       {/* Pitch, Tempo & Master Controls */}
       <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
         {/* Pitch Shift */}
-        <div className="rounded-xl border border-white/10 bg-[#181e2d] p-3.5">
+        <div className={`rounded-xl border border-white/10 bg-[#181e2d] p-3.5 ${stemsDisabled ? 'opacity-55' : ''}`}>
           <div className="mb-1 flex items-center justify-between">
             <label htmlFor="pitch-slider" className="text-xs font-semibold text-slate-200">
               คีย์เสียง (PITCH KEY)
@@ -277,7 +399,7 @@ export function BandBoxMixer({
             max={6}
             step={1}
             value={pitchSemitones}
-            disabled={disabled}
+            disabled={stemsDisabled}
             aria-valuetext={`${pitchSemitones} semitones`}
             onChange={(e) => onPitchChange(Number(e.target.value))}
             className="studio-slider"
@@ -287,7 +409,7 @@ export function BandBoxMixer({
             <div className="flex gap-1">
               <button
                 type="button"
-                disabled={disabled || pitchSemitones <= -6}
+                disabled={stemsDisabled || pitchSemitones <= -6}
                 onClick={() => onPitchChange(pitchSemitones - 1)}
                 className="rounded-md bg-white/8 px-2.5 py-1 font-mono-tech text-xs font-bold hover:bg-white/15 disabled:opacity-35"
               >
@@ -295,15 +417,15 @@ export function BandBoxMixer({
               </button>
               <button
                 type="button"
-                disabled={disabled}
+                disabled={stemsDisabled}
                 onClick={() => onPitchChange(0)}
-                className="rounded-md bg-white/8 px-2.5 py-1 font-mono-tech text-xs hover:bg-white/15"
+                className="rounded-md bg-white/8 px-2.5 py-1 font-mono-tech text-xs hover:bg-white/15 disabled:opacity-35"
               >
                 0
               </button>
               <button
                 type="button"
-                disabled={disabled || pitchSemitones >= 6}
+                disabled={stemsDisabled || pitchSemitones >= 6}
                 onClick={() => onPitchChange(pitchSemitones + 1)}
                 className="rounded-md bg-white/8 px-2.5 py-1 font-mono-tech text-xs font-bold hover:bg-white/15 disabled:opacity-35"
               >
@@ -314,6 +436,7 @@ export function BandBoxMixer({
               <input
                 type="checkbox"
                 checked={lockDrumsPitch}
+                disabled={stemsDisabled}
                 onChange={onToggleLockDrumsPitch}
                 className="h-3.5 w-3.5 accent-[#ff5a1f]"
               />
@@ -339,7 +462,7 @@ export function BandBoxMixer({
             max={1.25}
             step={0.05}
             value={tempoRate}
-            disabled={disabled}
+            disabled={!hasActiveSong && !engineLoaded}
             aria-valuetext={`${Math.round(tempoRate * 100)}% speed`}
             onChange={(e) => onTempoChange(Number(e.target.value))}
             className="studio-slider"
@@ -350,9 +473,9 @@ export function BandBoxMixer({
               <button
                 key={preset}
                 type="button"
-                disabled={disabled}
+                disabled={!hasActiveSong && !engineLoaded}
                 onClick={() => onTempoChange(preset)}
-                className={`rounded-md px-2.5 py-1 font-mono-tech text-xs transition ${
+                className={`rounded-md px-2.5 py-1 font-mono-tech text-xs transition disabled:opacity-40 ${
                   Math.abs(tempoRate - preset) < 0.01
                     ? 'bg-cyan-400/20 text-cyan-200 ring-1 ring-cyan-400/50'
                     : 'bg-white/8 text-slate-300 hover:bg-white/15'
@@ -394,9 +517,9 @@ export function BandBoxMixer({
             <span>โหมดคาราโอเกะด่วน:</span>
             <button
               type="button"
-              disabled={disabled}
+              disabled={stemsDisabled}
               onClick={() => onLevelChange('vocals', levels.vocals > 10 ? 0 : 100)}
-              className="rounded-md bg-[#ff5a1f]/20 px-2.5 py-1 font-semibold text-[#ff8c3a] ring-1 ring-[#ff5a1f]/40 hover:bg-[#ff5a1f]/30"
+              className="rounded-md bg-[#ff5a1f]/20 px-2.5 py-1 font-semibold text-[#ff8c3a] ring-1 ring-[#ff5a1f]/40 hover:bg-[#ff5a1f]/30 disabled:opacity-40"
             >
               {levels.vocals > 10 ? 'ตัดเสียงร้อง 0%' : 'เปิดเสียงร้อง 100%'}
             </button>

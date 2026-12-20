@@ -44,7 +44,12 @@ export default function HostStagePage() {
   const engineRef = useRef<StemMixerEngine | null>(null);
   const stageRef = useRef<StagePlayerHandle | null>(null);
   const preloadingKeysRef = useRef<Set<string>>(new Set());
-  const activeSongKeyRef = useRef<string | null>(null);
+  const activeQueueItemIdRef = useRef<string | null>(null);
+  const loadedStemsKeyRef = useRef<string | null>(null);
+  const appliedWorkerLyricsRef = useRef<string | null>(null);
+  const autoDispatchedSongIdsRef = useRef<Set<string>>(new Set());
+  const currentTimeSecRef = useRef(0);
+  const isPlayingRef = useRef(false);
 
   const [hostToken, setHostToken] = useState<string>('');
   const [room, setRoom] = useState<RoomRecord | null>(null);
@@ -62,7 +67,11 @@ export default function HostStagePage() {
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
   const [mvIntroEndSec, setMvIntroEndSec] = useState(0);
   const [activeCanonicalKey, setActiveCanonicalKey] = useState<string | null>(null);
+  const [lyricsAlignedByWorker, setLyricsAlignedByWorker] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [isLoadingStems, setIsLoadingStems] = useState(false);
+  const [isDispatchingAi, setIsDispatchingAi] = useState(false);
+  const [audioUnlockNeeded, setAudioUnlockNeeded] = useState(false);
 
   // Mixer UI state synced from StemMixerEngine
   const [engineLoaded, setEngineLoaded] = useState(false);
@@ -87,6 +96,9 @@ export default function HostStagePage() {
   const [tabletCapability, setTabletCapability] = useState<TabletCapabilityReport | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStats>({ songCount: 0, totalBytes: 0, entries: [] });
   const [cachedKeys, setCachedKeys] = useState<Set<string>>(new Set());
+
+  currentTimeSecRef.current = currentTimeSec;
+  isPlayingRef.current = isPlaying;
 
   const showToast = useCallback((msg: string) => {
     setStatusBanner(msg);
@@ -192,7 +204,7 @@ export default function HostStagePage() {
     await fetchHostQueue();
   }, [roomCode, hostToken, fetchHostQueue, syncEngineSnapshot]);
 
-  // Initialize StemMixerEngine once on client
+  // Initialize StemMixerEngine once on client + unlock AudioContext on first user interaction
   useEffect(() => {
     const engine = new StemMixerEngine();
     engineRef.current = engine;
@@ -200,13 +212,30 @@ export default function HostStagePage() {
       syncEngineSnapshot();
       void handleSkipNext();
     });
+
+    const handleUserGesture = () => {
+      void engine.unlockAudio();
+    };
+    window.addEventListener('pointerdown', handleUserGesture, { passive: true });
+    window.addEventListener('keydown', handleUserGesture, { passive: true });
+
     return () => {
+      window.removeEventListener('pointerdown', handleUserGesture);
+      window.removeEventListener('keydown', handleUserGesture);
       void engine.dispose();
       engineRef.current = null;
     };
   }, [handleSkipNext, syncEngineSnapshot]);
 
-  // Host Realtime subscription (1 connection on Host Tablet!) + dev fallback poll
+  // Host Realtime subscription (1 connection on Host Tablet!) + smart polling while AI is processing
+  const activePlayingSongStatus = playing?.mode === 'stem_ai' ? playing.song.status : null;
+  const pollIntervalMs =
+    activePlayingSongStatus === 'pending' ||
+    activePlayingSongStatus === 'processing_lane1' ||
+    activePlayingSongStatus === 'processing_lane2'
+      ? 3000
+      : 15000;
+
   useEffect(() => {
     void fetchHostQueue();
 
@@ -229,26 +258,31 @@ export default function HostStagePage() {
 
     const fallbackTimer = setInterval(() => {
       void fetchHostQueue();
-    }, sb ? 15000 : 3500);
+    }, sb ? pollIntervalMs : 3500);
 
     return () => {
       clearInterval(fallbackTimer);
       unsubscribe?.();
     };
-  }, [roomCode, fetchHostQueue]);
+  }, [roomCode, fetchHostQueue, pollIntervalMs]);
 
-  // Silent Background Preloader: downloads Top 3 ready songs from Google Drive into IndexedDB
+  // Silent Background Preloader: downloads Top 3 ready songs via authenticated proxy into IndexedDB
   useEffect(() => {
-    if (!hostToken || !room) return;
+    if (!room) return;
     const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
     const top3 = queued.slice(0, 3);
 
     for (const item of top3) {
       const song = item.song as SongRecord;
+      const hasStemsSource = Boolean(
+        song.driveFiles?.vocals?.fileId ||
+          song.driveFiles?.localCached ||
+          song.driveFiles?.vocals?.localOnly
+      );
       if (
         item.mode !== 'stem_ai' ||
         song.status !== 'ready' ||
-        !song.driveFiles?.vocals?.fileId ||
+        !hasStemsSource ||
         cachedKeys.has(song.canonicalKey) ||
         preloadingKeysRef.current.has(song.canonicalKey)
       ) {
@@ -260,9 +294,16 @@ export default function HostStagePage() {
         try {
           const blobs = {} as Record<StemName, Blob>;
           for (const stem of STEM_NAMES) {
-            const fileMeta = song.driveFiles[stem];
-            if (!fileMeta?.fileId) return;
-            blobs[stem] = await adapter.downloadStem(fileMeta.fileId, hostToken);
+            const fileMeta = song.driveFiles?.[stem];
+            blobs[stem] = await adapter.downloadStemViaProxy(
+              {
+                canonicalKey: song.canonicalKey,
+                format: song.audioFormat,
+                stem,
+                fileId: fileMeta?.fileId || undefined,
+              },
+              hostToken
+            );
           }
           await karaokeCache.put(
             {
@@ -279,7 +320,7 @@ export default function HostStagePage() {
           await refreshCacheStats();
           showToast(`แคช "${song.title}" ลง IndexedDB พร้อมร้องแล้ว`);
         } catch {
-          // Will retry on play if Drive token/config not set
+          // Will retry on play if worker/Drive temporarily unavailable
         } finally {
           preloadingKeysRef.current.delete(song.canonicalKey);
         }
@@ -287,114 +328,272 @@ export default function HostStagePage() {
     }
   }, [queued, hostToken, room, roomCode, cachedKeys, refreshCacheStats, showToast]);
 
-  // Load currently playing queue item onto the Stage + Mixer
+  const handleTriggerAiSeparation = useCallback(
+    async (targetSong?: SongRecord) => {
+      const song = targetSong ?? ((playing?.song as SongRecord | undefined) ?? null);
+      if (!song || song.sourceType !== 'youtube') return;
+
+      setIsDispatchingAi(true);
+      try {
+        const res = await fetch('/api/worker/dispatch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            song_id: song.id,
+            canonical_key: song.canonicalKey,
+            source_url: song.sourceUrl,
+            title: song.title,
+            artist: song.artist,
+            audio_format: room?.settings.audioFormat ?? song.audioFormat ?? 'flac',
+            replace_existing: room?.settings.replaceExistingFormat ?? false,
+            lane: 1,
+          }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { note?: string; error?: string };
+          showToast(err.note || err.error || 'ไม่สามารถส่งงานแยกเสียงไปยัง GPU Worker ได้');
+          return;
+        }
+        showToast('ส่งเข้าการ์ดจอ GTX 1060 แยก 4 แทร็กแล้ว (~30–50 วิ เสร็จแล้วจะสลับให้อัตโนมัติ)');
+        await fetchHostQueue();
+      } catch {
+        showToast('เชื่อมต่อ GPU Worker ไม่สำเร็จ');
+      } finally {
+        setIsDispatchingAi(false);
+      }
+    },
+    [playing, room, fetchHostQueue, showToast]
+  );
+
+  // 1) Track switch effect: ONLY resets timeline/engine when switching to a DIFFERENT queue item!
   useEffect(() => {
-    if (!playing) return;
+    if (!playing) {
+      activeQueueItemIdRef.current = null;
+      loadedStemsKeyRef.current = null;
+      appliedWorkerLyricsRef.current = null;
+      return;
+    }
+    if (activeQueueItemIdRef.current === playing.id) return;
+    activeQueueItemIdRef.current = playing.id;
+    loadedStemsKeyRef.current = null;
+    appliedWorkerLyricsRef.current = null;
+
     const song = playing.song as SongRecord;
-    const key = `${playing.id}:${song.status}:${song.audioFormat}`;
-    if (activeSongKeyRef.current === key) return;
-    activeSongKeyRef.current = key;
+    const hasWorkerLyrics = Boolean(song.lyricsSynced && song.lyricsSynced.length > 0);
 
     setStageTitle(song.title);
     setStageArtist(song.artist);
     setStageYoutubeId(song.youtubeId);
     setStageMode(playing.mode);
-    setStageLyrics(song.lyricsSynced || []);
+    setStageLyrics(hasWorkerLyrics ? song.lyricsSynced : []);
+    setLyricsAlignedByWorker(hasWorkerLyrics);
     setActiveCanonicalKey(song.canonicalKey);
     setMvIntroEndSec(0);
     setCurrentTimeSec(0);
     setDurationSec(song.durationSec || 0);
     setIsPlaying(false);
     setEngineLoaded(false);
-    void engineRef.current?.pause();
+    setAudioUnlockNeeded(false);
+    void engineRef.current?.unload().then(syncEngineSnapshot);
 
-    // Restore saved per-song lyrics offset if the user previously calibrated this exact MV
+    const offsetStorageKey = `bandbox_lyrics_offset_${song.canonicalKey}_${hasWorkerLyrics ? 'aligned' : 'raw'}`;
     const savedOffsetRaw =
-      typeof window !== 'undefined'
-        ? localStorage.getItem(`bandbox_lyrics_offset_${song.canonicalKey}`)
-        : null;
+      typeof window !== 'undefined' ? localStorage.getItem(offsetStorageKey) : null;
     const hasSavedOffset = savedOffsetRaw !== null && Number.isFinite(Number(savedOffsetRaw));
     setSyncOffsetMs(hasSavedOffset ? Number(savedOffsetRaw) : 0);
 
     if (playing.mode === 'karaoke_direct') {
-      void engineRef.current?.pause();
-      syncEngineSnapshot();
       showToast(`โหมด Direct Karaoke: "${song.title}" (ข้าม Stem AI)`);
       return;
     }
 
     // Fetch LRCLIB synced lyrics + SponsorBlock MV story-intro timing
-    if (!song.lyricsSynced || song.lyricsSynced.length === 0) {
-      const ytQuery = song.youtubeId ? `&youtubeId=${encodeURIComponent(song.youtubeId)}` : '';
-      void fetch(
-        `/api/lyrics?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist)}${ytQuery}`
-      )
-        .then((r) => r.json())
-        .then(
-          (data: {
-            lines?: SyncedLine[];
-            mvIntroEndSec?: number;
-            suggestedOffsetMs?: number;
-          }) => {
+    // (When worker already saved MV-aligned lyrics, only use mvIntroEndSec for the Skip Intro button — never double-shift!)
+    const ytQuery = song.youtubeId ? `&youtubeId=${encodeURIComponent(song.youtubeId)}` : '';
+    void fetch(
+      `/api/lyrics?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist)}${ytQuery}`
+    )
+      .then((r) => r.json())
+      .then(
+        (data: {
+          lines?: SyncedLine[];
+          mvIntroEndSec?: number;
+          suggestedOffsetMs?: number;
+        }) => {
+          if (activeQueueItemIdRef.current !== playing.id) return;
+          if (data.mvIntroEndSec && data.mvIntroEndSec > 3) {
+            setMvIntroEndSec(data.mvIntroEndSec);
+          }
+          if (!hasWorkerLyrics) {
             if (data.lines && data.lines.length > 0) setStageLyrics(data.lines);
-            if (data.mvIntroEndSec && data.mvIntroEndSec > 3) {
-              setMvIntroEndSec(data.mvIntroEndSec);
-              if (!hasSavedOffset && typeof data.suggestedOffsetMs === 'number') {
-                setSyncOffsetMs(data.suggestedOffsetMs);
-                const mins = Math.floor(data.mvIntroEndSec / 60);
-                const secs = Math.floor(data.mvIntroEndSec % 60);
-                showToast(
-                  `ตรวจพบช่วงเกริ่นนำ MV (${mins}:${String(secs).padStart(2, '0')}) — ซิงค์เนื้อเพลงให้อัตโนมัติแล้ว!`
-                );
-              }
+            if (
+              data.mvIntroEndSec &&
+              data.mvIntroEndSec > 3 &&
+              !hasSavedOffset &&
+              typeof data.suggestedOffsetMs === 'number'
+            ) {
+              setSyncOffsetMs(data.suggestedOffsetMs);
+              const mins = Math.floor(data.mvIntroEndSec / 60);
+              const secs = Math.floor(data.mvIntroEndSec % 60);
+              showToast(
+                `ตรวจพบช่วงเกริ่นนำ MV (${mins}:${String(secs).padStart(2, '0')}) — ซิงค์เนื้อเพลงให้อัตโนมัติแล้ว!`
+              );
             }
           }
-        )
-        .catch(() => {});
+        }
+      )
+      .catch(() => {});
+  }, [playing, showToast, syncEngineSnapshot]);
+
+  // 2) Apply worker's MV-aligned lyrics smoothly when they arrive mid-song without double-shifting offset
+  useEffect(() => {
+    if (!playing || playing.mode !== 'stem_ai') return;
+    const song = playing.song as SongRecord;
+    if (!song.lyricsSynced || song.lyricsSynced.length === 0) return;
+    const lyricsKey = `${playing.id}:${song.lyricsSynced.length}:${song.lyricsSource}`;
+    if (appliedWorkerLyricsRef.current === lyricsKey) return;
+    appliedWorkerLyricsRef.current = lyricsKey;
+
+    setStageLyrics(song.lyricsSynced);
+    setLyricsAlignedByWorker(true);
+    const savedAligned =
+      typeof window !== 'undefined'
+        ? localStorage.getItem(`bandbox_lyrics_offset_${song.canonicalKey}_aligned`)
+        : null;
+    setSyncOffsetMs(savedAligned !== null && Number.isFinite(Number(savedAligned)) ? Number(savedAligned) : 0);
+  }, [playing]);
+
+  // 3) Auto-dispatch currently playing pending stem_ai song if Home PC GPU worker is online
+  useEffect(() => {
+    if (!playing || playing.mode !== 'stem_ai') return;
+    const song = playing.song as SongRecord;
+    if (
+      song.status === 'pending' &&
+      song.sourceType === 'youtube' &&
+      workerStatus?.homePc.online &&
+      !autoDispatchedSongIdsRef.current.has(song.id)
+    ) {
+      autoDispatchedSongIdsRef.current.add(song.id);
+      void handleTriggerAiSeparation(song);
     }
+  }, [playing, workerStatus?.homePc.online, handleTriggerAiSeparation]);
 
-    // Try IndexedDB first, then Google Drive if ready
-    void (async () => {
-      const cached = await karaokeCache.get(song.canonicalKey);
-      if (cached && engineRef.current) {
-        await engineRef.current.loadBlobs(cached.stems);
-        if (cached.lyricsSynced.length > 0) setStageLyrics(cached.lyricsSynced);
-        await engineRef.current.play();
-        syncEngineSnapshot();
-        showToast(`เปิดจาก IndexedDB ทันที (${cached.audioFormat.toUpperCase()})`);
-        return;
+  // 4) Seamless 4-Stem Loader & Mid-Song Handoff (IndexedDB first, then authenticated server proxy)
+  useEffect(() => {
+    if (!playing || playing.mode !== 'stem_ai') return;
+    const song = playing.song as SongRecord;
+    const stemsKey = `${playing.id}:${song.canonicalKey}:${song.audioFormat}`;
+    if (loadedStemsKeyRef.current === stemsKey) return;
+
+    const hasRemoteStems = Boolean(
+      song.status === 'ready' &&
+        (song.driveFiles?.vocals?.fileId ||
+          song.driveFiles?.localCached ||
+          song.driveFiles?.vocals?.localOnly)
+    );
+
+    let cancelled = false;
+
+    const activateBlobs = async (
+      blobs: Record<StemName, Blob>,
+      formatLabel: string,
+      fromCache: boolean
+    ) => {
+      const eng = engineRef.current;
+      if (!eng || cancelled || activeQueueItemIdRef.current !== playing.id) return;
+
+      const ytPos = stageRef.current?.ytGetCurrentTime() ?? 0;
+      const resumeSec = ytPos > 0.2 ? ytPos : currentTimeSecRef.current;
+      const wasPlaying = isPlayingRef.current || resumeSec > 0.2;
+
+      await eng.loadBlobs(blobs);
+      if (cancelled || activeQueueItemIdRef.current !== playing.id) return;
+
+      loadedStemsKeyRef.current = stemsKey;
+      await eng.seek(resumeSec);
+      const started = wasPlaying ? await eng.play() : false;
+      syncEngineSnapshot();
+
+      if (wasPlaying && !started && eng.getState().audioContextState !== 'running') {
+        setAudioUnlockNeeded(true);
+        showToast('แยก 4 แทร็กเสร็จแล้ว! กดปุ่มเปิดเสียง 4 แทร็กด้านล่างเพื่อเริ่มปรับเสียง');
+      } else {
+        setAudioUnlockNeeded(false);
+        showToast(
+          fromCache
+            ? `เปิด 4 แทร็กจาก IndexedDB ทันที (${formatLabel})`
+            : `แยก 4 แทร็กเสร็จแล้ว! สลับเข้าสู่ระบบปรับเสียงแยกชิ้น (${formatLabel}) อัตโนมัติ`
+        );
       }
+    };
 
-      if (song.status === 'ready' && song.driveFiles?.vocals?.fileId && hostToken && engineRef.current) {
-        showToast(`กำลังโหลด 4 แทร็ก (${song.audioFormat.toUpperCase()}) จาก Google Drive...`);
-        try {
-          const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
-          const blobs = {} as Record<StemName, Blob>;
-          for (const stem of STEM_NAMES) {
-            blobs[stem] = await adapter.downloadStem(song.driveFiles[stem]!.fileId, hostToken);
+    void (async () => {
+      try {
+        const cached = await karaokeCache.get(song.canonicalKey);
+        if (cached && !cancelled) {
+          if (cached.lyricsSynced.length > 0 && stageLyrics.length === 0) {
+            setStageLyrics(cached.lyricsSynced);
           }
-          await karaokeCache.put(
+          await activateBlobs(cached.stems, cached.audioFormat.toUpperCase(), true);
+          return;
+        }
+
+        if (!hasRemoteStems || !engineRef.current) return;
+
+        setIsLoadingStems(true);
+        showToast(`กำลังโหลด 4 แทร็ก (${song.audioFormat.toUpperCase()}) เข้าสู่เครื่อง...`);
+        const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
+        const blobs = {} as Record<StemName, Blob>;
+        for (const stem of STEM_NAMES) {
+          const fileMeta = song.driveFiles?.[stem];
+          blobs[stem] = await adapter.downloadStemViaProxy(
             {
               canonicalKey: song.canonicalKey,
-              title: song.title,
-              artist: song.artist,
-              audioFormat: song.audioFormat,
-              durationSec: song.durationSec,
-              stems: blobs,
-              lyricsSynced: song.lyricsSynced || [],
+              format: song.audioFormat,
+              stem,
+              fileId: fileMeta?.fileId || undefined,
             },
-            room?.settings.indexedDbQuotaMb ?? 5120
+            hostToken
           );
-          await refreshCacheStats();
-          await engineRef.current.loadBlobs(blobs);
-          await engineRef.current.play();
-          syncEngineSnapshot();
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'โหลดไฟล์จาก Drive ไม่สำเร็จ');
+          if (cancelled) return;
         }
+
+        await karaokeCache.put(
+          {
+            canonicalKey: song.canonicalKey,
+            title: song.title,
+            artist: song.artist,
+            audioFormat: song.audioFormat,
+            durationSec: song.durationSec,
+            stems: blobs,
+            lyricsSynced: song.lyricsSynced || [],
+          },
+          room?.settings.indexedDbQuotaMb ?? 5120
+        );
+        await refreshCacheStats();
+        await activateBlobs(blobs, song.audioFormat.toUpperCase(), false);
+      } catch (err) {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : 'โหลดไฟล์ 4 แทร็กไม่สำเร็จ');
+        }
+      } finally {
+        if (!cancelled) setIsLoadingStems(false);
       }
     })();
-  }, [playing, hostToken, roomCode, room, refreshCacheStats, showToast, syncEngineSnapshot]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    playing,
+    hostToken,
+    roomCode,
+    room?.settings.indexedDbQuotaMb,
+    refreshCacheStats,
+    showToast,
+    syncEngineSnapshot,
+    stageLyrics.length,
+  ]);
 
   // Smooth 60fps animation frame for playback clock & live VU meters
   useEffect(() => {
@@ -521,8 +720,12 @@ export default function HostStagePage() {
               if (engineLoaded && stageMode === 'stem_ai') {
                 const eng = engineRef.current;
                 if (!eng) return;
-                void (isPlaying ? eng.pause() : eng.play()).then(syncEngineSnapshot);
+                void (isPlaying ? eng.pause() : eng.play()).then(() => {
+                  setAudioUnlockNeeded(false);
+                  syncEngineSnapshot();
+                });
               } else if (stageYoutubeId) {
+                void engineRef.current?.unlockAudio();
                 if (isPlaying) {
                   stageRef.current?.ytPause();
                   setIsPlaying(false);
@@ -565,7 +768,8 @@ export default function HostStagePage() {
               setSyncOffsetMs((prev) => {
                 const next = prev + delta;
                 if (activeCanonicalKey) {
-                  localStorage.setItem(`bandbox_lyrics_offset_${activeCanonicalKey}`, String(next));
+                  const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
+                  localStorage.setItem(key, String(next));
                 }
                 return next;
               })
@@ -573,7 +777,8 @@ export default function HostStagePage() {
             onResetSyncOffset={() => {
               setSyncOffsetMs(0);
               if (activeCanonicalKey) {
-                localStorage.removeItem(`bandbox_lyrics_offset_${activeCanonicalKey}`);
+                const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
+                localStorage.removeItem(key);
               }
             }}
             onSyncFirstLineHere={() => {
@@ -581,7 +786,8 @@ export default function HostStagePage() {
               const next = Math.round((stageLyrics[0].start - currentTimeSec) * 1000);
               setSyncOffsetMs(next);
               if (activeCanonicalKey) {
-                localStorage.setItem(`bandbox_lyrics_offset_${activeCanonicalKey}`, String(next));
+                const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
+                localStorage.setItem(key, String(next));
               }
               showToast(
                 `ซิงค์ท่อนแรกตรงนี้แล้ว (${(next / 1000).toFixed(1)}s) และบันทึกไว้ให้เพลงนี้!`
@@ -600,6 +806,16 @@ export default function HostStagePage() {
             lockDrumsPitch={lockDrumsPitch}
             audioFormat={settings.audioFormat}
             engineBackend={engineBackend}
+            engineLoaded={engineLoaded}
+            audioUnlockNeeded={audioUnlockNeeded}
+            songStatus={playing ? (playing.song as SongRecord).status : null}
+            songErrorMessage={playing ? (playing.song as SongRecord).errorMessage : null}
+            driveUploadWarning={
+              playing ? (playing.song as SongRecord).driveFiles?.driveUploadError ?? null : null
+            }
+            isLoadingStems={isLoadingStems}
+            isDispatchingAi={isDispatchingAi}
+            hasActiveSong={Boolean(playing)}
             disabled={stageMode === 'karaoke_direct'}
             onLevelChange={(stem, val) => {
               engineRef.current?.setStemLevel(stem, val);
@@ -615,6 +831,9 @@ export default function HostStagePage() {
             }}
             onMasterVolumeChange={(val) => {
               engineRef.current?.setMasterVolume(val);
+              if (!engineLoaded) {
+                stageRef.current?.ytSetVolume(val);
+              }
               setMasterVolume(val);
             }}
             onPitchChange={(semi) => {
@@ -634,6 +853,20 @@ export default function HostStagePage() {
               void engineRef.current?.resetAll().then(syncEngineSnapshot);
             }}
             onOpenSettings={() => setSettingsOpen(true)}
+            onTriggerAiSeparation={() => void handleTriggerAiSeparation()}
+            onUnlockAudio={() => {
+              const eng = engineRef.current;
+              if (!eng) return;
+              void (async () => {
+                await eng.unlockAudio();
+                const ytPos = stageRef.current?.ytGetCurrentTime() ?? 0;
+                const resumeSec = ytPos > 0.2 ? ytPos : currentTimeSecRef.current;
+                await eng.seek(resumeSec);
+                await eng.play();
+                setAudioUnlockNeeded(false);
+                syncEngineSnapshot();
+              })();
+            }}
           />
         </div>
 

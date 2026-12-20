@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Dict
 
-from config import AudioFormat, WorkerConfig
+from config import AudioFormat, WorkerConfig, resolve_binary
 
 FORMAT_SPEC = {
     "flac": {
@@ -61,7 +61,7 @@ def _detect_device() -> str:
 
 
 def _run_ffmpeg(args: list[str]) -> None:
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
+    cmd = [resolve_binary("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", *args]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg failed: {res.stderr.strip()}")
@@ -86,6 +86,13 @@ def separate_to_four_stems(
     demucs_out = output_dir / "demucs_raw"
     demucs_out.mkdir(parents=True, exist_ok=True)
 
+    # Hybrid Transformer Demucs (htdemucs*) supports at most 7.8s segments
+    effective_segment = (
+        min(config.demucs_segment, 7)
+        if "htdemucs" in config.demucs_model.lower()
+        else config.demucs_segment
+    )
+
     # Run Demucs as an isolated subprocess so GPU VRAM is 100% freed before Whisper runs on 6GB cards
     cmd = [
         sys.executable,
@@ -96,7 +103,7 @@ def separate_to_four_stems(
         "-d",
         device,
         "--segment",
-        str(config.demucs_segment),
+        str(effective_segment),
         "-o",
         str(demucs_out),
         str(input_audio),
