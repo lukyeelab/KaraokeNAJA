@@ -1,0 +1,14 @@
+# Install PyTorch CUDA 12.4 FIRST for NVIDIA GTX 1060 6GB (Pascal sm_61) using Python 3.11/3.12:
+#   pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+#
+# Then install remaining worker dependencies:
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+python-dotenv>=1.0.1
+pydantic>=2.9.0
+requests>=2.32.3
+demucs>=4.0.1
+soundfile>=0.12.1
+faster-whisper>=1.0.3
+yt-dlp>=2025.1.0

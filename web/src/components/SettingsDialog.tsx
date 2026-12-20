@@ -1,0 +1,267 @@
+'use client';
+
+import { useEffect, useId, useRef } from 'react';
+import { Cloud, Cpu, Database, HardDrive, Settings, Trash2, X } from 'lucide-react';
+import {
+  AUDIO_FORMAT_META,
+  type AudioFormat,
+  type RoomSettings,
+  type WorkerHealthStatus,
+} from '@/lib/types';
+import type { TabletCapabilityReport } from '@/lib/ai/tablet-capability';
+import type { CacheStats } from '@/lib/cache/indexeddb-cache';
+
+interface SettingsDialogProps {
+  open: boolean;
+  settings: RoomSettings;
+  workerStatus: WorkerHealthStatus | null;
+  tabletCapability: TabletCapabilityReport | null;
+  cacheStats: CacheStats;
+  onUpdateSettings: (patch: Partial<RoomSettings>) => void;
+  onClearCache: () => void;
+  onRefreshWorkerStatus: () => void;
+  onClose: () => void;
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function SettingsDialog({
+  open,
+  settings,
+  workerStatus,
+  tabletCapability,
+  cacheStats,
+  onUpdateSettings,
+  onClearCache,
+  onRefreshWorkerStatus,
+  onClose,
+}: SettingsDialogProps) {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    else if (!open && dialog.open) dialog.close();
+  }, [open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const handleClose = () => {
+      dialog.returnValue = '';
+      onClose();
+    };
+    dialog.addEventListener('close', handleClose);
+    return () => dialog.removeEventListener('close', handleClose);
+  }, [onClose]);
+
+  const formats: AudioFormat[] = ['flac', 'opus', 'wav'];
+  const usedMb = cacheStats.totalBytes / (1024 * 1024);
+  const pct = Math.min(100, Math.round((usedMb / Math.max(1, settings.indexedDbQuotaMb)) * 100));
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      {...({ closedby: 'any' } as Record<string, string>)}
+      className="studio-dialog"
+    >
+      <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
+        <h1 id={titleId} className="inline-flex items-center gap-2 font-display text-lg font-bold text-white">
+          <Settings className="h-5 w-5 text-[#ff7a2f]" />
+          ตั้งค่าระบบ (Audio Format / AI 3-Tier / Cache)
+        </h1>
+        <button
+          type="button"
+          onClick={() => dialogRef.current?.close()}
+          className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
+          aria-label="ปิด"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+
+      <div className="max-h-[78vh] space-y-5 overflow-y-auto p-5 text-sm">
+        {/* 1. Audio Format Selector (FLAC default + Replace Existing) */}
+        <section className="space-y-2.5">
+          <h2 className="font-display text-xs font-bold uppercase tracking-wider text-amber-300">
+            1. รูปแบบไฟล์เสียงที่เก็บบน Google Drive 5TB
+          </h2>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {formats.map((fmt) => {
+              const meta = AUDIO_FORMAT_META[fmt];
+              const active = settings.audioFormat === fmt;
+              return (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => onUpdateSettings({ audioFormat: fmt })}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    active
+                      ? 'border-[#ff5a1f] bg-[#ff5a1f]/15 text-white'
+                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  <div className="font-mono-tech text-sm font-bold">{meta.badge}</div>
+                  <div className="mt-1 text-[11px] leading-snug text-slate-400">{meta.summary}</div>
+                </button>
+              );
+            })}
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-white/10 bg-black/30 px-3.5 py-2.5 text-xs text-slate-200">
+            <input
+              type="checkbox"
+              checked={settings.replaceExistingFormat}
+              onChange={(e) => onUpdateSettings({ replaceExistingFormat: e.target.checked })}
+              className="h-4 w-4 accent-[#ff5a1f]"
+            />
+            <span>
+              <strong>แทนที่ไฟล์เดิมอัตโนมัติ (Replace Existing)</strong> — ลบไฟล์ฟอร์แมตเก่าบน Drive
+              แล้วอัปโหลดฟอร์แมตที่เลือกใหม่แทนที่
+            </span>
+          </label>
+        </section>
+
+        {/* 2. 3-Tier AI Routing Status */}
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-xs font-bold uppercase tracking-wider text-cyan-300">
+              2. สถานะระบบประมวลผล AI 3 ชั้น (Auto-Fallback)
+            </h2>
+            <button
+              type="button"
+              onClick={onRefreshWorkerStatus}
+              className="text-xs text-cyan-300 underline hover:text-cyan-200"
+            >
+              รีเฟรชสถานะ
+            </button>
+          </div>
+
+          <div className="space-y-2 text-xs">
+            {/* Tier 1 */}
+            <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                  <Cpu className="h-4 w-4 text-cyan-300" />
+                  Tier 1: Tablet WebGPU (เครื่องนี้)
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 font-mono-tech text-[10px] ${
+                    tabletCapability?.supported
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-amber-500/20 text-amber-200'
+                  }`}
+                >
+                  {tabletCapability?.supported ? 'READY' : 'AUTO-SKIP'}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-slate-400">
+                {tabletCapability?.reason || 'กำลังตรวจสอบความสามารถ GPU บนเครื่องนี้...'}
+              </p>
+            </div>
+
+            {/* Tier 2 */}
+            <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                  <HardDrive className="h-4 w-4 text-[#ff7a2f]" />
+                  Tier 2: คอมที่บ้าน (NVIDIA 6GB/12GB + Cloudflare Tunnel)
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 font-mono-tech text-[10px] ${
+                    workerStatus?.homePc.online
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-white/10 text-slate-400'
+                  }`}
+                >
+                  {workerStatus?.homePc.online
+                    ? `ONLINE (${workerStatus.homePc.gpu || 'GPU'})`
+                    : workerStatus?.homePc.configured
+                      ? 'OFFLINE (ปิดคอมอยู่)'
+                      : 'NOT SET'}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-slate-400">
+                รองรับทั้ง Lane 1 (ด่วน) และ Lane 2 (แอบแยกเพลงที่ถูกลบเก็บเข้า Google Drive 5TB ตอนว่าง)
+              </p>
+            </div>
+
+            {/* Tier 3 */}
+            <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                  <Cloud className="h-4 w-4 text-purple-300" />
+                  Tier 3: Modal Cloud GPU (สำรองเมื่อปิดคอม)
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 font-mono-tech text-[10px] ${
+                    workerStatus?.modal.configured
+                      ? 'bg-purple-500/20 text-purple-200'
+                      : 'bg-white/10 text-slate-400'
+                  }`}
+                >
+                  {workerStatus?.modal.configured ? 'STANDBY (LANE 1 ONLY)' : 'NOT SET'}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-slate-400">
+                {workerStatus?.modal.note || 'ป้องกันค่าใช้จ่าย: รับเฉพาะ Lane 1 เพลงเร่งด่วนเท่านั้น'}
+              </p>
+            </div>
+
+            {/* Storage & DB */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="rounded-xl border border-white/10 bg-black/30 p-2.5">
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                  <Database className="h-3.5 w-3.5 text-emerald-300" />
+                  Supabase DB
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  {workerStatus?.supabaseConfigured ? 'เชื่อมต่อ Supabase แล้ว' : 'โหมด Local Dev Store'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-black/30 p-2.5">
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                  <HardDrive className="h-3.5 w-3.5 text-blue-300" />
+                  Google Drive 5TB (`Code.gs`)
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  {workerStatus?.driveConfigured ? 'เชื่อมต่อ Code.gs แล้ว' : 'ยังไม่ตั้งค่า GAS_WEBAPP_URL'}
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 3. IndexedDB Cache on Host Tablet */}
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-xs font-bold uppercase tracking-wider text-emerald-300">
+              3. แคชในเครื่อง Tablet (IndexedDB — โหลดซ้ำ 0.1 วิ)
+            </h2>
+            <button
+              type="button"
+              onClick={onClearCache}
+              className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-500/25"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              ล้างแคชทั้งหมด
+            </button>
+          </div>
+          <div className="rounded-xl border border-white/10 bg-white/5 p-3 text-xs">
+            <div className="mb-1.5 flex justify-between text-slate-300">
+              <span>เก็บแล้ว {cacheStats.songCount} เพลง ({formatMb(cacheStats.totalBytes)})</span>
+              <span className="font-mono-tech">โควต้า {(settings.indexedDbQuotaMb / 1024).toFixed(1)} GB</span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-black/50">
+              <div className="h-full rounded-full bg-emerald-400" style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+        </section>
+      </div>
+    </dialog>
+  );
+}

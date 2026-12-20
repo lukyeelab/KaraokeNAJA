@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+web/node_modules/
+
+# Next.js
+web/.next/
+web/out/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+web/.env.local
+worker/.env
+
+# Python / Worker
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+worker/tmp_jobs/
+worker/separated/
+worker/.cache/
+worker/logs/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db

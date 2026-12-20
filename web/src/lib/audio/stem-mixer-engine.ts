@@ -1,0 +1,479 @@
+import type { StretchNode } from 'signalsmith-stretch';
+import { STEM_NAMES, type StemFlags, type StemLevels, type StemName } from '../types';
+
+export interface StemMeterSnapshot {
+  vocals: number;
+  guitar: number;
+  drums: number;
+  others: number;
+}
+
+export interface MixerEngineState {
+  loaded: boolean;
+  engineBackend: 'signalsmith-stretch' | 'web-audio-fallback' | 'idle';
+  isPlaying: boolean;
+  durationSec: number;
+  currentTimeSec: number;
+  levels: StemLevels;
+  muted: StemFlags;
+  solo: StemFlags;
+  masterVolume: number; // 0..100
+  pitchSemitones: number; // -6..+6
+  tempoRate: number; // 0.75..1.25
+  lockDrumsPitch: boolean;
+}
+
+/**
+ * Browser-only 4-Stem JBL BandBox Trio Web Audio Engine.
+ * - Independent GainNode (0..100%) + Mute/Solo + live RMS AnalyserNode per stem
+ * - Synchronized real-time Pitch (±6 semitones) & Tempo (0.75x..1.25x) via SignalsmithStretch AudioWorklet/WASM
+ * - Optional "Lock Drums Pitch" so kick/snare stay natural when transposing vocal key
+ * - Automatic fallback to standard AudioBufferSourceNode if AudioWorklet is unavailable
+ */
+export class StemMixerEngine {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private stemGains: Partial<Record<StemName, GainNode>> = {};
+  private stemAnalysers: Partial<Record<StemName, AnalyserNode>> = {};
+  private analyserScratch = new Float32Array(256);
+
+  private stretchNodes: Partial<Record<StemName, StretchNode>> = {};
+  private fallbackSources: Partial<Record<StemName, AudioBufferSourceNode>> = {};
+  private buffers: Partial<Record<StemName, AudioBuffer>> = {};
+
+  private backend: MixerEngineState['engineBackend'] = 'idle';
+  private durationSec = 0;
+  private isPlaying = false;
+  private anchorInputSec = 0;
+  private anchorCtxTime = 0;
+
+  private levels: StemLevels = { vocals: 100, guitar: 100, drums: 100, others: 100 };
+  private muted: StemFlags = { vocals: false, guitar: false, drums: false, others: false };
+  private solo: StemFlags = { vocals: false, guitar: false, drums: false, others: false };
+  private masterVolume = 90;
+  private pitchSemitones = 0;
+  private tempoRate = 1.0;
+  private lockDrumsPitch = true;
+
+  private onEndedCallback: (() => void) | null = null;
+  private endedWatcherTimer: ReturnType<typeof setInterval> | null = null;
+
+  getAudioContext(): AudioContext {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx();
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.masterVolume / 100;
+      this.masterGain.connect(this.ctx.destination);
+
+      for (const stem of STEM_NAMES) {
+        const gain = this.ctx.createGain();
+        const analyser = this.ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.72;
+        gain.connect(analyser);
+        analyser.connect(this.masterGain);
+        this.stemGains[stem] = gain;
+        this.stemAnalysers[stem] = analyser;
+      }
+      this.applyGains();
+    }
+    return this.ctx;
+  }
+
+  onEnded(cb: () => void): void {
+    this.onEndedCallback = cb;
+  }
+
+  async loadBuffers(stems: Record<StemName, AudioBuffer>): Promise<MixerEngineState> {
+    const ctx = this.getAudioContext();
+    await this.stopInternal();
+
+    this.buffers = stems;
+    this.durationSec = Math.max(
+      stems.vocals.duration,
+      stems.guitar.duration,
+      stems.drums.duration,
+      stems.others.duration
+    );
+    this.anchorInputSec = 0;
+    this.anchorCtxTime = ctx.currentTime;
+
+    // Try SignalsmithStretch AudioWorklet/WASM first for independent Pitch + Tempo
+    try {
+      const mod = await import('signalsmith-stretch');
+      const SignalsmithStretch = mod.default;
+
+      for (const stem of STEM_NAMES) {
+        const oldNode = this.stretchNodes[stem];
+        if (oldNode) {
+          try {
+            await oldNode.stop();
+            oldNode.disconnect();
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+
+        const buf = stems[stem];
+        const ch0 = buf.getChannelData(0);
+        const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
+        const node = await SignalsmithStretch(ctx, {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        node.connect(this.stemGains[stem]!);
+        await node.addBuffers([new Float32Array(ch0), new Float32Array(ch1)]);
+        this.stretchNodes[stem] = node;
+      }
+      this.backend = 'signalsmith-stretch';
+    } catch {
+      // Fallback: standard Web Audio AudioBufferSourceNode
+      this.stretchNodes = {};
+      this.backend = 'web-audio-fallback';
+    }
+
+    this.applyGains();
+    return this.getState();
+  }
+
+  async loadBlobs(blobs: Record<StemName, Blob>): Promise<MixerEngineState> {
+    const ctx = this.getAudioContext();
+    const decodedEntries = await Promise.all(
+      STEM_NAMES.map(async (stem) => {
+        const ab = await blobs[stem].arrayBuffer();
+        const decoded = await ctx.decodeAudioData(ab.slice(0));
+        return [stem, decoded] as const;
+      })
+    );
+    const map = Object.fromEntries(decodedEntries) as Record<StemName, AudioBuffer>;
+    return this.loadBuffers(map);
+  }
+
+  async loadSingleFileAsDemoSplit(file: File): Promise<MixerEngineState> {
+    const ctx = this.getAudioContext();
+    const ab = await file.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(ab.slice(0));
+    const silent = ctx.createBuffer(decoded.numberOfChannels, decoded.length, decoded.sampleRate);
+    // Places uploaded stereo track on Others + Vocals so user can test pitch/tempo/volume immediately
+    return this.loadBuffers({
+      vocals: silent,
+      guitar: silent,
+      drums: silent,
+      others: decoded,
+    });
+  }
+
+  async play(): Promise<void> {
+    if (this.backend === 'idle' || this.isPlaying) return;
+    const ctx = this.getAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+
+    if (this.anchorInputSec >= this.durationSec - 0.05) {
+      this.anchorInputSec = 0;
+    }
+
+    const startAt = ctx.currentTime + 0.04;
+    this.anchorCtxTime = startAt;
+    this.isPlaying = true;
+
+    if (this.backend === 'signalsmith-stretch') {
+      await Promise.all(
+        STEM_NAMES.map((stem) => {
+          const node = this.stretchNodes[stem];
+          if (!node) return Promise.resolve();
+          const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+          return node.schedule({
+            output: startAt,
+            active: true,
+            input: this.anchorInputSec,
+            rate: this.tempoRate,
+            semitones: semi,
+          });
+        })
+      );
+    } else {
+      this.startFallbackSources(startAt, this.anchorInputSec);
+    }
+
+    this.startEndedWatcher();
+  }
+
+  async pause(): Promise<void> {
+    if (!this.isPlaying || !this.ctx) return;
+    this.anchorInputSec = this.getCurrentTime();
+    this.isPlaying = false;
+    this.stopEndedWatcher();
+
+    if (this.backend === 'signalsmith-stretch') {
+      const now = this.ctx.currentTime;
+      await Promise.all(
+        STEM_NAMES.map((stem) => {
+          const node = this.stretchNodes[stem];
+          if (!node) return Promise.resolve();
+          return node.schedule({ output: now, active: false });
+        })
+      );
+    } else {
+      this.stopFallbackSources();
+    }
+  }
+
+  async seek(targetSec: number): Promise<void> {
+    const clamped = Math.max(0, Math.min(this.durationSec, targetSec));
+    this.anchorInputSec = clamped;
+    if (!this.ctx) return;
+
+    if (!this.isPlaying) return;
+
+    const startAt = this.ctx.currentTime + 0.02;
+    this.anchorCtxTime = startAt;
+
+    if (this.backend === 'signalsmith-stretch') {
+      await Promise.all(
+        STEM_NAMES.map((stem) => {
+          const node = this.stretchNodes[stem];
+          if (!node) return Promise.resolve();
+          const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+          return node.schedule({
+            output: startAt,
+            active: true,
+            input: clamped,
+            rate: this.tempoRate,
+            semitones: semi,
+          });
+        })
+      );
+    } else {
+      this.stopFallbackSources();
+      this.startFallbackSources(startAt, clamped);
+    }
+  }
+
+  setStemLevel(stem: StemName, value: number): void {
+    this.levels[stem] = Math.max(0, Math.min(100, Math.round(value)));
+    this.applyGains();
+  }
+
+  toggleMute(stem: StemName): void {
+    this.muted[stem] = !this.muted[stem];
+    this.applyGains();
+  }
+
+  toggleSolo(stem: StemName): void {
+    this.solo[stem] = !this.solo[stem];
+    this.applyGains();
+  }
+
+  setMasterVolume(value: number): void {
+    this.masterVolume = Math.max(0, Math.min(100, Math.round(value)));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(this.masterVolume / 100, this.ctx.currentTime, 0.015);
+    }
+  }
+
+  async setPitch(semitones: number): Promise<void> {
+    this.pitchSemitones = Math.max(-6, Math.min(6, Math.round(semitones)));
+    await this.syncPitchTempoLive();
+  }
+
+  async setTempo(rate: number): Promise<void> {
+    const clamped = Math.max(0.75, Math.min(1.25, Math.round(rate * 20) / 20));
+    if (this.isPlaying && this.ctx) {
+      this.anchorInputSec = this.getCurrentTime();
+      this.anchorCtxTime = this.ctx.currentTime;
+    }
+    this.tempoRate = clamped;
+    await this.syncPitchTempoLive();
+  }
+
+  async setLockDrumsPitch(locked: boolean): Promise<void> {
+    this.lockDrumsPitch = locked;
+    await this.syncPitchTempoLive();
+  }
+
+  async resetAll(): Promise<void> {
+    this.levels = { vocals: 100, guitar: 100, drums: 100, others: 100 };
+    this.muted = { vocals: false, guitar: false, drums: false, others: false };
+    this.solo = { vocals: false, guitar: false, drums: false, others: false };
+    this.pitchSemitones = 0;
+    this.tempoRate = 1.0;
+    this.applyGains();
+    await this.syncPitchTempoLive();
+  }
+
+  getCurrentTime(): number {
+    if (!this.ctx || !this.isPlaying) return this.anchorInputSec;
+    const elapsed = Math.max(0, this.ctx.currentTime - this.anchorCtxTime);
+    return Math.min(this.durationSec, this.anchorInputSec + elapsed * this.tempoRate);
+  }
+
+  getMeterLevels(): StemMeterSnapshot {
+    const snapshot: StemMeterSnapshot = { vocals: 0, guitar: 0, drums: 0, others: 0 };
+    if (!this.isPlaying) return snapshot;
+
+    for (const stem of STEM_NAMES) {
+      const analyser = this.stemAnalysers[stem];
+      if (!analyser) continue;
+      analyser.getFloatTimeDomainData(this.analyserScratch);
+      let sum = 0;
+      for (let i = 0; i < this.analyserScratch.length; i++) {
+        sum += this.analyserScratch[i] * this.analyserScratch[i];
+      }
+      const rms = Math.sqrt(sum / this.analyserScratch.length);
+      snapshot[stem] = Math.min(100, Math.round(rms * 320));
+    }
+    return snapshot;
+  }
+
+  getState(): MixerEngineState {
+    return {
+      loaded: this.backend !== 'idle',
+      engineBackend: this.backend,
+      isPlaying: this.isPlaying,
+      durationSec: this.durationSec,
+      currentTimeSec: this.getCurrentTime(),
+      levels: { ...this.levels },
+      muted: { ...this.muted },
+      solo: { ...this.solo },
+      masterVolume: this.masterVolume,
+      pitchSemitones: this.pitchSemitones,
+      tempoRate: this.tempoRate,
+      lockDrumsPitch: this.lockDrumsPitch,
+    };
+  }
+
+  async dispose(): Promise<void> {
+    await this.stopInternal();
+    if (this.ctx) {
+      await this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+  }
+
+  private applyGains(): void {
+    const anySolo = STEM_NAMES.some((s) => this.solo[s]);
+    const now = this.ctx?.currentTime ?? 0;
+
+    for (const stem of STEM_NAMES) {
+      const gainNode = this.stemGains[stem];
+      if (!gainNode) continue;
+
+      const audible = anySolo ? this.solo[stem] && !this.muted[stem] : !this.muted[stem];
+      const target = audible ? this.levels[stem] / 100 : 0;
+      if (this.ctx) {
+        gainNode.gain.setTargetAtTime(target, now, 0.015);
+      } else {
+        gainNode.gain.value = target;
+      }
+    }
+  }
+
+  private async syncPitchTempoLive(): Promise<void> {
+    if (!this.ctx || !this.isPlaying) return;
+
+    if (this.backend === 'signalsmith-stretch') {
+      const now = this.ctx.currentTime;
+      const curPos = this.getCurrentTime();
+      this.anchorInputSec = curPos;
+      this.anchorCtxTime = now;
+
+      await Promise.all(
+        STEM_NAMES.map((stem) => {
+          const node = this.stretchNodes[stem];
+          if (!node) return Promise.resolve();
+          const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+          return node.schedule({
+            output: now,
+            active: true,
+            input: curPos,
+            rate: this.tempoRate,
+            semitones: semi,
+          });
+        })
+      );
+    } else {
+      for (const stem of STEM_NAMES) {
+        const src = this.fallbackSources[stem];
+        if (!src) continue;
+        src.playbackRate.value = this.tempoRate;
+        const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+        src.detune.value = semi * 100;
+      }
+    }
+  }
+
+  private startFallbackSources(when: number, offsetSec: number): void {
+    if (!this.ctx) return;
+    for (const stem of STEM_NAMES) {
+      const buf = this.buffers[stem];
+      const gain = this.stemGains[stem];
+      if (!buf || !gain) continue;
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = this.tempoRate;
+      const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+      src.detune.value = semi * 100;
+      src.connect(gain);
+      src.start(when, Math.min(offsetSec, Math.max(0, buf.duration - 0.02)));
+      this.fallbackSources[stem] = src;
+    }
+  }
+
+  private stopFallbackSources(): void {
+    for (const stem of STEM_NAMES) {
+      const src = this.fallbackSources[stem];
+      if (src) {
+        try {
+          src.stop();
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.fallbackSources = {};
+  }
+
+  private async stopInternal(): Promise<void> {
+    this.isPlaying = false;
+    this.stopEndedWatcher();
+    this.stopFallbackSources();
+    if (this.ctx) {
+      const now = this.ctx.currentTime;
+      await Promise.all(
+        STEM_NAMES.map((stem) => {
+          const node = this.stretchNodes[stem];
+          if (!node) return Promise.resolve();
+          return node.schedule({ output: now, active: false }).catch(() => {});
+        })
+      );
+    }
+  }
+
+  private startEndedWatcher(): void {
+    this.stopEndedWatcher();
+    this.endedWatcherTimer = setInterval(() => {
+      if (!this.isPlaying) return;
+      if (this.durationSec > 0 && this.getCurrentTime() >= this.durationSec - 0.08) {
+        void this.pause().then(() => {
+          this.anchorInputSec = this.durationSec;
+          this.onEndedCallback?.();
+        });
+      }
+    }, 150);
+  }
+
+  private stopEndedWatcher(): void {
+    if (this.endedWatcherTimer) {
+      clearInterval(this.endedWatcherTimer);
+      this.endedWatcherTimer = null;
+    }
+  }
+}

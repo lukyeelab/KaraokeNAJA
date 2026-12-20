@@ -1,0 +1,876 @@
+import crypto from 'node:crypto';
+import {
+  DEFAULT_ROOM_SETTINGS,
+  type AudioFormat,
+  type BackgroundJobRecord,
+  type QueueItem,
+  type QueueMode,
+  type RoomRecord,
+  type RoomSettings,
+  type SlimQueueSong,
+  type SongRecord,
+} from '../types';
+import { canonicalizeSource, detectKaraokeDirect, parseArtistTitle } from '../karaoke-detect';
+import { getSupabaseServerClient } from './supabase-client';
+
+interface LocalRoomInternal extends RoomRecord {
+  hostSecretHash: string;
+}
+
+interface LocalDevState {
+  rooms: Map<string, LocalRoomInternal>; // keyed by uppercase room code
+  songs: Map<string, SongRecord>; // keyed by song id
+  songsByCanonical: Map<string, string>; // canonicalKey -> songId
+  queue: Map<string, QueueItem[]>; // keyed by roomId
+  jobs: Map<string, BackgroundJobRecord>; // keyed by songId
+}
+
+const globalRef = globalThis as typeof globalThis & { __bandboxDevState?: LocalDevState };
+
+function getDevState(): LocalDevState {
+  if (!globalRef.__bandboxDevState) {
+    globalRef.__bandboxDevState = {
+      rooms: new Map(),
+      songs: new Map(),
+      songsByCanonical: new Map(),
+      queue: new Map(),
+      jobs: new Map(),
+    };
+  }
+  return globalRef.__bandboxDevState;
+}
+
+export function resetDevStateForTests(): void {
+  globalRef.__bandboxDevState = {
+    rooms: new Map(),
+    songs: new Map(),
+    songsByCanonical: new Map(),
+    queue: new Map(),
+    jobs: new Map(),
+  };
+}
+
+function hashSecret(secret: string): string {
+  return crypto.createHash('sha256').update(secret).digest('hex');
+}
+
+function generateRoomCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += alphabet[crypto.randomInt(0, alphabet.length)];
+  }
+  return code;
+}
+
+function toSlimSong(song: SongRecord): SlimQueueSong {
+  return {
+    id: song.id,
+    canonicalKey: song.canonicalKey,
+    youtubeId: song.youtubeId,
+    title: song.title,
+    artist: song.artist,
+    durationSec: song.durationSec,
+    thumbnailUrl: song.thumbnailUrl,
+    isKaraokeDirect: song.isKaraokeDirect,
+    audioFormat: song.audioFormat,
+    status: song.status,
+    processingTier: song.processingTier,
+  };
+}
+
+function mapSupabaseSong(row: Record<string, unknown>): SongRecord {
+  const canonicalKey = String(row.canonical_key || '');
+  const ytMatch = canonicalKey.startsWith('yt_') ? canonicalKey.slice(3) : null;
+  return {
+    id: String(row.id),
+    canonicalKey,
+    sourceUrl: String(row.source_url || ''),
+    sourceType: (row.source_type as SongRecord['sourceType']) || 'youtube',
+    youtubeId: ytMatch,
+    title: String(row.title || 'Untitled'),
+    artist: String(row.artist || ''),
+    durationSec: Number(row.duration_sec || 0),
+    thumbnailUrl: (row.thumbnail_url as string | null) ?? null,
+    isKaraokeDirect: Boolean(row.is_karaoke_direct),
+    audioFormat: (row.audio_format as AudioFormat) || 'flac',
+    driveFiles: (row.drive_files as SongRecord['driveFiles']) || {},
+    lyricsSynced: (row.lyrics_synced as SongRecord['lyricsSynced']) || [],
+    lyricsSource: (row.lyrics_source as SongRecord['lyricsSource']) || 'none',
+    status: (row.status as SongRecord['status']) || 'pending',
+    processingTier: (row.processing_tier as SongRecord['processingTier']) ?? null,
+    errorMessage: (row.error_message as string | null) ?? null,
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+export async function createRoom(name?: string, requestedCode?: string): Promise<{
+  room: RoomRecord;
+  hostToken: string;
+}> {
+  const code = (requestedCode || generateRoomCode()).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  const hostToken = crypto.randomBytes(24).toString('hex');
+  const hostSecretHash = hashSecret(hostToken);
+  const roomName = (name || 'BandBox Karaoke Stage').trim();
+  const settings: RoomSettings = { ...DEFAULT_ROOM_SETTINGS };
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data, error } = await sb
+      .from('rooms')
+      .insert({
+        code,
+        name: roomName,
+        host_secret_hash: hostSecretHash,
+        settings,
+      })
+      .select('id, code, name, settings, created_at, updated_at')
+      .single();
+
+    if (error || !data) {
+      throw new Error(error?.message || 'Failed to create room in Supabase');
+    }
+
+    return {
+      room: {
+        id: data.id,
+        code: data.code,
+        name: data.name,
+        settings: { ...DEFAULT_ROOM_SETTINGS, ...(data.settings as Partial<RoomSettings>) },
+        createdAt: data.created_at,
+        updatedAt: data.updated_at,
+      },
+      hostToken,
+    };
+  }
+
+  const state = getDevState();
+  const now = new Date().toISOString();
+  const existing = state.rooms.get(code);
+  if (existing) {
+    existing.hostSecretHash = hostSecretHash;
+    return {
+      room: {
+        id: existing.id,
+        code: existing.code,
+        name: existing.name,
+        settings: existing.settings,
+        createdAt: existing.createdAt,
+        updatedAt: existing.updatedAt,
+      },
+      hostToken,
+    };
+  }
+
+  const room: LocalRoomInternal = {
+    id: crypto.randomUUID(),
+    code,
+    name: roomName,
+    settings,
+    hostSecretHash,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.rooms.set(code, room);
+  state.queue.set(room.id, []);
+
+  return {
+    room: {
+      id: room.id,
+      code: room.code,
+      name: room.name,
+      settings: room.settings,
+      createdAt: room.createdAt,
+      updatedAt: room.updatedAt,
+    },
+    hostToken,
+  };
+}
+
+export async function getRoomByCode(code: string): Promise<RoomRecord | null> {
+  const normalized = code.trim().toUpperCase();
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data } = await sb
+      .from('rooms')
+      .select('id, code, name, settings, created_at, updated_at')
+      .eq('code', normalized)
+      .maybeSingle();
+
+    if (!data) return null;
+    return {
+      id: data.id,
+      code: data.code,
+      name: data.name,
+      settings: { ...DEFAULT_ROOM_SETTINGS, ...(data.settings as Partial<RoomSettings>) },
+      createdAt: data.created_at,
+      updatedAt: data.updated_at,
+    };
+  }
+
+  const room = getDevState().rooms.get(normalized);
+  if (!room) return null;
+  return {
+    id: room.id,
+    code: room.code,
+    name: room.name,
+    settings: room.settings,
+    createdAt: room.createdAt,
+    updatedAt: room.updatedAt,
+  };
+}
+
+export async function verifyHostToken(code: string, hostToken?: string | null): Promise<boolean> {
+  if (!hostToken) return false;
+  const normalized = code.trim().toUpperCase();
+  const expectedHash = hashSecret(hostToken);
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data } = await sb
+      .from('rooms')
+      .select('host_secret_hash')
+      .eq('code', normalized)
+      .maybeSingle();
+    return Boolean(data && data.host_secret_hash === expectedHash);
+  }
+
+  const room = getDevState().rooms.get(normalized);
+  return Boolean(room && room.hostSecretHash === expectedHash);
+}
+
+export async function updateRoomSettings(
+  code: string,
+  patch: Partial<RoomSettings>
+): Promise<RoomRecord> {
+  const normalized = code.trim().toUpperCase();
+  const room = await getRoomByCode(normalized);
+  if (!room) throw new Error('Room not found');
+
+  const merged: RoomSettings = { ...room.settings, ...patch };
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data, error } = await sb
+      .from('rooms')
+      .update({ settings: merged })
+      .eq('code', normalized)
+      .select('id, code, name, settings, created_at, updated_at')
+      .single();
+    if (error || !data) throw new Error(error?.message || 'Failed to update settings');
+    return {
+      id: data.id,
+      code: data.code,
+      name: data.name,
+      settings: merged,
+      createdAt: data.created_at,
+      updatedAt: data.updated_at,
+    };
+  }
+
+  const devRoom = getDevState().rooms.get(normalized)!;
+  devRoom.settings = merged;
+  devRoom.updatedAt = new Date().toISOString();
+  return {
+    id: devRoom.id,
+    code: devRoom.code,
+    name: devRoom.name,
+    settings: devRoom.settings,
+    createdAt: devRoom.createdAt,
+    updatedAt: devRoom.updatedAt,
+  };
+}
+
+export interface AddSongInput {
+  sourceInput: string;
+  title?: string;
+  artist?: string;
+  durationSec?: number;
+  requestedBy?: string;
+  requestedDeviceId?: string;
+  modeOverride?: QueueMode;
+  audioFormatOverride?: AudioFormat;
+  replaceExisting?: boolean;
+  playNext?: boolean;
+}
+
+export interface AddSongResult {
+  queueItem: QueueItem;
+  song: SongRecord;
+  deduplicatedCacheHit: boolean;
+  enqueuedLane: 1 | 2 | null;
+}
+
+export async function addSongToQueue(
+  roomCode: string,
+  input: AddSongInput
+): Promise<AddSongResult> {
+  const room = await getRoomByCode(roomCode);
+  if (!room) throw new Error('Room not found');
+
+  const canonical = canonicalizeSource(input.sourceInput);
+  const rawTitle = input.title?.trim() || input.sourceInput.trim();
+  const parsed = parseArtistTitle(rawTitle);
+  const title = input.title?.trim() ? parsed.title : parsed.title || rawTitle;
+  const artist = input.artist?.trim() || parsed.artist;
+  const autoKaraoke = detectKaraokeDirect(rawTitle);
+  const mode: QueueMode = input.modeOverride ?? (autoKaraoke ? 'karaoke_direct' : 'stem_ai');
+  const desiredFormat: AudioFormat = input.audioFormatOverride ?? room.settings.audioFormat ?? 'flac';
+  const replaceExisting = input.replaceExisting ?? room.settings.replaceExistingFormat;
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    // 1. Deduplicate song by canonical_key
+    const { data: existingRow } = await sb
+      .from('songs_cache')
+      .select('*')
+      .eq('canonical_key', canonical.canonicalKey)
+      .maybeSingle();
+
+    let song: SongRecord;
+    let deduplicatedCacheHit = false;
+    let needsProcessing = false;
+
+    if (existingRow) {
+      song = mapSupabaseSong(existingRow as Record<string, unknown>);
+      const formatMatches = song.audioFormat === desiredFormat;
+      if (mode === 'karaoke_direct') {
+        deduplicatedCacheHit = true;
+      } else if (song.status === 'ready' && (formatMatches || !replaceExisting)) {
+        deduplicatedCacheHit = true;
+      } else {
+        needsProcessing = true;
+        if (replaceExisting && !formatMatches) {
+          const { data: updated } = await sb
+            .from('songs_cache')
+            .update({ audio_format: desiredFormat, status: 'pending' })
+            .eq('id', song.id)
+            .select('*')
+            .single();
+          if (updated) song = mapSupabaseSong(updated as Record<string, unknown>);
+        }
+      }
+    } else {
+      const initialStatus = mode === 'karaoke_direct' ? 'ready' : 'pending';
+      const { data: created, error: songErr } = await sb
+        .from('songs_cache')
+        .insert({
+          canonical_key: canonical.canonicalKey,
+          source_url: canonical.sourceUrl,
+          source_type: canonical.youtubeId ? 'youtube' : 'upload',
+          title,
+          artist,
+          duration_sec: input.durationSec ?? 0,
+          thumbnail_url: canonical.thumbnailUrl,
+          is_karaoke_direct: mode === 'karaoke_direct',
+          audio_format: desiredFormat,
+          status: initialStatus,
+          processing_tier: mode === 'karaoke_direct' ? 'direct' : null,
+        })
+        .select('*')
+        .single();
+      if (songErr || !created) {
+        throw new Error(songErr?.message || 'Failed to insert song');
+      }
+      song = mapSupabaseSong(created as Record<string, unknown>);
+      needsProcessing = mode === 'stem_ai';
+    }
+
+    // 2. Compute queue position
+    const { data: currentQueue } = await sb
+      .from('queue_items')
+      .select('id, position, status')
+      .eq('room_id', room.id)
+      .in('status', ['playing', 'queued'])
+      .order('position', { ascending: true });
+
+    const activeList = currentQueue || [];
+    const queuedOnly = activeList.filter((q) => q.status === 'queued');
+    let nextPos: number;
+    if (input.playNext && queuedOnly.length > 0) {
+      nextPos = Number(queuedOnly[0].position) - 10;
+    } else {
+      const maxPos = activeList.reduce((m, q) => Math.max(m, Number(q.position)), 0);
+      nextPos = maxPos + 100;
+    }
+
+    const { data: insertedItem, error: qErr } = await sb
+      .from('queue_items')
+      .insert({
+        room_id: room.id,
+        song_id: song.id,
+        position: nextPos,
+        requested_by: (input.requestedBy || 'Guest').slice(0, 40),
+        requested_device_id: input.requestedDeviceId ?? null,
+        mode,
+        status: 'queued',
+      })
+      .select('*')
+      .single();
+
+    if (qErr || !insertedItem) {
+      throw new Error(qErr?.message || 'Failed to enqueue song');
+    }
+
+    // 3. 2-Lane Priority Assignment: Top 5 -> Lane 1 (urgent), Position 6+ -> Lane 2 (Home PC idle only!)
+    const rankInQueue = input.playNext ? 1 : queuedOnly.length + 1;
+    let enqueuedLane: 1 | 2 | null = null;
+    if (needsProcessing) {
+      enqueuedLane = rankInQueue <= 5 ? 1 : 2;
+      await sb.from('background_jobs').upsert(
+        {
+          song_id: song.id,
+          lane: enqueuedLane,
+          priority: rankInQueue,
+          audio_format: desiredFormat,
+          replace_existing: replaceExisting,
+          status: 'pending',
+        },
+        { onConflict: 'song_id' }
+      );
+    }
+
+    return {
+      queueItem: {
+        id: insertedItem.id,
+        roomId: insertedItem.room_id,
+        songId: insertedItem.song_id,
+        position: Number(insertedItem.position),
+        requestedBy: insertedItem.requested_by,
+        requestedDeviceId: insertedItem.requested_device_id,
+        mode: insertedItem.mode as QueueMode,
+        status: insertedItem.status,
+        createdAt: insertedItem.created_at,
+        song,
+      },
+      song,
+      deduplicatedCacheHit,
+      enqueuedLane,
+    };
+  }
+
+  // --- Local Dev Store fallback ---
+  const state = getDevState();
+  const now = new Date().toISOString();
+  const existingSongId = state.songsByCanonical.get(canonical.canonicalKey);
+  let song: SongRecord;
+  let deduplicatedCacheHit = false;
+  let needsProcessing = false;
+
+  if (existingSongId && state.songs.has(existingSongId)) {
+    song = state.songs.get(existingSongId)!;
+    const formatMatches = song.audioFormat === desiredFormat;
+    if (mode === 'karaoke_direct') {
+      deduplicatedCacheHit = true;
+    } else if (song.status === 'ready' && (formatMatches || !replaceExisting)) {
+      deduplicatedCacheHit = true;
+    } else {
+      needsProcessing = true;
+      if (replaceExisting && !formatMatches) {
+        song.audioFormat = desiredFormat;
+        song.status = 'pending';
+        song.updatedAt = now;
+      }
+    }
+  } else {
+    song = {
+      id: crypto.randomUUID(),
+      canonicalKey: canonical.canonicalKey,
+      sourceUrl: canonical.sourceUrl,
+      sourceType: canonical.youtubeId ? 'youtube' : 'upload',
+      youtubeId: canonical.youtubeId,
+      title,
+      artist,
+      durationSec: input.durationSec ?? 0,
+      thumbnailUrl: canonical.thumbnailUrl,
+      isKaraokeDirect: mode === 'karaoke_direct',
+      audioFormat: desiredFormat,
+      driveFiles: {},
+      lyricsSynced: [],
+      lyricsSource: 'none',
+      status: mode === 'karaoke_direct' ? 'ready' : 'pending',
+      processingTier: mode === 'karaoke_direct' ? 'direct' : null,
+      errorMessage: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.songs.set(song.id, song);
+    state.songsByCanonical.set(song.canonicalKey, song.id);
+    needsProcessing = mode === 'stem_ai';
+  }
+
+  const list = state.queue.get(room.id) || [];
+  const active = list
+    .filter((q) => q.status === 'queued' || q.status === 'playing')
+    .sort((a, b) => a.position - b.position);
+  const queuedOnly = active.filter((q) => q.status === 'queued');
+
+  let position: number;
+  if (input.playNext && queuedOnly.length > 0) {
+    position = queuedOnly[0].position - 10;
+  } else {
+    const maxPos = active.reduce((m, q) => Math.max(m, q.position), 0);
+    position = maxPos + 100;
+  }
+
+  const queueItem: QueueItem = {
+    id: crypto.randomUUID(),
+    roomId: room.id,
+    songId: song.id,
+    position,
+    requestedBy: (input.requestedBy || 'Guest').slice(0, 40),
+    requestedDeviceId: input.requestedDeviceId ?? null,
+    mode,
+    status: 'queued',
+    createdAt: now,
+    song,
+  };
+  list.push(queueItem);
+  state.queue.set(room.id, list);
+
+  const rank = input.playNext ? 1 : queuedOnly.length + 1;
+  let enqueuedLane: 1 | 2 | null = null;
+  if (needsProcessing) {
+    enqueuedLane = rank <= 5 ? 1 : 2;
+    state.jobs.set(song.id, {
+      id: crypto.randomUUID(),
+      songId: song.id,
+      lane: enqueuedLane,
+      priority: rank,
+      audioFormat: desiredFormat,
+      replaceExisting,
+      status: 'pending',
+      workerId: null,
+      attempts: 0,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  return { queueItem, song, deduplicatedCacheHit, enqueuedLane };
+}
+
+export async function getRoomQueue(
+  roomCode: string,
+  role: 'host' | 'guest'
+): Promise<{
+  room: RoomRecord;
+  playing: QueueItem | null;
+  queued: QueueItem[];
+  wishlistCount: number;
+  wishlist: QueueItem[];
+}> {
+  const room = await getRoomByCode(roomCode);
+  if (!room) throw new Error('Room not found');
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data: rows } = await sb
+      .from('queue_items')
+      .select('*, song:songs_cache(*)')
+      .eq('room_id', room.id)
+      .in('status', ['playing', 'queued', 'removed_to_wishlist'])
+      .order('position', { ascending: true });
+
+    const mapped: QueueItem[] = (rows || []).map((r) => {
+      const fullSong = mapSupabaseSong(r.song as Record<string, unknown>);
+      return {
+        id: r.id,
+        roomId: r.room_id,
+        songId: r.song_id,
+        position: Number(r.position),
+        requestedBy: r.requested_by,
+        requestedDeviceId: r.requested_device_id,
+        mode: r.mode as QueueMode,
+        status: r.status,
+        createdAt: r.created_at,
+        song: role === 'host' ? fullSong : toSlimSong(fullSong),
+      };
+    });
+
+    const playing = mapped.find((m) => m.status === 'playing') || null;
+    const queued = mapped.filter((m) => m.status === 'queued');
+    const wishlist = mapped.filter((m) => m.status === 'removed_to_wishlist');
+
+    return {
+      room,
+      playing,
+      queued,
+      wishlistCount: wishlist.length,
+      wishlist: role === 'host' ? wishlist.slice(0, 30) : [],
+    };
+  }
+
+  const state = getDevState();
+  const rawList = state.queue.get(room.id) || [];
+  const enriched = rawList
+    .map((item) => {
+      const latestSong = state.songs.get(item.songId) || (item.song as SongRecord);
+      return {
+        ...item,
+        song: role === 'host' ? latestSong : toSlimSong(latestSong),
+      };
+    })
+    .sort((a, b) => a.position - b.position);
+
+  const playing = enriched.find((i) => i.status === 'playing') || null;
+  const queued = enriched.filter((i) => i.status === 'queued');
+  const wishlist = enriched.filter((i) => i.status === 'removed_to_wishlist');
+
+  return {
+    room,
+    playing,
+    queued,
+    wishlistCount: wishlist.length,
+    wishlist: role === 'host' ? wishlist.slice(0, 30) : [],
+  };
+}
+
+export async function mutateQueueItem(
+  roomCode: string,
+  action:
+    | 'play_next'
+    | 'move_up'
+    | 'move_down'
+    | 'set_playing'
+    | 'skip'
+    | 'remove'
+    | 'reprocess_format',
+  queueItemId?: string,
+  options?: { audioFormat?: AudioFormat; replaceExisting?: boolean }
+): Promise<{ ok: boolean; promotedToLane1SongId?: string | null }> {
+  const room = await getRoomByCode(roomCode);
+  if (!room) throw new Error('Room not found');
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data: items } = await sb
+      .from('queue_items')
+      .select('id, song_id, position, status, mode')
+      .eq('room_id', room.id)
+      .in('status', ['playing', 'queued'])
+      .order('position', { ascending: true });
+
+    const active = items || [];
+    const queued = active.filter((i) => i.status === 'queued');
+    const playing = active.find((i) => i.status === 'playing');
+
+    if (action === 'skip') {
+      if (playing) {
+        await sb.from('queue_items').update({ status: 'played' }).eq('id', playing.id);
+      }
+      if (queued.length > 0) {
+        await sb.from('queue_items').update({ status: 'playing' }).eq('id', queued[0].id);
+      }
+      return { ok: true };
+    }
+
+    const target = active.find((i) => i.id === queueItemId);
+    if (!target) return { ok: false };
+
+    if (action === 'set_playing') {
+      if (playing && playing.id !== target.id) {
+        await sb.from('queue_items').update({ status: 'played' }).eq('id', playing.id);
+      }
+      await sb.from('queue_items').update({ status: 'playing' }).eq('id', target.id);
+      return { ok: true };
+    }
+
+    if (action === 'play_next' && queued.length > 0) {
+      const minPos = Number(queued[0].position);
+      await sb.from('queue_items').update({ position: minPos - 10 }).eq('id', target.id);
+      if (target.mode === 'stem_ai') {
+        await sb
+          .from('background_jobs')
+          .update({ lane: 1, priority: 1 })
+          .eq('song_id', target.song_id)
+          .eq('status', 'pending');
+        return { ok: true, promotedToLane1SongId: target.song_id };
+      }
+      return { ok: true };
+    }
+
+    if (action === 'move_up' || action === 'move_down') {
+      const idx = queued.findIndex((q) => q.id === target.id);
+      const swapIdx = action === 'move_up' ? idx - 1 : idx + 1;
+      if (idx >= 0 && swapIdx >= 0 && swapIdx < queued.length) {
+        const other = queued[swapIdx];
+        await sb.from('queue_items').update({ position: other.position }).eq('id', target.id);
+        await sb.from('queue_items').update({ position: target.position }).eq('id', other.id);
+      }
+      return { ok: true };
+    }
+
+    if (action === 'remove') {
+      // Soft-remove into Lane 2 wishlist so Home PC can still silently cache it when idle!
+      await sb.from('queue_items').update({ status: 'removed_to_wishlist' }).eq('id', target.id);
+      if (target.mode === 'stem_ai') {
+        await sb
+          .from('background_jobs')
+          .upsert(
+            {
+              song_id: target.song_id,
+              lane: 2,
+              priority: 500,
+              audio_format: room.settings.audioFormat,
+              replace_existing: room.settings.replaceExistingFormat,
+              status: 'pending',
+            },
+            { onConflict: 'song_id' }
+          );
+      }
+      return { ok: true };
+    }
+
+    if (action === 'reprocess_format') {
+      const fmt = options?.audioFormat ?? room.settings.audioFormat;
+      const replace = options?.replaceExisting ?? true;
+      await sb
+        .from('songs_cache')
+        .update({ audio_format: fmt, status: 'pending' })
+        .eq('id', target.song_id);
+      await sb.from('background_jobs').upsert(
+        {
+          song_id: target.song_id,
+          lane: 1,
+          priority: 1,
+          audio_format: fmt,
+          replace_existing: replace,
+          status: 'pending',
+        },
+        { onConflict: 'song_id' }
+      );
+      return { ok: true, promotedToLane1SongId: target.song_id };
+    }
+
+    return { ok: false };
+  }
+
+  // --- Local Dev Store fallback ---
+  const state = getDevState();
+  const list = state.queue.get(room.id) || [];
+  const active = list
+    .filter((i) => i.status === 'playing' || i.status === 'queued')
+    .sort((a, b) => a.position - b.position);
+  const queued = active.filter((i) => i.status === 'queued');
+  const playing = active.find((i) => i.status === 'playing');
+
+  if (action === 'skip') {
+    if (playing) playing.status = 'played';
+    if (queued.length > 0) queued[0].status = 'playing';
+    return { ok: true };
+  }
+
+  const target = active.find((i) => i.id === queueItemId);
+  if (!target) return { ok: false };
+
+  if (action === 'set_playing') {
+    if (playing && playing.id !== target.id) playing.status = 'played';
+    target.status = 'playing';
+    return { ok: true };
+  }
+
+  if (action === 'play_next' && queued.length > 0) {
+    target.position = queued[0].position - 10;
+    const job = state.jobs.get(target.songId);
+    if (job && job.status === 'pending') {
+      job.lane = 1;
+      job.priority = 1;
+    }
+    return { ok: true, promotedToLane1SongId: target.songId };
+  }
+
+  if (action === 'move_up' || action === 'move_down') {
+    const idx = queued.findIndex((q) => q.id === target.id);
+    const swapIdx = action === 'move_up' ? idx - 1 : idx + 1;
+    if (idx >= 0 && swapIdx >= 0 && swapIdx < queued.length) {
+      const tmp = target.position;
+      target.position = queued[swapIdx].position;
+      queued[swapIdx].position = tmp;
+    }
+    return { ok: true };
+  }
+
+  if (action === 'remove') {
+    // Soft-delete into Lane 2 background wishlist (never sent to Modal Cloud GPU!)
+    target.status = 'removed_to_wishlist';
+    const song = state.songs.get(target.songId);
+    if (song && target.mode === 'stem_ai' && song.status !== 'ready') {
+      const now = new Date().toISOString();
+      state.jobs.set(song.id, {
+        id: state.jobs.get(song.id)?.id || crypto.randomUUID(),
+        songId: song.id,
+        lane: 2,
+        priority: 500,
+        audioFormat: room.settings.audioFormat,
+        replaceExisting: room.settings.replaceExistingFormat,
+        status: 'pending',
+        workerId: null,
+        attempts: 0,
+        lastError: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    return { ok: true };
+  }
+
+  if (action === 'reprocess_format') {
+    const fmt = options?.audioFormat ?? room.settings.audioFormat;
+    const replace = options?.replaceExisting ?? true;
+    const song = state.songs.get(target.songId);
+    const now = new Date().toISOString();
+    if (song) {
+      song.audioFormat = fmt;
+      song.status = 'pending';
+      song.updatedAt = now;
+    }
+    state.jobs.set(target.songId, {
+      id: state.jobs.get(target.songId)?.id || crypto.randomUUID(),
+      songId: target.songId,
+      lane: 1,
+      priority: 1,
+      audioFormat: fmt,
+      replaceExisting: replace,
+      status: 'pending',
+      workerId: null,
+      attempts: 0,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return { ok: true, promotedToLane1SongId: target.songId };
+  }
+
+  return { ok: false };
+}
+
+export async function searchCachedSongs(query: string): Promise<SlimQueueSong[]> {
+  const q = query.trim().toLowerCase();
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    let req = sb
+      .from('songs_cache')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(20);
+    if (q) {
+      req = req.or(`title.ilike.%${q}%,artist.ilike.%${q}%`);
+    }
+    const { data } = await req;
+    return (data || []).map((row) => toSlimSong(mapSupabaseSong(row as Record<string, unknown>)));
+  }
+
+  const all = Array.from(getDevState().songs.values());
+  const filtered = q
+    ? all.filter(
+        (s) => s.title.toLowerCase().includes(q) || s.artist.toLowerCase().includes(q)
+      )
+    : all;
+  return filtered.slice(0, 20).map(toSlimSong);
+}
+
+export function getDevJobsForTests(): BackgroundJobRecord[] {
+  return Array.from(getDevState().jobs.values());
+}

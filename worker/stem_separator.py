@@ -1,0 +1,165 @@
+"""Demucs htdemucs_6s -> 4-Stem JBL BandBox Trio separator (Vocals, Guitar, Drums, Others).
+
+Default output format is FLAC (100% lossless, ~50% smaller than WAV), with configurable
+Opus 256k or uncompressed WAV. Optimized for NVIDIA GTX 1060 6GB (--segment 8 + VRAM cleanup)
+and ready to scale up on a 12GB GPU via VRAM_PROFILE=12gb.
+"""
+
+from __future__ import annotations
+
+import gc
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict
+
+from config import AudioFormat, WorkerConfig
+
+FORMAT_SPEC = {
+    "flac": {
+        "ext": "flac",
+        "mime": "audio/flac",
+        "ffmpeg_args": ["-c:a", "flac", "-compression_level", "5"],
+    },
+    "opus": {
+        "ext": "opus",
+        "mime": "audio/ogg",
+        "ffmpeg_args": ["-c:a", "libopus", "-b:a", "256k", "-vbr", "on"],
+    },
+    "wav": {
+        "ext": "wav",
+        "mime": "audio/wav",
+        "ffmpeg_args": ["-c:a", "pcm_s16le"],
+    },
+}
+
+
+def release_gpu_memory() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:
+        pass
+
+
+def _detect_device() -> str:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg failed: {res.stderr.strip()}")
+
+
+def separate_to_four_stems(
+    input_audio: Path,
+    output_dir: Path,
+    config: WorkerConfig,
+    audio_format: AudioFormat | None = None,
+) -> tuple[Dict[str, Path], Path]:
+    """Separates audio into Vocals, Guitar, Drums, and Others (Bass + Piano + Other).
+
+    Returns:
+        (encoded_stems_map, raw_vocals_wav_path)
+        `raw_vocals_wav_path` is kept for Whisper forced-alignment before temp cleanup.
+    """
+    fmt: AudioFormat = audio_format or config.default_audio_format
+    spec = FORMAT_SPEC[fmt]
+    device = _detect_device()
+
+    demucs_out = output_dir / "demucs_raw"
+    demucs_out.mkdir(parents=True, exist_ok=True)
+
+    # Run Demucs as an isolated subprocess so GPU VRAM is 100% freed before Whisper runs on 6GB cards
+    cmd = [
+        sys.executable,
+        "-m",
+        "demucs.separate",
+        "-n",
+        config.demucs_model,
+        "-d",
+        device,
+        "--segment",
+        str(config.demucs_segment),
+        "-o",
+        str(demucs_out),
+        str(input_audio),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"Demucs failed ({res.returncode}): {res.stderr.strip()[-800:]}")
+
+    if config.unload_between_stages:
+        release_gpu_memory()
+
+    track_dir = demucs_out / config.demucs_model / input_audio.stem
+    if not track_dir.exists():
+        # Fallback: locate first subdirectory inside model output
+        candidates = [p for p in (demucs_out / config.demucs_model).glob("*") if p.is_dir()]
+        if not candidates:
+            raise FileNotFoundError(f"Demucs output folder not found in {demucs_out}")
+        track_dir = candidates[0]
+
+    vocals_wav = track_dir / "vocals.wav"
+    guitar_wav = track_dir / "guitar.wav"
+    drums_wav = track_dir / "drums.wav"
+    bass_wav = track_dir / "bass.wav"
+    piano_wav = track_dir / "piano.wav"
+    other_wav = track_dir / "other.wav"
+
+    final_dir = output_dir / f"stems_{fmt}"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    ext = spec["ext"]
+    ff_args = spec["ffmpeg_args"]
+
+    encoded: Dict[str, Path] = {}
+
+    # Direct single stems: vocals, guitar, drums
+    for stem_name, src_wav in (
+        ("vocals", vocals_wav),
+        ("guitar", guitar_wav),
+        ("drums", drums_wav),
+    ):
+        dest = final_dir / f"{stem_name}.{ext}"
+        if fmt == "wav":
+            shutil.copy2(src_wav, dest)
+        else:
+            _run_ffmpeg(["-i", str(src_wav), *ff_args, str(dest)])
+        encoded[stem_name] = dest
+
+    # Merge bass + piano + other into JBL-style "others" with gentle headroom limiter
+    other_inputs = [p for p in (bass_wav, piano_wav, other_wav) if p.exists()]
+    others_dest = final_dir / f"others.{ext}"
+    if len(other_inputs) == 1:
+        if fmt == "wav":
+            shutil.copy2(other_inputs[0], others_dest)
+        else:
+            _run_ffmpeg(["-i", str(other_inputs[0]), *ff_args, str(others_dest)])
+    else:
+        ffmpeg_inputs: list[str] = []
+        for path in other_inputs:
+            ffmpeg_inputs.extend(["-i", str(path)])
+        filter_complex = (
+            f"amix=inputs={len(other_inputs)}:duration=longest:dropout_transition=0:normalize=0,"
+            "alimiter=limit=0.98:attack=5:release=50"
+        )
+        _run_ffmpeg([*ffmpeg_inputs, "-filter_complex", filter_complex, *ff_args, str(others_dest)])
+
+    encoded["others"] = others_dest
+    return encoded, vocals_wav

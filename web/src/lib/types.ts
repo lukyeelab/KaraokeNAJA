@@ -1,0 +1,183 @@
+export type AudioFormat = 'flac' | 'opus' | 'wav';
+
+export type StemName = 'vocals' | 'guitar' | 'drums' | 'others';
+
+export type StemLevels = Record<StemName, number>; // 0..100
+
+export type StemFlags = Record<StemName, boolean>;
+
+export type QueueMode = 'stem_ai' | 'karaoke_direct';
+
+export type SongStatus =
+  | 'pending'
+  | 'processing_lane1'
+  | 'processing_lane2'
+  | 'ready'
+  | 'failed';
+
+export type ProcessingTier = 'tablet' | 'home_pc' | 'modal' | 'direct' | 'demo' | null;
+
+export interface SyncedWord {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface SyncedLine {
+  start: number;
+  end: number;
+  text: string;
+  words: SyncedWord[];
+}
+
+export interface DriveStemFile {
+  fileId: string;
+  name: string;
+  bytes: number;
+  mimeType: string;
+}
+
+export type DriveFilesMap = Partial<Record<StemName, DriveStemFile>>;
+
+export interface SongRecord {
+  id: string;
+  canonicalKey: string;
+  sourceUrl: string;
+  sourceType: 'youtube' | 'upload' | 'demo';
+  youtubeId: string | null;
+  title: string;
+  artist: string;
+  durationSec: number;
+  thumbnailUrl: string | null;
+  isKaraokeDirect: boolean;
+  audioFormat: AudioFormat;
+  driveFiles: DriveFilesMap;
+  lyricsSynced: SyncedLine[];
+  lyricsSource: 'lrclib' | 'web_whisper' | 'captions' | 'demo' | 'none';
+  status: SongStatus;
+  processingTier: ProcessingTier;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SlimQueueSong {
+  id: string;
+  canonicalKey: string;
+  youtubeId: string | null;
+  title: string;
+  artist: string;
+  durationSec: number;
+  thumbnailUrl: string | null;
+  isKaraokeDirect: boolean;
+  audioFormat: AudioFormat;
+  status: SongStatus;
+  processingTier: ProcessingTier;
+}
+
+export interface QueueItem {
+  id: string;
+  roomId: string;
+  songId: string;
+  position: number;
+  requestedBy: string;
+  requestedDeviceId: string | null;
+  mode: QueueMode;
+  status: 'queued' | 'playing' | 'played' | 'removed_to_wishlist';
+  createdAt: string;
+  song: SongRecord | SlimQueueSong;
+}
+
+export interface BackgroundJobRecord {
+  id: string;
+  songId: string;
+  lane: 1 | 2;
+  priority: number;
+  audioFormat: AudioFormat;
+  replaceExisting: boolean;
+  status: 'pending' | 'claimed' | 'done' | 'failed';
+  workerId: string | null;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoomSettings {
+  audioFormat: AudioFormat;
+  replaceExistingFormat: boolean;
+  allowGuestReorder: boolean;
+  allowTabletWebGpu: boolean;
+  maxGuestQueuePerUser: number;
+  defaultSyncOffsetMs: number;
+  indexedDbQuotaMb: number;
+}
+
+export interface RoomRecord {
+  id: string;
+  code: string;
+  name: string;
+  settings: RoomSettings;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkerHealthStatus {
+  supabaseConfigured: boolean;
+  driveConfigured: boolean;
+  homePc: {
+    configured: boolean;
+    online: boolean;
+    gpu?: string;
+    vramGb?: number;
+    vramProfile?: string;
+    busyLane1?: boolean;
+    busyLane2?: boolean;
+  };
+  modal: {
+    configured: boolean;
+    note: string;
+  };
+}
+
+export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
+  audioFormat: 'flac',
+  replaceExistingFormat: true,
+  allowGuestReorder: false,
+  allowTabletWebGpu: true,
+  maxGuestQueuePerUser: 10,
+  defaultSyncOffsetMs: 0,
+  indexedDbQuotaMb: 5120,
+};
+
+export const STEM_NAMES: StemName[] = ['vocals', 'guitar', 'drums', 'others'];
+
+export const AUDIO_FORMAT_META: Record<
+  AudioFormat,
+  { label: string; badge: string; mimeType: string; ext: string; approxMbPerSong: number; summary: string }
+> = {
+  flac: {
+    label: 'FLAC (Lossless 100%)',
+    badge: 'FLAC',
+    mimeType: 'audio/flac',
+    ext: 'flac',
+    approxMbPerSong: 80,
+    summary: 'คุณภาพเสียงเต็ม 100% เท่า WAV บิตต่อบิต แต่ไฟล์เล็กกว่าครึ่ง (~80 MB/เพลง)',
+  },
+  opus: {
+    label: 'Opus 256 kbps',
+    badge: 'OPUS',
+    mimeType: 'audio/ogg',
+    ext: 'opus',
+    approxMbPerSong: 25,
+    summary: 'โหลดเข้า Tablet เร็วสุด 3–5 วิ แคชได้เยอะขึ้น 3 เท่า (~25 MB/เพลง)',
+  },
+  wav: {
+    label: 'WAV (0% Compression)',
+    badge: 'WAV',
+    mimeType: 'audio/wav',
+    ext: 'wav',
+    approxMbPerSong: 168,
+    summary: 'ไฟล์ดิบไม่บีบอัด PCM 16-bit (~168 MB/เพลง)',
+  },
+};
