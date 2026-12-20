@@ -16,6 +16,7 @@
  */
 
 const ROOT_FOLDER_NAME = 'KaraokeApp-Cache';
+const DEFAULT_ROOT_FOLDER_ID = '1cvxiYFnUEUnOB_Un5R1xQfzjg4VR2Tlj';
 
 /**
  * Run this once from the Apps Script editor (or run `handlePing`) to trigger the Google Drive
@@ -77,13 +78,45 @@ function doPost(e) {
   }
 }
 
+function resolveRootFolderId(token) {
+  const configuredId =
+    PropertiesService.getScriptProperties().getProperty('DRIVE_ROOT_FOLDER_ID') ||
+    DEFAULT_ROOT_FOLDER_ID;
+  if (configuredId) {
+    const checkUrl =
+      'https://www.googleapis.com/drive/v3/files/' +
+      encodeURIComponent(configuredId) +
+      '?fields=id,name,trashed';
+    const res = UrlFetchApp.fetch(checkUrl, {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() === 200) {
+      const info = JSON.parse(res.getContentText());
+      if (!info.trashed) {
+        return { id: info.id, name: info.name };
+      }
+    }
+    throw new Error(
+      'Cannot access root folder ' +
+        configuredId +
+        ' (HTTP ' +
+        res.getResponseCode() +
+        '): make sure appsscript.json uses https://www.googleapis.com/auth/drive scope.'
+    );
+  }
+  const fallbackId = ensureFolder(ROOT_FOLDER_NAME, null, token);
+  return { id: fallbackId, name: ROOT_FOLDER_NAME };
+}
+
 function handlePing() {
   const token = ScriptApp.getOAuthToken();
-  const rootFolderId = ensureFolder(ROOT_FOLDER_NAME, null, token);
+  const root = resolveRootFolderId(token);
   return jsonResponse({
     ok: true,
-    rootFolderName: ROOT_FOLDER_NAME,
-    rootFolderId: rootFolderId,
+    rootFolderName: root.name,
+    rootFolderId: root.id,
     timestamp: new Date().toISOString()
   });
 }
@@ -105,7 +138,7 @@ function handleInitResumableUpload(body) {
   }
 
   const token = ScriptApp.getOAuthToken();
-  const rootFolderId = ensureFolder(ROOT_FOLDER_NAME, null, token);
+  const rootFolderId = resolveRootFolderId(token).id;
   const songFolderId = ensureSongFolder(folderDisplayName, canonicalKey, rootFolderId, token);
 
   // Deduplicate ONLY exact same filename (never delete other formats like .flac when adding .opus!)
@@ -171,7 +204,7 @@ function handleGetHostToken() {
   return jsonResponse({
     ok: true,
     accessToken: token,
-    scope: 'https://www.googleapis.com/auth/drive.file',
+    scope: 'https://www.googleapis.com/auth/drive',
     expiresInSec: 3000
   });
 }
