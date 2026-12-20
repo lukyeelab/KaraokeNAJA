@@ -63,6 +63,14 @@ class RealignLyricsRequest(BaseModel):
     youtube_id: Optional[str] = None
 
 
+class SyncDriveRequest(BaseModel):
+    song_id: str
+    canonical_key: str
+    title: str
+    artist: str = ""
+    audio_format: AudioFormat = "flac"
+
+
 def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
     if not config.worker_auth_token:
         return
@@ -514,6 +522,49 @@ async def realign_lyrics(req: RealignLyricsRequest) -> dict:
         "lines": len(lyrics_synced),
         "lyrics_source": lyrics_source,
         "first_line": lyrics_synced[0] if lyrics_synced else None,
+    }
+
+
+@app.post("/sync-drive", dependencies=[Depends(_verify_token)])
+async def sync_cached_stems_to_drive(req: SyncDriveRequest) -> dict:
+    """Uploads already-cached local stems directly to Google Drive 5TB without re-running Demucs."""
+    local_stems: dict[str, Path] = {}
+    for stem in VALID_STEMS:
+        p = _local_stem_path(req.canonical_key, req.audio_format, stem)
+        if not p.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Cached stem '{stem}' ({req.audio_format}) not found for {req.canonical_key}",
+            )
+        local_stems[stem] = p
+
+    folder_label = f"{req.title} - {req.artist}".strip(" -") if req.artist else req.title
+    uploaded = await asyncio.to_thread(
+        upload_stems_to_drive,
+        config,
+        req.canonical_key,
+        local_stems,
+        req.audio_format,
+        folder_label,
+    )
+
+    existing_drive_files = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
+    formats_map = dict(existing_drive_files.get("formats") or {})
+    formats_map[req.audio_format] = uploaded
+    drive_files: dict = {**uploaded, "formats": formats_map, "localCached": True}
+
+    await asyncio.to_thread(
+        _update_supabase_song,
+        req.song_id,
+        {"drive_files": drive_files, "error_message": None, "status": "ready"},
+    )
+    await asyncio.to_thread(_update_supabase_job, req.song_id, "done", None)
+
+    return {
+        "ok": True,
+        "song_id": req.song_id,
+        "audio_format": req.audio_format,
+        "uploaded": uploaded,
     }
 
 
