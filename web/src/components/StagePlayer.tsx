@@ -600,10 +600,55 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
                 )}
               </div>
             ) : activeLyric.nextLine ? (
-              <div className="rounded-xl bg-black/60 px-4 py-2 backdrop-blur-sm">
-                <p className="text-[11px] uppercase tracking-widest text-amber-300">เตรียมร้อง...</p>
+              <div className="max-w-3xl rounded-2xl border border-white/15 bg-black/65 px-5 py-2.5 backdrop-blur-sm shadow-xl">
+                {activeLyric.nextLineStartsInSec !== null &&
+                activeLyric.nextLineStartsInSec <= 4.0 ? (
+                  <div className="mb-1 flex items-center justify-center gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-widest text-[#ff8c3a]">
+                      เตรียมร้อง...
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 font-mono-tech text-xs font-extrabold text-amber-200">
+                      {[3, 2, 1].map((dot) => {
+                        const rem = Math.ceil(activeLyric.nextLineStartsInSec ?? 0);
+                        const lit = rem <= dot && rem >= 1;
+                        return (
+                          <span
+                            key={dot}
+                            className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] transition ${
+                              lit
+                                ? 'bg-[#ff5a1f] text-white shadow-[0_0_10px_rgba(255,90,31,0.9)]'
+                                : 'bg-white/15 text-slate-400'
+                            }`}
+                          >
+                            {dot}
+                          </span>
+                        );
+                      })}
+                    </span>
+                  </div>
+                ) : activeLyric.isInstrumentalBreak ? (
+                  <p className="text-[11px] font-semibold tracking-wide text-cyan-300">
+                    ♪ ท่อนดนตรี — รอเข้าท่อนถัดไป
+                    {activeLyric.nextLineStartsInSec !== null
+                      ? ` (อีก ${Math.max(1, Math.ceil(activeLyric.nextLineStartsInSec))} วิ)`
+                      : ''}
+                  </p>
+                ) : (
+                  <p className="text-[11px] uppercase tracking-widest text-amber-300">
+                    เตรียมร้อง
+                    {activeLyric.nextLineStartsInSec !== null &&
+                    activeLyric.nextLineStartsInSec > 1
+                      ? ` (อีก ${Math.ceil(activeLyric.nextLineStartsInSec)} วิ)`
+                      : '...'}
+                  </p>
+                )}
                 <p
-                  className={`mt-0.5 font-semibold text-white ${
+                  className={`mt-0.5 font-semibold ${
+                    activeLyric.nextLineStartsInSec !== null &&
+                    activeLyric.nextLineStartsInSec <= 4.0
+                      ? 'text-white'
+                      : 'text-slate-200/90'
+                  } ${
                     isFullscreen ? 'text-2xl sm:text-3xl' : 'text-base sm:text-lg'
                   }`}
                 >

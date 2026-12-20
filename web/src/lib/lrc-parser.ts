@@ -46,7 +46,13 @@ export function parseLrc(lrcText: string): SyncedLine[] {
 
   lines.sort((a, b) => a.start - b.start);
   for (let i = 0; i < lines.length - 1; i++) {
-    lines[i].end = Math.max(lines[i].start + 0.3, lines[i + 1].start);
+    const gap = lines[i + 1].start - lines[i].start;
+    if (gap > 9.0) {
+      const estDur = Math.max(3.5, Math.min(8.5, lines[i].text.length * 0.22));
+      lines[i].end = Math.min(lines[i + 1].start, lines[i].start + estDur);
+    } else {
+      lines[i].end = Math.max(lines[i].start + 0.3, lines[i + 1].start);
+    }
     if (lines[i].words.length > 0) {
       const lastWord = lines[i].words[lines[i].words.length - 1];
       lastWord.end = Math.max(lastWord.start + 0.15, lines[i].end);
@@ -62,6 +68,8 @@ export interface ActiveLyricState {
   nextLine: SyncedLine | null;
   lineProgress: number; // 0..1
   activeWordIndex: number;
+  isInstrumentalBreak: boolean;
+  nextLineStartsInSec: number | null;
 }
 
 export function findActiveLyric(
@@ -70,12 +78,28 @@ export function findActiveLyric(
   offsetMs = 0
 ): ActiveLyricState {
   if (lines.length === 0) {
-    return { activeIndex: -1, line: null, nextLine: null, lineProgress: 0, activeWordIndex: -1 };
+    return {
+      activeIndex: -1,
+      line: null,
+      nextLine: null,
+      lineProgress: 0,
+      activeWordIndex: -1,
+      isInstrumentalBreak: false,
+      nextLineStartsInSec: null,
+    };
   }
 
   const t = currentTimeSec + offsetMs / 1000;
   if (t < lines[0].start) {
-    return { activeIndex: -1, line: null, nextLine: lines[0], lineProgress: 0, activeWordIndex: -1 };
+    return {
+      activeIndex: -1,
+      line: null,
+      nextLine: lines[0],
+      lineProgress: 0,
+      activeWordIndex: -1,
+      isInstrumentalBreak: false,
+      nextLineStartsInSec: Math.max(0, lines[0].start - t),
+    };
   }
 
   // Binary search for the latest line where line.start <= t
@@ -94,6 +118,34 @@ export function findActiveLyric(
 
   const line = lines[idx];
   const nextLine = idx + 1 < lines.length ? lines[idx + 1] : null;
+  const nextLineStartsInSec = nextLine ? Math.max(0, nextLine.start - t) : null;
+
+  // Detect instrumental solo / interlude once the vocalist has finished singing the current line
+  if (t > line.end + 0.35) {
+    if (nextLine && nextLine.start - line.end >= 1.8) {
+      return {
+        activeIndex: idx,
+        line: null,
+        nextLine,
+        lineProgress: 1,
+        activeWordIndex: -1,
+        isInstrumentalBreak: true,
+        nextLineStartsInSec,
+      };
+    }
+    if (!nextLine && t > line.end + 1.5) {
+      return {
+        activeIndex: idx,
+        line: null,
+        nextLine: null,
+        lineProgress: 1,
+        activeWordIndex: -1,
+        isInstrumentalBreak: true,
+        nextLineStartsInSec: null,
+      };
+    }
+  }
+
   const span = Math.max(0.2, line.end - line.start);
   const lineProgress = Math.max(0, Math.min(1, (t - line.start) / span));
 
@@ -108,5 +160,13 @@ export function findActiveLyric(
     }
   }
 
-  return { activeIndex: idx, line, nextLine, lineProgress, activeWordIndex };
+  return {
+    activeIndex: idx,
+    line,
+    nextLine,
+    lineProgress,
+    activeWordIndex,
+    isInstrumentalBreak: false,
+    nextLineStartsInSec,
+  };
 }

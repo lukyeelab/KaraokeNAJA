@@ -450,7 +450,9 @@ export default function HostStagePage() {
     if (!playing || playing.mode !== 'stem_ai') return;
     const song = playing.song as SongRecord;
     if (!song.lyricsSynced || song.lyricsSynced.length === 0) return;
-    const lyricsKey = `${playing.id}:${song.lyricsSynced.length}:${song.lyricsSource}`;
+    const first = song.lyricsSynced[0];
+    const last = song.lyricsSynced[song.lyricsSynced.length - 1];
+    const lyricsKey = `${playing.id}:${song.lyricsSynced.length}:${song.lyricsSource}:${first?.start ?? 0}:${first?.end ?? 0}:${last?.end ?? 0}`;
     if (appliedWorkerLyricsRef.current === lyricsKey) return;
     appliedWorkerLyricsRef.current = lyricsKey;
 
@@ -531,7 +533,11 @@ export default function HostStagePage() {
       try {
         const cached = await karaokeCache.get(song.canonicalKey);
         if (cached && !cancelled) {
-          if (cached.lyricsSynced.length > 0 && stageLyrics.length === 0) {
+          if (
+            (!song.lyricsSynced || song.lyricsSynced.length === 0) &&
+            cached.lyricsSynced.length > 0 &&
+            stageLyrics.length === 0
+          ) {
             setStageLyrics(cached.lyricsSynced);
           }
           await activateBlobs(cached.stems, cached.audioFormat.toUpperCase(), true);

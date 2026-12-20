@@ -75,6 +75,43 @@ describe('lrc-parser', () => {
     const shifted = findActiveLyric(lines, 3.0, 3000);
     expect(shifted.activeIndex).toBe(1);
   });
+
+  it('caps line end before long instrumental solos and reports isInstrumentalBreak with countdown', () => {
+    const soloLrc = [
+      '[02:47.21] รีบไปจากฉันเถอะเธอ',
+      '[03:10.46] ถ้าเธอรักฉันจริง',
+    ].join('\n');
+
+    const parsed = parseLrc(soloLrc);
+    expect(parsed).toHaveLength(2);
+    // Must NOT stretch across the 23.25s guitar solo
+    expect(parsed[0].end).toBeLessThan(parsed[1].start - 10);
+
+    // Explicitly aligned waveform bounds (vocal ends at 172.45s, next line at 190.46s)
+    const aligned = [
+      { start: 167.21, end: 172.45, text: 'รีบไปจากฉันเถอะเธอ', words: [] },
+      { start: 190.46, end: 193.1, text: 'ถ้าเธอรักฉันจริง', words: [] },
+    ];
+
+    // While singing at 170s: active line is shown
+    const singing = findActiveLyric(aligned, 170.0, 0);
+    expect(singing.isInstrumentalBreak).toBe(false);
+    expect(singing.line?.text).toBe('รีบไปจากฉันเถอะเธอ');
+    expect(singing.lineProgress).toBeGreaterThan(0.5);
+    expect(singing.lineProgress).toBeLessThan(0.6);
+
+    // At 2:55 (175s) during instrumental break: line clears and shows upcoming cue + countdown
+    const duringSolo = findActiveLyric(aligned, 175.0, 0);
+    expect(duringSolo.isInstrumentalBreak).toBe(true);
+    expect(duringSolo.line).toBeNull();
+    expect(duringSolo.nextLine?.text).toBe('ถ้าเธอรักฉันจริง');
+    expect(duringSolo.nextLineStartsInSec).toBeCloseTo(15.46, 2);
+
+    // Right when next chorus starts at 190.5s: active line resumes
+    const resumed = findActiveLyric(aligned, 190.5, 0);
+    expect(resumed.isInstrumentalBreak).toBe(false);
+    expect(resumed.line?.text).toBe('ถ้าเธอรักฉันจริง');
+  });
 });
 
 describe('Google Drive 256 KiB chunk boundary math', () => {

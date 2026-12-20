@@ -54,6 +54,15 @@ class ProcessRequest(BaseModel):
     lane: Literal[1, 2] = 1
 
 
+class RealignLyricsRequest(BaseModel):
+    song_id: str
+    canonical_key: str
+    title: str
+    artist: str = ""
+    audio_format: AudioFormat = "flac"
+    youtube_id: Optional[str] = None
+
+
 def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
     if not config.worker_auth_token:
         return
@@ -186,6 +195,9 @@ def _run_pipeline_sync(
         local_stems = _persist_local_stems(canonical_key, audio_format, stems)
 
         yt_id = canonical_key[3:] if canonical_key.startswith("yt_") else None
+        inst_paths = [
+            str(local_stems[s]) for s in ("guitar", "drums", "others") if s in local_stems
+        ]
         try:
             lyrics_synced, lyrics_source = build_synced_lyrics(
                 title,
@@ -194,6 +206,7 @@ def _run_pipeline_sync(
                 config,
                 youtube_id=yt_id,
                 actual_duration_sec=duration_sec,
+                inst_paths=inst_paths,
             )
         except Exception as lyrics_exc:
             print(
@@ -460,6 +473,48 @@ def serve_cached_stem(canonical_key: str, audio_format: AudioFormat, stem: str) 
         raise HTTPException(status_code=404, detail="Stem not found in local worker cache")
     mime = FORMAT_SPEC[audio_format]["mime"]
     return FileResponse(path=path, media_type=mime, filename=path.name)
+
+
+@app.post("/realign-lyrics", dependencies=[Depends(_verify_token)])
+async def realign_lyrics(req: RealignLyricsRequest) -> dict:
+    """Re-aligns synced lyrics directly to already-cached 4-stem waveforms (< 2s, skips Demucs)."""
+    vocals_path = _local_stem_path(req.canonical_key, req.audio_format, "vocals")
+    if not vocals_path.exists():
+        raise HTTPException(status_code=404, detail="Cached vocals stem not found for realign")
+
+    inst_paths = []
+    for s in ("guitar", "drums", "others"):
+        p = _local_stem_path(req.canonical_key, req.audio_format, s)
+        if p.exists():
+            inst_paths.append(str(p))
+
+    yt_id = req.youtube_id or (
+        req.canonical_key[3:] if req.canonical_key.startswith("yt_") else None
+    )
+
+    def _run_realign() -> tuple[list[dict], str]:
+        return build_synced_lyrics(
+            req.title,
+            req.artist,
+            str(vocals_path),
+            config,
+            youtube_id=yt_id,
+            inst_paths=inst_paths,
+        )
+
+    lyrics_synced, lyrics_source = await asyncio.to_thread(_run_realign)
+    await asyncio.to_thread(
+        _update_supabase_song,
+        req.song_id,
+        {"lyrics_synced": lyrics_synced, "lyrics_source": lyrics_source},
+    )
+    return {
+        "ok": True,
+        "song_id": req.song_id,
+        "lines": len(lyrics_synced),
+        "lyrics_source": lyrics_source,
+        "first_line": lyrics_synced[0] if lyrics_synced else None,
+    }
 
 
 @app.post("/process", status_code=202, dependencies=[Depends(_verify_token)])
