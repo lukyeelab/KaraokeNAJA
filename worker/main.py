@@ -58,6 +58,7 @@ def _supabase_headers() -> dict[str, str]:
         "apikey": config.supabase_service_key,
         "Content-Type": "application/json",
         "Prefer": "return=minimal",
+        "User-Agent": "BandBoxKaraokeWorker/1.0",
     }
     # Only legacy JWT service_role keys (eyJ...) should be passed in Authorization: Bearer.
     # New Supabase opaque sb_secret_ keys authenticate strictly via the `apikey` header.

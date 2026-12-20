@@ -198,6 +198,13 @@ create policy "rooms_read" on public.rooms for select using (true);
 drop policy if exists "queue_items_read" on public.queue_items;
 create policy "queue_items_read" on public.queue_items for select using (true);
 
+-- Explicit grants required on newer Supabase Postgres projects for service_role & anon
+grant usage on schema public to anon, authenticated, service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+grant execute on function public.claim_next_job(text, boolean) to service_role;
+grant select on public.songs_cache, public.rooms, public.queue_items to anon, authenticated;
+
 -- Enable Realtime ONLY on queue_items and songs_cache (Host tablet subscribes; Guests use Edge-cached API)
 alter publication supabase_realtime add table public.queue_items;
 alter publication supabase_realtime add table public.songs_cache;
