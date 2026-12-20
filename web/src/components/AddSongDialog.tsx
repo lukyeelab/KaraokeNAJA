@@ -298,10 +298,10 @@ export function AddSongDialog({
       ref={dialogRef}
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as Record<string, string>)}
-      className="studio-dialog !max-w-[min(96vw,64rem)]"
+      className="studio-dialog !w-[min(96vw,78rem)] !max-w-[min(96vw,78rem)] h-[90vh] flex-col overflow-hidden open:flex"
     >
       {/* Top Header with Title on Left + Requester Name on Top-Right */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
         <h1 id={titleId} className="inline-flex items-center gap-2 font-display text-lg font-bold text-white">
           <Youtube className="h-5 w-5 text-[#ff5a1f]" />
           ค้นหาเพลงจาก YouTube &amp; คลังเพลง
@@ -336,8 +336,8 @@ export function AddSongDialog({
         </div>
       </div>
 
-      {/* Single unified scrollbar for the entire modal (NO nested inner scrollbars!) */}
-      <form onSubmit={handleSubmit} className="studio-scroll max-h-[85vh] space-y-5 overflow-y-auto p-5">
+      {/* Single unified scrollbar for the entire modal (full height right from open, NO jumping!) */}
+      <form onSubmit={handleSubmit} className="studio-scroll flex-1 min-h-0 space-y-5 overflow-y-auto p-5">
         {/* Search Bar */}
         <div>
           <label htmlFor="add-song-source" className="mb-1.5 block text-xs font-semibold text-slate-300">
@@ -438,7 +438,7 @@ export function AddSongDialog({
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {youtubeResults.map((item) => {
                 const isSelected = selectedInfo?.youtubeId === item.youtubeId;
                 const inCache = Boolean(item.cachedSong && item.cachedSong.status === 'ready');
