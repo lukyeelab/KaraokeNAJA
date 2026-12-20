@@ -11,7 +11,10 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
 
 # Stop running BandBox worker python/cloudflared instances
 Get-CimInstance Win32_Process | Where-Object {
-    ($_.CommandLine -like '*uvicorn*main:app*8787*') -or ($_.CommandLine -like '*cloudflared*tunnel*')
+    $_.ProcessId -ne $PID -and (
+        ($_.Name -like 'python*' -and $_.CommandLine -like '*uvicorn*8787*') -or
+        ($_.Name -like 'cloudflared*' -and $_.CommandLine -like '*tunnel*')
+    )
 } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     Write-Output "Stopped PID $($_.ProcessId) ($($_.Name))"

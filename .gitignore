@@ -5,6 +5,7 @@ web/node_modules/
 # Next.js
 web/.next/
 web/out/
+*.tsbuildinfo
 
 # Environment files
 .env
