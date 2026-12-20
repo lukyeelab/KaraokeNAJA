@@ -1,16 +1,32 @@
 /**
  * BandBox Web Karaoke — Google Drive 5TB Gateway (Google Apps Script)
  *
- * Security & Folder Structure:
- * - Uses ONLY `https://www.googleapis.com/auth/drive.file` scope (cannot see personal files outside this app).
+ * NOTE ABOUT MANIFEST JSON (`appsscript.json`):
+ * The `{ "timeZone": ..., "oauthScopes": [...] }` JSON belongs in `appsscript.json`
+ * (see `gas/appsscript.json` in this repo), NOT inside `Code.gs` / `รหัส.gs`.
+ * However, `authorizeDriveScope()` below also references `DriveApp` so Google Apps Script
+ * AUTOMATICALLY detects and requests Google Drive permission even if you only paste `Code.gs`!
+ *
+ * Folder Structure:
  * - Organizes 1 folder per song under `KaraokeApp-Cache/` (e.g. `ถ้าเธอรักฉันจริง - Three Man Down [yt_JBAuRoIRAs8]/`)
  *   containing all 4 tracks (`vocals.flac`, `guitar.flac`, `drums.flac`, `others.flac`) plus any additional formats
  *   (`vocals.opus`, `vocals.wav`, etc.) side-by-side WITHOUT deleting previous formats!
  * - Initializes Google Drive Resumable Upload sessions so Worker/Tablet PUTs 256KiB-aligned chunks DIRECTLY to Drive.
- * - Issues short-lived `drive.file` tokens ONLY to authenticated Host API requests for direct download into IndexedDB.
+ * - Issues short-lived OAuth tokens ONLY to authenticated Host API requests for direct download into IndexedDB.
  */
 
 const ROOT_FOLDER_NAME = 'KaraokeApp-Cache';
+
+/**
+ * Run this once from the Apps Script editor (or run `handlePing`) to trigger the Google Drive
+ * OAuth permission dialog automatically — works even if `appsscript.json` was not manually edited.
+ */
+function authorizeDriveScope() {
+  const rootName = DriveApp.getRootFolder().getName();
+  const pingResult = handlePing();
+  Logger.log('Drive authorized! Root: ' + rootName + ' | Ping: ' + pingResult.getContent());
+  return pingResult.getContent();
+}
 
 function doGet() {
   return jsonResponse({

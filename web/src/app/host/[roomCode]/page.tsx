@@ -5,7 +5,7 @@ import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, QrCode, Radio, Settings } from 'lucide-react';
 import { BandBoxMixer } from '@/components/BandBoxMixer';
-import { StagePlayer } from '@/components/StagePlayer';
+import { StagePlayer, type StagePlayerHandle } from '@/components/StagePlayer';
 import { QueuePanel } from '@/components/QueuePanel';
 import { AddSongDialog } from '@/components/AddSongDialog';
 import { QrShareDialog } from '@/components/QrShareDialog';
@@ -42,6 +42,7 @@ export default function HostStagePage() {
   const roomCode = (params.roomCode || 'DEMO01').toUpperCase();
 
   const engineRef = useRef<StemMixerEngine | null>(null);
+  const stageRef = useRef<StagePlayerHandle | null>(null);
   const preloadingKeysRef = useRef<Set<string>>(new Set());
   const activeSongKeyRef = useRef<string | null>(null);
 
@@ -297,6 +298,11 @@ export default function HostStagePage() {
     setStageYoutubeId(song.youtubeId);
     setStageMode(playing.mode);
     setStageLyrics(song.lyricsSynced || []);
+    setCurrentTimeSec(0);
+    setDurationSec(song.durationSec || 0);
+    setIsPlaying(false);
+    setEngineLoaded(false);
+    void engineRef.current?.pause();
 
     if (playing.mode === 'karaoke_direct') {
       void engineRef.current?.pause();
@@ -467,6 +473,7 @@ export default function HostStagePage() {
         {/* Left: MV Stage + JBL BandBox Trio 4-Stem Mixer */}
         <div className="flex flex-col gap-4 lg:col-span-8">
           <StagePlayer
+            ref={stageRef}
             title={stageTitle}
             artist={stageArtist}
             youtubeId={stageYoutubeId}
@@ -480,14 +487,37 @@ export default function HostStagePage() {
             syncOffsetMs={syncOffsetMs}
             statusBanner={statusBanner}
             onPlayPause={() => {
-              const eng = engineRef.current;
-              if (!eng) return;
-              void (isPlaying ? eng.pause() : eng.play()).then(syncEngineSnapshot);
+              if (engineLoaded && stageMode === 'stem_ai') {
+                const eng = engineRef.current;
+                if (!eng) return;
+                void (isPlaying ? eng.pause() : eng.play()).then(syncEngineSnapshot);
+              } else if (stageYoutubeId) {
+                if (isPlaying) {
+                  stageRef.current?.ytPause();
+                  setIsPlaying(false);
+                } else {
+                  stageRef.current?.ytPlay();
+                  setIsPlaying(true);
+                }
+              }
             }}
             onSeek={(sec) => {
               setCurrentTimeSec(sec);
-              void engineRef.current?.seek(sec).then(syncEngineSnapshot);
+              if (engineLoaded && stageMode === 'stem_ai') {
+                void engineRef.current?.seek(sec).then(syncEngineSnapshot);
+              }
+              if (stageYoutubeId) {
+                stageRef.current?.ytSeek(sec);
+              }
             }}
+            onYoutubeClockTick={(tick) => {
+              if (!engineLoaded || stageMode === 'karaoke_direct') {
+                setCurrentTimeSec(tick.currentTimeSec);
+                if (tick.durationSec > 0) setDurationSec(tick.durationSec);
+                setIsPlaying(tick.isPlaying);
+              }
+            }}
+            onYoutubeEnded={() => void handleSkipNext()}
             onSkipNext={() => void handleSkipNext()}
             onAdjustSyncOffset={(delta) => setSyncOffsetMs((prev) => prev + delta)}
             onResetSyncOffset={() => setSyncOffsetMs(0)}

@@ -1,8 +1,17 @@
 'use client';
 
-import { useEffect, useRef, type CSSProperties } from 'react';
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   FastForward,
+  Maximize2,
+  Minimize2,
   Music2,
   Pause,
   Play,
@@ -10,6 +19,12 @@ import {
 } from 'lucide-react';
 import { findActiveLyric } from '@/lib/lrc-parser';
 import type { QueueMode, SyncedLine } from '@/lib/types';
+
+export interface StagePlayerHandle {
+  ytPlay: () => void;
+  ytPause: () => void;
+  ytSeek: (sec: number) => void;
+}
 
 interface StagePlayerProps {
   title: string;
@@ -29,6 +44,12 @@ interface StagePlayerProps {
   onSkipNext: () => void;
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
+  onYoutubeClockTick?: (tick: {
+    currentTimeSec: number;
+    durationSec: number;
+    isPlaying: boolean;
+  }) => void;
+  onYoutubeEnded?: () => void;
 }
 
 declare global {
@@ -51,12 +72,14 @@ declare global {
 }
 
 interface YTPlayerInstance {
-  loadVideoById: (id: string) => void;
-  cueVideoById: (id: string) => void;
+  loadVideoById: (id: string, startSeconds?: number) => void;
+  cueVideoById: (id: string, startSeconds?: number) => void;
   playVideo: () => void;
   pauseVideo: () => void;
   seekTo: (sec: number, allowSeekAhead?: boolean) => void;
   getCurrentTime: () => number;
+  getDuration: () => number;
+  getPlayerState: () => number;
   mute: () => void;
   unMute: () => void;
   setPlaybackRate: (rate: number) => void;
@@ -71,32 +94,119 @@ function formatClock(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function StagePlayer({
-  title,
-  artist,
-  youtubeId,
-  mode,
-  isPlaying,
-  hasAudioLoaded,
-  currentTimeSec,
-  durationSec,
-  tempoRate,
-  lyrics,
-  syncOffsetMs,
-  statusBanner,
-  onPlayPause,
-  onSeek,
-  onSkipNext,
-  onAdjustSyncOffset,
-  onResetSyncOffset,
-}: StagePlayerProps) {
-  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(function StagePlayer(
+  {
+    title,
+    artist,
+    youtubeId,
+    mode,
+    isPlaying,
+    hasAudioLoaded,
+    currentTimeSec,
+    durationSec,
+    tempoRate,
+    lyrics,
+    syncOffsetMs,
+    statusBanner,
+    onPlayPause,
+    onSeek,
+    onSkipNext,
+    onAdjustSyncOffset,
+    onResetSyncOffset,
+    onYoutubeClockTick,
+    onYoutubeEnded,
+  },
+  ref
+) {
+  const stageRootRef = useRef<HTMLElement | null>(null);
+  const ytHostRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const ytReadyRef = useRef(false);
+  const loadedVideoIdRef = useRef<string | null>(null);
+  const onClockTickRef = useRef(onYoutubeClockTick);
+  const onEndedRef = useRef(onYoutubeEnded);
+  const stemAudioMasterRef = useRef(hasAudioLoaded && mode === 'stem_ai');
 
-  // Initialize YouTube IFrame Player when a YouTube videoId is active
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  onClockTickRef.current = onYoutubeClockTick;
+  onEndedRef.current = onYoutubeEnded;
+  stemAudioMasterRef.current = hasAudioLoaded && mode === 'stem_ai';
+
+  useImperativeHandle(ref, () => ({
+    ytPlay: () => {
+      if (ytPlayerRef.current && ytReadyRef.current) {
+        try {
+          ytPlayerRef.current.playVideo();
+        } catch {
+          // ignore
+        }
+      }
+    },
+    ytPause: () => {
+      if (ytPlayerRef.current && ytReadyRef.current) {
+        try {
+          ytPlayerRef.current.pauseVideo();
+        } catch {
+          // ignore
+        }
+      }
+    },
+    ytSeek: (sec: number) => {
+      if (ytPlayerRef.current && ytReadyRef.current) {
+        try {
+          ytPlayerRef.current.seekTo(Math.max(0, sec), true);
+        } catch {
+          // ignore
+        }
+      }
+    },
+  }));
+
+  // Track Fullscreen state (keeps Karaoke Lyrics overlaid ON TOP of the fullscreen MV!)
   useEffect(() => {
-    if (!youtubeId || typeof window === 'undefined') {
+    const onFsChange = () => {
+      const fsEl =
+        document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element | null })
+          .webkitFullscreenElement;
+      setIsFullscreen(Boolean(fsEl));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
+
+  const toggleFullscreen = async () => {
+    const el = stageRootRef.current as
+      | (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    if (!el) return;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (!document.fullscreenElement && !doc.webkitFullscreenElement) {
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+      } else {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
+      }
+    } catch {
+      // ignore if user/browser blocks fullscreen
+    }
+  };
+
+  // Mount & switch YouTube IFrame imperatively inside ytHostRef (React never breaks the iframe node!)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    if (!youtubeId) {
       if (ytPlayerRef.current) {
         try {
           ytPlayerRef.current.destroy();
@@ -104,25 +214,55 @@ export function StagePlayer({
           // ignore
         }
         ytPlayerRef.current = null;
-        ytReadyRef.current = false;
       }
+      ytReadyRef.current = false;
+      loadedVideoIdRef.current = null;
+      if (ytHostRef.current) ytHostRef.current.innerHTML = '';
       return;
     }
 
-    const mountPlayer = () => {
-      if (!ytContainerRef.current || !window.YT?.Player) return;
+    const applyAudioRouting = (player: YTPlayerInstance) => {
+      if (stemAudioMasterRef.current) player.mute();
+      else player.unMute();
+    };
+
+    const mountOrSwitch = () => {
+      if (!ytHostRef.current || !window.YT?.Player) return;
+
+      // Switch song immediately on existing ready player
       if (ytPlayerRef.current && ytReadyRef.current) {
-        ytPlayerRef.current.cueVideoById(youtubeId);
-        if (mode === 'stem_ai') ytPlayerRef.current.mute();
-        else ytPlayerRef.current.unMute();
+        if (loadedVideoIdRef.current !== youtubeId) {
+          loadedVideoIdRef.current = youtubeId;
+          applyAudioRouting(ytPlayerRef.current);
+          ytPlayerRef.current.loadVideoById(youtubeId, 0);
+        }
         return;
       }
 
-      ytPlayerRef.current = new window.YT.Player(ytContainerRef.current, {
+      // Clean imperative child node for YT.Player so React doesn't conflict with iframe replacement
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+      }
+      ytHostRef.current.innerHTML = '';
+      const mountDiv = document.createElement('div');
+      mountDiv.style.width = '100%';
+      mountDiv.style.height = '100%';
+      ytHostRef.current.appendChild(mountDiv);
+
+      loadedVideoIdRef.current = youtubeId;
+      ytReadyRef.current = false;
+
+      ytPlayerRef.current = new window.YT.Player(mountDiv, {
         videoId: youtubeId,
         playerVars: {
-          autoplay: 0,
-          controls: mode === 'karaoke_direct' ? 1 : 0,
+          autoplay: 1,
+          controls: 1,
+          fs: 0, // Use our custom Fullscreen button so synced karaoke lyrics stay visible in fullscreen!
           rel: 0,
           modestbranding: 1,
           playsinline: 1,
@@ -130,15 +270,35 @@ export function StagePlayer({
         events: {
           onReady: (ev) => {
             ytReadyRef.current = true;
-            if (mode === 'stem_ai') ev.target.mute();
-            else ev.target.unMute();
+            applyAudioRouting(ev.target);
+            const dur = ev.target.getDuration?.() ?? 0;
+            if (dur > 0) {
+              onClockTickRef.current?.({
+                currentTimeSec: ev.target.getCurrentTime?.() ?? 0,
+                durationSec: dur,
+                isPlaying: ev.target.getPlayerState?.() === 1,
+              });
+            }
+          },
+          onStateChange: (ev) => {
+            // 0 = ENDED, 1 = PLAYING, 2 = PAUSED
+            if (ev.data === 0 && !stemAudioMasterRef.current) {
+              onEndedRef.current?.();
+            }
+            if (!stemAudioMasterRef.current && ytPlayerRef.current) {
+              onClockTickRef.current?.({
+                currentTimeSec: ytPlayerRef.current.getCurrentTime?.() ?? 0,
+                durationSec: ytPlayerRef.current.getDuration?.() ?? 0,
+                isPlaying: ev.data === 1,
+              });
+            }
           },
         },
       });
     };
 
     if (window.YT?.Player) {
-      mountPlayer();
+      mountOrSwitch();
       return;
     }
 
@@ -148,15 +308,43 @@ export function StagePlayer({
       tag.src = 'https://www.youtube.com/iframe_api';
       document.head.appendChild(tag);
     }
-    window.onYouTubeIframeAPIReady = mountPlayer;
-  }, [youtubeId, mode]);
+    const prevReady = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      prevReady?.();
+      mountOrSwitch();
+    };
+  }, [youtubeId]);
 
-  // Keep muted YouTube MV video lockstep-synced with 4-stem Web Audio clock
+  // Poll YouTube clock every 100ms when YouTube is driving playback (before 4 Stems finish or in Karaoke Direct)
+  useEffect(() => {
+    if (!youtubeId || (hasAudioLoaded && mode === 'stem_ai')) return;
+
+    const timer = setInterval(() => {
+      const player = ytPlayerRef.current;
+      if (!player || !ytReadyRef.current) return;
+      try {
+        const cur = player.getCurrentTime?.() ?? 0;
+        const dur = player.getDuration?.() ?? 0;
+        const st = player.getPlayerState?.();
+        onClockTickRef.current?.({
+          currentTimeSec: cur,
+          durationSec: dur,
+          isPlaying: st === 1,
+        });
+      } catch {
+        // ignore transient iframe readiness errors
+      }
+    }, 100);
+
+    return () => clearInterval(timer);
+  }, [youtubeId, hasAudioLoaded, mode]);
+
+  // When 4 Stems ARE loaded in Web Audio: mute YouTube & lockstep-sync video to 4-stem clock
   useEffect(() => {
     const player = ytPlayerRef.current;
     if (!player || !ytReadyRef.current || !youtubeId) return;
 
-    if (mode === 'stem_ai') {
+    if (hasAudioLoaded && mode === 'stem_ai') {
       player.mute();
       try {
         player.setPlaybackRate(tempoRate);
@@ -166,7 +354,7 @@ export function StagePlayer({
       if (isPlaying) {
         player.playVideo();
         const ytTime = player.getCurrentTime?.() ?? 0;
-        if (Math.abs(ytTime - currentTimeSec) > 0.45) {
+        if (Math.abs(ytTime - currentTimeSec) > 0.35) {
           player.seekTo(currentTimeSec, true);
         }
       } else {
@@ -174,10 +362,16 @@ export function StagePlayer({
       }
     } else {
       player.unMute();
+      try {
+        player.setPlaybackRate(tempoRate);
+      } catch {
+        // ignore
+      }
     }
-  }, [youtubeId, mode, isPlaying, currentTimeSec, tempoRate]);
+  }, [youtubeId, hasAudioLoaded, mode, isPlaying, currentTimeSec, tempoRate]);
 
   const activeLyric = findActiveLyric(lyrics, currentTimeSec, syncOffsetMs);
+  const canControlPlayback = hasAudioLoaded || Boolean(youtubeId);
 
   const seekStyle = {
     '--control-value': String(currentTimeSec),
@@ -188,21 +382,33 @@ export function StagePlayer({
 
   return (
     <section
+      ref={stageRootRef}
       aria-label="Karaoke Stage Viewport"
-      className="overflow-hidden rounded-2xl border border-white/10 bg-[#0e121b] shadow-2xl"
+      className={`overflow-hidden bg-[#0e121b] shadow-2xl ${
+        isFullscreen
+          ? 'flex h-screen w-screen flex-col rounded-none border-0'
+          : 'rounded-2xl border border-white/10'
+      }`}
     >
-      {/* MV + Synced Karaoke Lyrics Canvas */}
-      <div className="relative aspect-[16/9] max-h-[430px] w-full overflow-hidden bg-gradient-to-br from-[#141928] via-[#0d111a] to-[#1a1219]">
+      {/* MV + Synced Karaoke Lyrics Canvas (100% BRIGHT — NO full-screen dark scrim!) */}
+      <div
+        className={`relative w-full overflow-hidden bg-black ${
+          isFullscreen
+            ? 'min-h-0 flex-1'
+            : 'aspect-[16/9] max-h-[470px]'
+        }`}
+      >
         {/* YouTube MV Background */}
         {youtubeId ? (
           <div className="absolute inset-0">
-            <div ref={ytContainerRef} className="h-full w-full" />
-            {mode === 'stem_ai' && (
-              <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-black/45" />
+            <div ref={ytHostRef} className="h-full w-full" />
+            {/* Subtle bottom-only legibility strip strictly behind karaoke lyrics (top 80% of video stays 100% bright!) */}
+            {mode === 'stem_ai' && lyrics.length > 0 && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
             )}
           </div>
         ) : (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-[#141928] via-[#0d111a] to-[#1a1219] p-6 text-center">
             <div className="mb-3 flex h-16 w-16 items-center justify-center rounded-2xl bg-[#ff5a1f]/15 text-[#ff7a2f] ring-1 ring-[#ff5a1f]/35">
               <Music2 className="h-8 w-8" />
             </div>
@@ -217,41 +423,68 @@ export function StagePlayer({
           </div>
         )}
 
-        {/* Top Stage HUD Badges */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3.5">
-          <div className="flex items-center gap-2 rounded-full bg-black/65 px-3 py-1.5 backdrop-blur-md">
+        {/* Top Stage HUD Badges + Fullscreen Button */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3">
+          <div className="flex items-center gap-2 rounded-full bg-black/60 px-3 py-1.5 backdrop-blur-md">
             <Tv className="h-3.5 w-3.5 text-[#ff7a2f]" />
-            <span className="max-w-[240px] truncate text-xs font-semibold text-white sm:max-w-md">
+            <span className="max-w-[220px] truncate text-xs font-semibold text-white sm:max-w-md">
               {title || 'ยังไม่ได้เลือกเพลง'}
             </span>
-            {artist && <span className="hidden text-xs text-slate-400 sm:inline">• {artist}</span>}
+            {artist && <span className="hidden text-xs text-slate-300 sm:inline">• {artist}</span>}
           </div>
 
-          <span
-            className={`rounded-full px-3 py-1 font-mono-tech text-[11px] font-bold backdrop-blur-md ${
-              mode === 'karaoke_direct'
-                ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40'
-                : 'bg-[#ff5a1f]/25 text-amber-200 ring-1 ring-[#ff5a1f]/50'
-            }`}
-          >
-            {mode === 'karaoke_direct' ? 'KARAOKE DIRECT (ข้าม AI)' : 'STEM AI 4-CH + LYRICS'}
-          </span>
+          <div className="pointer-events-auto flex items-center gap-2">
+            <span
+              className={`rounded-full px-3 py-1 font-mono-tech text-[11px] font-bold backdrop-blur-md ${
+                mode === 'karaoke_direct'
+                  ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40'
+                  : hasAudioLoaded
+                    ? 'bg-[#ff5a1f]/30 text-amber-200 ring-1 ring-[#ff5a1f]/50'
+                    : 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40'
+              }`}
+            >
+              {mode === 'karaoke_direct'
+                ? 'KARAOKE DIRECT'
+                : hasAudioLoaded
+                  ? 'STEM AI 4-CH + LYRICS'
+                  : 'YOUTUBE MV + LYRICS'}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              className="inline-flex items-center gap-1 rounded-full bg-black/65 px-2.5 py-1.5 text-xs font-semibold text-white backdrop-blur-md transition hover:bg-black/85"
+              title={isFullscreen ? 'ออกจากเต็มจอ' : 'ขยายวิดีโอเต็มจอพร้อมเนื้อเพลง'}
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">{isFullscreen ? 'ย่อจอ' : 'เต็มจอ'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Status Toast */}
         {statusBanner && (
-          <div className="absolute left-1/2 top-14 -translate-x-1/2 rounded-full border border-cyan-400/30 bg-slate-950/85 px-4 py-1 text-xs text-cyan-200 shadow-lg backdrop-blur-md">
+          <div className="pointer-events-none absolute left-1/2 top-14 -translate-x-1/2 rounded-full border border-cyan-400/30 bg-slate-950/85 px-4 py-1 text-xs text-cyan-200 shadow-lg backdrop-blur-md">
             {statusBanner}
           </div>
         )}
 
-        {/* Karaoke Synced Lyrics Overlay (shown when in Stem AI mode or when lyrics exist) */}
+        {/* Karaoke Synced Lyrics Overlay */}
         {mode === 'stem_ai' && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col items-center justify-end px-4 pb-5 pt-10 text-center">
+          <div className="pointer-events-none absolute inset-x-0 bottom-2 flex flex-col items-center justify-end px-4 pb-2 text-center">
             {activeLyric.line ? (
-              <div className="max-w-3xl space-y-2">
-                {/* Active Karaoke Line with Word-Level Highlight Sweep */}
-                <p className="font-display text-2xl font-bold leading-snug tracking-wide drop-shadow-[0_3px_12px_rgba(0,0,0,0.95)] sm:text-3xl md:text-4xl">
+              <div className="max-w-4xl space-y-1.5 rounded-2xl bg-black/45 px-5 py-2.5 backdrop-blur-[2px]">
+                <p
+                  className={`font-display font-bold leading-snug tracking-wide drop-shadow-[0_3px_10px_rgba(0,0,0,0.98)] ${
+                    isFullscreen
+                      ? 'text-3xl sm:text-5xl md:text-6xl'
+                      : 'text-xl sm:text-3xl md:text-4xl'
+                  }`}
+                >
                   {activeLyric.line.words.length > 0 ? (
                     activeLyric.line.words.map((w, idx) => {
                       const sung = idx <= activeLyric.activeWordIndex;
@@ -264,7 +497,7 @@ export function StagePlayer({
                               ? 'scale-105 text-[#ff8c3a] drop-shadow-[0_0_16px_rgba(255,90,31,0.85)]'
                               : sung
                                 ? 'text-amber-200'
-                                : 'text-white/70'
+                                : 'text-white/85'
                           }`}
                         >
                           {w.text}
@@ -277,7 +510,7 @@ export function StagePlayer({
                       style={{
                         backgroundImage: `linear-gradient(90deg, #ff8c3a ${Math.round(
                           activeLyric.lineProgress * 100
-                        )}%, rgba(255,255,255,0.8) ${Math.round(activeLyric.lineProgress * 100)}%)`,
+                        )}%, rgba(255,255,255,0.92) ${Math.round(activeLyric.lineProgress * 100)}%)`,
                       }}
                     >
                       {activeLyric.line.text}
@@ -285,31 +518,34 @@ export function StagePlayer({
                   )}
                 </p>
 
-                {/* Next Line Preview */}
                 {activeLyric.nextLine && (
-                  <p className="text-sm font-medium text-slate-300/80 drop-shadow sm:text-base">
+                  <p
+                    className={`font-medium text-slate-200/90 drop-shadow ${
+                      isFullscreen ? 'text-lg sm:text-2xl' : 'text-xs sm:text-base'
+                    }`}
+                  >
                     {activeLyric.nextLine.text}
                   </p>
                 )}
               </div>
             ) : activeLyric.nextLine ? (
-              <div className="rounded-xl bg-black/55 px-4 py-2 backdrop-blur-sm">
-                <p className="text-xs uppercase tracking-widest text-amber-300">เตรียมร้อง...</p>
-                <p className="mt-0.5 text-lg font-semibold text-white">
+              <div className="rounded-xl bg-black/60 px-4 py-2 backdrop-blur-sm">
+                <p className="text-[11px] uppercase tracking-widest text-amber-300">เตรียมร้อง...</p>
+                <p
+                  className={`mt-0.5 font-semibold text-white ${
+                    isFullscreen ? 'text-2xl sm:text-3xl' : 'text-base sm:text-lg'
+                  }`}
+                >
                   {activeLyric.nextLine.text}
                 </p>
               </div>
-            ) : (
-              <p className="rounded-full bg-black/50 px-3 py-1 text-xs text-slate-400">
-                รอเนื้อเพลงซิงค์ (รองรับ LRCLIB + AI Auto-Sync จากแทร็กเสียงร้อง)
-              </p>
-            )}
+            ) : null}
           </div>
         )}
       </div>
 
-      {/* Transport & Sync Offset Control Strip */}
-      <div className="border-t border-white/10 bg-[#131722] p-3.5">
+      {/* Transport, Fullscreen & Sync Offset Control Strip */}
+      <div className="shrink-0 border-t border-white/10 bg-[#131722] p-3.5">
         {/* Seek Bar */}
         <div className="mb-2 flex items-center gap-3">
           <span className="w-11 font-mono-tech text-xs text-slate-300 tabular-nums">
@@ -325,7 +561,7 @@ export function StagePlayer({
             max={Math.max(1, durationSec)}
             step={0.1}
             value={Math.min(currentTimeSec, Math.max(1, durationSec))}
-            disabled={!hasAudioLoaded}
+            disabled={!canControlPlayback || durationSec <= 0}
             onChange={(e) => onSeek(Number(e.target.value))}
             className="studio-slider"
             style={seekStyle}
@@ -341,7 +577,7 @@ export function StagePlayer({
             <button
               type="button"
               onClick={onPlayPause}
-              disabled={!hasAudioLoaded && mode === 'stem_ai'}
+              disabled={!canControlPlayback}
               className="inline-flex items-center gap-2 rounded-xl bg-[#ff5a1f] px-4 py-2 text-sm font-bold text-white shadow-lg shadow-[#ff5a1f]/30 transition hover:bg-[#ff6d38] disabled:opacity-40"
             >
               {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
@@ -355,6 +591,19 @@ export function StagePlayer({
             >
               <FastForward className="h-4 w-4" />
               ข้ามไปเพลงถัดไป
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-semibold text-slate-200 transition hover:bg-white/10"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-4 w-4" />
+              ) : (
+                <Maximize2 className="h-4 w-4" />
+              )}
+              {isFullscreen ? 'ออกจากเต็มจอ' : 'เต็มจอ'}
             </button>
           </div>
 
@@ -374,7 +623,9 @@ export function StagePlayer({
               className="min-w-[54px] text-center font-mono-tech text-xs font-semibold text-amber-300"
               title="คลิกเพื่อรีเซ็ต Offset เป็น 0"
             >
-              {syncOffsetMs >= 0 ? `+${(syncOffsetMs / 1000).toFixed(1)}s` : `${(syncOffsetMs / 1000).toFixed(1)}s`}
+              {syncOffsetMs >= 0
+                ? `+${(syncOffsetMs / 1000).toFixed(1)}s`
+                : `${(syncOffsetMs / 1000).toFixed(1)}s`}
             </button>
             <button
               type="button"
@@ -388,4 +639,4 @@ export function StagePlayer({
       </div>
     </section>
   );
-}
+});
