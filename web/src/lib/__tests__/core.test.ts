@@ -3,6 +3,7 @@ import {
   canonicalizeSource,
   detectKaraokeDirect,
   parseArtistTitle,
+  parseDurationTextToSec,
   parseYouTubeId,
 } from '../karaoke-detect';
 import { findActiveLyric, parseLrc } from '../lrc-parser';
@@ -32,11 +33,23 @@ describe('karaoke-detect', () => {
     expect(detectKaraokeDirect('ทรงอย่างแบด - Paper Planes [Official MV]')).toBe(false);
   });
 
-  it('parses Artist - Title and strips MV noise cleanly', () => {
+  it('parses Thai Title - Artist and English Artist - Title and strips MV/event noise cleanly', () => {
     expect(parseArtistTitle('Paper Planes - ทรงอย่างแบด (Official MV)')).toEqual({
       artist: 'Paper Planes',
       title: 'ทรงอย่างแบด',
     });
+    expect(parseArtistTitle('ถ้าเธอรักฉันจริง - Three Man Down |Official MV|', 'GeneLab')).toEqual({
+      title: 'ถ้าเธอรักฉันจริง',
+      artist: 'Three Man Down',
+    });
+    expect(
+      parseArtistTitle('ROCK MOUNTAIN 2024 : ถ้าเธอรักฉันจริง - Three Man Down', 'GMM Show')
+    ).toEqual({
+      title: 'ถ้าเธอรักฉันจริง',
+      artist: 'Three Man Down',
+    });
+    expect(parseDurationTextToSec('5:16')).toBe(316);
+    expect(parseDurationTextToSec('1:02:05')).toBe(3725);
     expect(canonicalizeSource('https://youtu.be/dQw4w9WgXcQ').canonicalKey).toBe('yt_dQw4w9WgXcQ');
   });
 });

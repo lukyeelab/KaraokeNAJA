@@ -871,6 +871,38 @@ export async function searchCachedSongs(query: string): Promise<SlimQueueSong[]>
   return filtered.slice(0, 20).map(toSlimSong);
 }
 
+export async function findCachedSongsByCanonicalKeys(
+  keys: string[]
+): Promise<Record<string, SlimQueueSong>> {
+  const unique = Array.from(new Set(keys.filter(Boolean)));
+  if (unique.length === 0) return {};
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data } = await sb
+      .from('songs_cache')
+      .select('*')
+      .in('canonical_key', unique);
+    const out: Record<string, SlimQueueSong> = {};
+    for (const row of data || []) {
+      const song = toSlimSong(mapSupabaseSong(row as Record<string, unknown>));
+      out[song.canonicalKey] = song;
+    }
+    return out;
+  }
+
+  const state = getDevState();
+  const out: Record<string, SlimQueueSong> = {};
+  for (const key of unique) {
+    const songId = state.songsByCanonical.get(key);
+    if (songId) {
+      const song = state.songs.get(songId);
+      if (song) out[key] = toSlimSong(song);
+    }
+  }
+  return out;
+}
+
 export function getDevJobsForTests(): BackgroundJobRecord[] {
   return Array.from(getDevState().jobs.values());
 }

@@ -5,23 +5,19 @@ import {
   parseArtistTitle,
   parseYouTubeId,
 } from '@/lib/karaoke-detect';
-import { searchCachedSongs } from '@/lib/data/room-store';
+import {
+  findCachedSongsByCanonicalKeys,
+  searchCachedSongs,
+} from '@/lib/data/room-store';
+import { searchYouTubeVideos, type YouTubeSearchItem } from '@/lib/youtube-search';
 
 export async function GET(req: NextRequest) {
   const q = (req.nextUrl.searchParams.get('q') || '').trim();
   const cached = await searchCachedSongs(q);
 
   const ytId = parseYouTubeId(q);
-  let youtubeProbe: {
-    youtubeId: string;
-    canonicalKey: string;
-    sourceUrl: string;
-    title: string;
-    artist: string;
-    rawTitle: string;
-    thumbnailUrl: string;
-    isKaraokeDirect: boolean;
-  } | null = null;
+  let youtubeProbe: YouTubeSearchItem | null = null;
+  let youtubeResults: YouTubeSearchItem[] = [];
 
   if (ytId) {
     const canonical = canonicalizeSource(q);
@@ -39,22 +35,48 @@ export async function GET(req: NextRequest) {
       // Offline or rate-limited; fall back gracefully
     }
 
-    const parsed = parseArtistTitle(rawTitle);
+    const parsed = parseArtistTitle(rawTitle, authorName);
+    const matched = await findCachedSongsByCanonicalKeys([canonical.canonicalKey]);
     youtubeProbe = {
       youtubeId: ytId,
       canonicalKey: canonical.canonicalKey,
       sourceUrl: canonical.sourceUrl,
+      rawTitle,
       title: parsed.title,
       artist: parsed.artist || authorName,
-      rawTitle,
+      channel: authorName,
+      durationText: '',
+      durationSec: 0,
+      viewsText: '',
       thumbnailUrl: canonical.thumbnailUrl!,
       isKaraokeDirect: detectKaraokeDirect(rawTitle),
+      cachedSong: matched[canonical.canonicalKey] || null,
     };
+  } else if (q.length >= 2) {
+    const rawResults = await searchYouTubeVideos(q, 8);
+    const matchedByKey = await findCachedSongsByCanonicalKeys(
+      rawResults.map((r) => r.canonicalKey)
+    );
+    youtubeResults = rawResults.map((item) => ({
+      ...item,
+      cachedSong: matchedByKey[item.canonicalKey] || null,
+    }));
   }
 
-  return NextResponse.json({
-    query: q,
-    youtubeProbe,
-    cached,
-  });
+  return NextResponse.json(
+    {
+      query: q,
+      youtubeProbe,
+      cached,
+      youtubeResults,
+    },
+    {
+      headers: {
+        'Cache-Control':
+          q.length >= 2 && !ytId
+            ? 'public, s-maxage=30, stale-while-revalidate=60'
+            : 'no-store',
+      },
+    }
+  );
 }

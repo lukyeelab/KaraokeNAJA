@@ -214,6 +214,50 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="BandBox Karaoke Local GPU Worker", lifespan=lifespan)
 
 
+@app.get("/search")
+def search_youtube(q: str, limit: int = 8) -> dict:
+    """Residential-IP YouTube search fallback via yt-dlp when Vercel HTML fetch is rate-limited."""
+    import json
+    import subprocess
+
+    query = q.strip()
+    if len(query) < 2:
+        return {"items": []}
+    capped = max(1, min(15, int(limit)))
+    cmd = [
+        "yt-dlp",
+        "--flat-playlist",
+        "--dump-single-json",
+        f"ytsearch{capped}:{query}",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+    if res.returncode != 0:
+        return {"items": []}
+    try:
+        data = json.loads(res.stdout)
+        entries = data.get("entries") or []
+        items = []
+        for e in entries:
+            vid = e.get("id")
+            if not vid:
+                continue
+            dur_sec = int(e.get("duration") or 0)
+            dur_text = f"{dur_sec // 60}:{dur_sec % 60:02d}" if dur_sec > 0 else ""
+            items.append(
+                {
+                    "videoId": vid,
+                    "rawTitle": e.get("title") or "",
+                    "channel": e.get("channel") or e.get("uploader") or "",
+                    "durationText": dur_text,
+                    "durationSec": dur_sec,
+                    "thumbnailUrl": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                }
+            )
+        return {"items": items}
+    except Exception:
+        return {"items": []}
+
+
 @app.get("/health")
 def health() -> dict:
     gpu_name = "CPU"

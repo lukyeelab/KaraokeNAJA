@@ -1,17 +1,19 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import {
+  CheckCircle2,
   ChevronUpCircle,
-  Link2,
   ListMusic,
+  Loader2,
   Plus,
   Radio,
   Search,
   Trash2,
 } from 'lucide-react';
 import type { QueueItem, QueueMode, RoomRecord, SlimQueueSong } from '@/lib/types';
+import type { YouTubeSearchItem } from '@/lib/youtube-search';
 
 interface GuestQueuePayload {
   room: RoomRecord;
@@ -23,17 +25,23 @@ interface GuestQueuePayload {
 export default function GuestJoinPage() {
   const params = useParams<{ roomCode: string }>();
   const roomCode = (params.roomCode || '').toUpperCase();
+  const abortRef = useRef<AbortController | null>(null);
 
   const [room, setRoom] = useState<RoomRecord | null>(null);
   const [playing, setPlaying] = useState<QueueItem | null>(null);
   const [queued, setQueued] = useState<QueueItem[]>([]);
   const [nickname, setNickname] = useState('เพื่อน');
   const [sourceInput, setSourceInput] = useState('');
+  const [selectedUrl, setSelectedUrl] = useState('');
+  const [selectedDurationSec, setSelectedDurationSec] = useState(0);
   const [title, setTitle] = useState('');
   const [artist, setArtist] = useState('');
   const [mode, setMode] = useState<QueueMode>('stem_ai');
   const [playNext, setPlayNext] = useState(false);
+
+  const [searching, setSearching] = useState(false);
   const [cachedMatches, setCachedMatches] = useState<SlimQueueSong[]>([]);
+  const [youtubeResults, setYoutubeResults] = useState<YouTubeSearchItem[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -77,38 +85,60 @@ export default function GuestJoinPage() {
     };
   }, [loadQueue]);
 
-  const handleSearchProbe = async () => {
-    if (!sourceInput.trim()) return;
+  const runSearch = useCallback(async (q: string) => {
+    const trimmed = q.trim();
+    if (trimmed.length < 2) {
+      setCachedMatches([]);
+      setYoutubeResults([]);
+      return;
+    }
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setSearching(true);
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(sourceInput.trim())}`);
+      const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
+        signal: ctrl.signal,
+      });
       if (!res.ok) return;
       const data = (await res.json()) as {
-        youtubeProbe: {
-          title: string;
-          artist: string;
-          isKaraokeDirect: boolean;
-        } | null;
+        youtubeProbe: YouTubeSearchItem | null;
         cached: SlimQueueSong[];
+        youtubeResults: YouTubeSearchItem[];
       };
       setCachedMatches(data.cached || []);
+      setYoutubeResults(data.youtubeResults || []);
       if (data.youtubeProbe) {
+        setSelectedUrl(data.youtubeProbe.sourceUrl);
+        setSelectedDurationSec(data.youtubeProbe.durationSec);
         setTitle(data.youtubeProbe.title);
         setArtist(data.youtubeProbe.artist);
         setMode(data.youtubeProbe.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai');
-        setFeedback(
-          data.youtubeProbe.isKaraokeDirect
-            ? 'พบคลิปคาราโอเกะสำเร็จรูป (โหมด Direct)'
-            : 'พบคลิป MV ปกติ (โหมด Stem AI 4 แทร็ก)'
-        );
       }
     } catch {
-      // ignore
+      // ignore aborted or network error
+    } finally {
+      if (!ctrl.signal.aborted) setSearching(false);
     }
-  };
+  }, []);
 
-  const handleAddSong = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!sourceInput.trim()) return;
+  useEffect(() => {
+    if (sourceInput.trim().length < 2) {
+      setCachedMatches([]);
+      setYoutubeResults([]);
+      return;
+    }
+    const t = setTimeout(() => void runSearch(sourceInput), 450);
+    return () => clearTimeout(t);
+  }, [sourceInput, runSearch]);
+
+  const submitSongPayload = async (payload: {
+    sourceUrl: string;
+    songTitle?: string;
+    songArtist?: string;
+    durationSec?: number;
+    songMode: QueueMode;
+  }) => {
     setSubmitting(true);
     setFeedback(null);
     setError(null);
@@ -117,11 +147,12 @@ export default function GuestJoinPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sourceInput: sourceInput.trim(),
-          title: title.trim() || undefined,
-          artist: artist.trim() || undefined,
+          sourceInput: payload.sourceUrl,
+          title: payload.songTitle || undefined,
+          artist: payload.songArtist || undefined,
+          durationSec: payload.durationSec || undefined,
           requestedBy: nickname.trim() || 'Guest',
-          modeOverride: mode,
+          modeOverride: payload.songMode,
           playNext,
         }),
       });
@@ -129,12 +160,16 @@ export default function GuestJoinPage() {
       if (!res.ok) throw new Error(data.error || 'เพิ่มเพลงไม่สำเร็จ');
 
       setSourceInput('');
+      setSelectedUrl('');
+      setSelectedDurationSec(0);
       setTitle('');
       setArtist('');
+      setYoutubeResults([]);
+      setCachedMatches([]);
       setPlayNext(false);
       setFeedback(
         data.deduplicatedCacheHit
-          ? 'เพิ่มเข้าคิวแล้ว! (มีไฟล์แคชพร้อมเล่นทันที)'
+          ? 'เพิ่มเข้าคิวแล้ว! (มีไฟล์แคชพร้อมเล่นทันทีพร้อม MV)'
           : 'เพิ่มเข้าคิวแล้ว! ระบบกำลังเตรียมเพลงในพื้นหลัง'
       );
       await loadQueue();
@@ -143,6 +178,19 @@ export default function GuestJoinPage() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleAddSong = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = selectedUrl || sourceInput.trim();
+    if (!target) return;
+    await submitSongPayload({
+      sourceUrl: target,
+      songTitle: title.trim() || undefined,
+      songArtist: artist.trim() || undefined,
+      durationSec: selectedDurationSec || undefined,
+      songMode: mode,
+    });
   };
 
   const handleGuestMutate = async (action: 'play_next' | 'remove', queueItemId: string) => {
@@ -159,7 +207,6 @@ export default function GuestJoinPage() {
 
   return (
     <main className="mx-auto min-h-screen max-w-xl px-4 py-5">
-      {/* Compact Header */}
       <header className="mb-4 flex items-center justify-between rounded-2xl border border-white/10 bg-[#131722] px-4 py-3">
         <div>
           <div className="flex items-center gap-2">
@@ -168,14 +215,13 @@ export default function GuestJoinPage() {
               {room?.name || `ห้อง ${roomCode}`}
             </h1>
           </div>
-          <p className="text-[11px] text-slate-400">โหมดมือถือ Guest (เบาพิเศษ ไม่โหลดเสียง)</p>
+          <p className="text-[11px] text-slate-400">ค้นหาเพลง YouTube &amp; คลังเพลง (เบาพิเศษ)</p>
         </div>
         <span className="rounded-lg bg-[#ff5a1f]/20 px-2.5 py-1 font-mono-tech text-xs font-bold text-[#ff8c3a]">
           {roomCode}
         </span>
       </header>
 
-      {/* Request Song Form */}
       <form
         onSubmit={handleAddSong}
         className="mb-5 space-y-3 rounded-2xl border border-white/10 bg-[#131722] p-4 shadow-xl"
@@ -183,16 +229,19 @@ export default function GuestJoinPage() {
         <div className="grid grid-cols-3 gap-2">
           <div className="col-span-2">
             <label htmlFor="guest-source" className="mb-1 block text-xs text-slate-300">
-              วางลิงก์ YouTube หรือค้นหาเพลง
+              ค้นหาชื่อเพลง / วางลิงก์ YouTube
             </label>
             <div className="relative">
-              <Link2 className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 id="guest-source"
                 type="text"
                 value={sourceInput}
-                onChange={(e) => setSourceInput(e.target.value)}
-                placeholder="https://youtu.be/... หรือชื่อเพลง"
+                onChange={(e) => {
+                  setSourceInput(e.target.value);
+                  setSelectedUrl('');
+                }}
+                placeholder="เช่น ถ้าเธอรักฉันจริง"
                 className="w-full rounded-xl border border-white/15 bg-black/40 py-2 pl-8 pr-2.5 text-sm text-white focus:border-[#ff5a1f] focus:outline-none"
               />
             </div>
@@ -212,64 +261,105 @@ export default function GuestJoinPage() {
           </div>
         </div>
 
-        <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={handleSearchProbe}
-            className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-white/10 px-3 py-2 text-xs font-semibold text-white"
-          >
-            <Search className="h-3.5 w-3.5" />
-            ดึงชื่อคลิป
-          </button>
-
-          <select
-            aria-label="โหมดเพลง"
-            value={mode}
-            onChange={(e) => setMode(e.target.value as QueueMode)}
-            className="flex-1 rounded-xl border border-white/15 bg-[#0f131d] px-2.5 py-2 text-xs text-white"
-          >
-            <option value="stem_ai">Stem AI 4 แทร็ก + เนื้อเพลง</option>
-            <option value="karaoke_direct">คาราโอเกะสำเร็จรูป (Direct)</option>
-          </select>
-        </div>
-
-        {(title || artist) && (
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="ชื่อเพลง"
-              className="rounded-xl border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-white"
-            />
-            <input
-              type="text"
-              value={artist}
-              onChange={(e) => setArtist(e.target.value)}
-              placeholder="ศิลปิน"
-              className="rounded-xl border border-white/15 bg-black/40 px-2.5 py-1.5 text-xs text-white"
-            />
+        {/* Cached Library Hits First */}
+        {cachedMatches.length > 0 && (
+          <div className="space-y-1.5 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-2.5">
+            <p className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              มีในคลังพร้อมเล่นทันที:
+            </p>
+            {cachedMatches.slice(0, 4).map((s) => (
+              <div
+                key={s.id}
+                className="flex items-center justify-between gap-2 rounded-lg bg-[#131722] p-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-semibold text-white">{s.title}</p>
+                  <p className="truncate text-[10px] text-slate-400">
+                    {s.artist} • {s.audioFormat.toUpperCase()}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() =>
+                    void submitSongPayload({
+                      sourceUrl: s.youtubeId
+                        ? `https://www.youtube.com/watch?v=${s.youtubeId}`
+                        : s.title,
+                      songTitle: s.title,
+                      songArtist: s.artist,
+                      durationSec: s.durationSec,
+                      songMode: s.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                    })
+                  }
+                  className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-slate-950"
+                >
+                  + เพิ่มเลย
+                </button>
+              </div>
+            ))}
           </div>
         )}
 
-        {cachedMatches.length > 0 && (
-          <div className="space-y-1">
-            <p className="text-[11px] text-emerald-300">เพลงที่มีแคชพร้อมร้องทันที:</p>
-            {cachedMatches.slice(0, 4).map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => {
-                  setSourceInput(s.youtubeId ? `https://www.youtube.com/watch?v=${s.youtubeId}` : s.title);
-                  setTitle(s.title);
-                  setArtist(s.artist);
-                }}
-                className="flex w-full items-center justify-between rounded-lg bg-white/5 px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-white/10"
-              >
-                <span className="truncate">{s.title}</span>
-                <span className="font-mono-tech text-[10px] text-emerald-300">{s.status}</span>
-              </button>
-            ))}
+        {/* Live YouTube Search Cards */}
+        {(searching || youtubeResults.length > 0) && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-400">
+              <span>ผลลัพธ์จาก YouTube</span>
+              {searching && (
+                <span className="inline-flex items-center gap-1 text-cyan-300">
+                  <Loader2 className="h-3 w-3 animate-spin" /> กำลังค้นหา...
+                </span>
+              )}
+            </div>
+            <div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+              {youtubeResults.map((item) => (
+                <div
+                  key={item.youtubeId}
+                  className="flex items-center gap-2.5 rounded-xl border border-white/10 bg-black/35 p-2"
+                >
+                  <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-md bg-black">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={item.thumbnailUrl}
+                      alt={item.rawTitle}
+                      className="h-full w-full object-cover"
+                    />
+                    {item.durationText && (
+                      <span className="absolute bottom-0.5 right-0.5 rounded bg-black/85 px-1 font-mono-tech text-[9px] text-white">
+                        {item.durationText}
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="line-clamp-2 text-xs font-semibold leading-tight text-white">
+                      {item.rawTitle}
+                    </p>
+                    <p className="mt-0.5 truncate text-[10px] text-slate-400">
+                      {item.channel}
+                      {item.cachedSong?.status === 'ready' ? ' • มีในคลังแล้ว!' : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() =>
+                      void submitSongPayload({
+                        sourceUrl: item.sourceUrl,
+                        songTitle: item.title,
+                        songArtist: item.artist,
+                        durationSec: item.durationSec,
+                        songMode: item.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                      })
+                    }
+                    className="shrink-0 rounded-lg bg-[#ff5a1f] px-2.5 py-1.5 text-[11px] font-bold text-white"
+                  >
+                    + เพิ่ม
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -285,14 +375,16 @@ export default function GuestJoinPage() {
           </label>
         )}
 
-        <button
-          type="submit"
-          disabled={submitting || !sourceInput.trim()}
-          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#ff5a1f] py-2.5 text-sm font-bold text-white shadow hover:bg-[#ff6d38] disabled:opacity-40"
-        >
-          <Plus className="h-4 w-4" />
-          {submitting ? 'กำลังส่งคิว...' : 'เพิ่มเพลงเข้าคิว'}
-        </button>
+        {selectedUrl && (
+          <button
+            type="submit"
+            disabled={submitting}
+            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#ff5a1f] py-2.5 text-sm font-bold text-white shadow hover:bg-[#ff6d38] disabled:opacity-40"
+          >
+            <Plus className="h-4 w-4" />
+            {submitting ? 'กำลังส่งคิว...' : `เพิ่ม "${title || sourceInput}" เข้าคิว`}
+          </button>
+        )}
 
         {feedback && <p className="text-xs text-emerald-300">{feedback}</p>}
         {error && <p className="text-xs text-rose-400">{error}</p>}
@@ -319,7 +411,7 @@ export default function GuestJoinPage() {
         <div className="space-y-2">
           {queued.length === 0 ? (
             <p className="py-6 text-center text-xs text-slate-400">
-              ยังไม่มีเพลงรอคิว — เพิ่มเพลงแรกได้เลย!
+              ยังไม่มีเพลงรอคิว — ค้นหาแล้วกดเพิ่มเพลงแรกได้เลย!
             </p>
           ) : (
             queued.map((item, idx) => (
