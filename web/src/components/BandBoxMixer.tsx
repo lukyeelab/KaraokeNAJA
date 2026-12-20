@@ -6,12 +6,14 @@ import {
   CheckCircle2,
   Cpu,
   Disc3,
+  Download,
   Drum,
   Guitar,
   Loader2,
   Mic2,
   RotateCcw,
   Sliders,
+  Sparkles,
   Volume2,
   Zap,
 } from 'lucide-react';
@@ -23,6 +25,7 @@ import {
   type StemFlags,
   type StemLevels,
   type StemName,
+  type VoiceCoverFile,
 } from '@/lib/types';
 import type { StemMeterSnapshot } from '@/lib/audio/stem-mixer-engine';
 
@@ -57,6 +60,12 @@ interface BandBoxMixerProps {
   onOpenSettings: () => void;
   onTriggerAiSeparation?: () => void;
   onUnlockAudio?: () => void;
+  voiceCovers?: VoiceCoverFile[];
+  activeVoiceId?: string | null;
+  isSwappingVoice?: boolean;
+  onSelectVoice?: (voiceId: string | null) => void;
+  onOpenVoiceStudio?: () => void;
+  onExportFullCover?: (voiceId: string, outFormat: 'mp3' | 'flac') => void;
 }
 
 const STEM_UI: Record<
@@ -109,6 +118,12 @@ export function BandBoxMixer({
   onOpenSettings,
   onTriggerAiSeparation,
   onUnlockAudio,
+  voiceCovers = [],
+  activeVoiceId = null,
+  isSwappingVoice = false,
+  onSelectVoice,
+  onOpenVoiceStudio,
+  onExportFullCover,
 }: BandBoxMixerProps) {
   const anySolo = STEM_NAMES.some((s) => solo[s]);
   const formatMeta = AUDIO_FORMAT_META[audioFormat];
@@ -375,6 +390,70 @@ export function BandBoxMixer({
                   </button>
                 </div>
               </div>
+
+              {/* RVC v2 Live AI Voice Switcher inside VOCALS channel strip */}
+              {stem === 'vocals' && engineLoaded && !disabled && (
+                <div className="mt-2.5 border-t border-white/10 pt-2">
+                  <div className="mb-1 flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-fuchsia-300">
+                      <Sparkles className="h-3 w-3" />
+                      เสียงร้อง AI (RVC)
+                    </span>
+                    {onOpenVoiceStudio && (
+                      <button
+                        type="button"
+                        onClick={onOpenVoiceStudio}
+                        className="rounded bg-fuchsia-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/35"
+                      >
+                        + โคลนเสียง
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={isSwappingVoice}
+                      onClick={() => onSelectVoice?.(null)}
+                      className={`rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
+                        activeVoiceId === null
+                          ? 'bg-[#ff5a1f] text-white'
+                          : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                      }`}
+                    >
+                      ต้นฉบับ
+                    </button>
+                    {voiceCovers.map((cov) => (
+                      <button
+                        key={cov.voiceId}
+                        type="button"
+                        disabled={isSwappingVoice}
+                        onClick={() => onSelectVoice?.(cov.voiceId)}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
+                          activeVoiceId === cov.voiceId
+                            ? 'bg-fuchsia-500 text-white'
+                            : 'bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/30'
+                        }`}
+                      >
+                        {isSwappingVoice && activeVoiceId === cov.voiceId && (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        )}
+                        {cov.voiceName}
+                      </button>
+                    ))}
+                    {activeVoiceId && onExportFullCover && (
+                      <button
+                        type="button"
+                        onClick={() => onExportFullCover(activeVoiceId, 'mp3')}
+                        className="ml-auto inline-flex items-center gap-0.5 rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/35"
+                        title="ดาวน์โหลดเพลงเต็มเสียง AI (.MP3 320k)"
+                      >
+                        <Download className="h-2.5 w-2.5" />
+                        MP3
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           );
         })}

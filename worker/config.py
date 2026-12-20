@@ -74,6 +74,8 @@ class WorkerConfig:
     supabase_service_key: str
     temp_dir: Path
     stems_cache_dir: Path
+    applio_dir: Path
+    voices_dir: Path
 
 
 def load_config() -> WorkerConfig:
@@ -107,9 +109,12 @@ def load_config() -> WorkerConfig:
     torch_cache = cache_root / "torch"
     hf_cache = cache_root / "huggingface"
     stems_cache = cache_root / "stems"
+    voices_dir = cache_root / "voices"
+    applio_dir = (Path(__file__).parent / "applio").resolve()
     torch_cache.mkdir(parents=True, exist_ok=True)
     hf_cache.mkdir(parents=True, exist_ok=True)
     stems_cache.mkdir(parents=True, exist_ok=True)
+    voices_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("TORCH_HOME", str(torch_cache))
     os.environ.setdefault("HF_HOME", str(hf_cache))
     os.environ.setdefault("XDG_CACHE_HOME", str(cache_root))
@@ -133,4 +138,6 @@ def load_config() -> WorkerConfig:
         supabase_service_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""),
         temp_dir=temp_dir,
         stems_cache_dir=stems_cache,
+        applio_dir=applio_dir,
+        voices_dir=voices_dir,
     )

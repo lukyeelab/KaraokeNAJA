@@ -38,8 +38,58 @@ export interface DriveStemFile {
   localOnly?: boolean;
 }
 
+export interface VoiceModelRecord {
+  id: string;
+  name: string;
+  status: 'ready' | 'training' | 'failed';
+  source: 'imported' | 'trained';
+  hasPth: boolean;
+  hasIndex: boolean;
+  sampleRate: number;
+  epochs: number;
+  datasetDurationSec: number;
+  progressPct: number;
+  stage: string;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface VoiceCoverFile {
+  voiceId: string;
+  voiceName: string;
+  pitchShift: number;
+  fileId: string;
+  name: string;
+  bytes: number;
+  mimeType: string;
+  audioFormat?: AudioFormat;
+  localCached?: boolean;
+  localOnly?: boolean;
+}
+
+export interface VoiceWorkerStatus {
+  ok: boolean;
+  rvc: {
+    ready: boolean;
+    applioInstalled: boolean;
+    rmvpeReady: boolean;
+    missingPackages: string[];
+    vramProfile: string;
+    recommendedBatchSize: number;
+  };
+  voices: VoiceModelRecord[];
+  active: {
+    training_voice_id: string | null;
+    converting_song_id: string | null;
+    converting_voice_id: string | null;
+    last_error: string | null;
+  };
+}
+
 export type DriveFilesMap = Partial<Record<StemName, DriveStemFile>> & {
   formats?: Partial<Record<AudioFormat, Partial<Record<StemName, DriveStemFile>>>>;
+  voiceCovers?: Record<string, VoiceCoverFile>;
   localCached?: boolean;
   driveUploadError?: string | null;
 };

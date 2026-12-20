@@ -3,13 +3,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import { ArrowLeft, QrCode, Radio, Settings } from 'lucide-react';
+import { ArrowLeft, QrCode, Radio, Settings, Sparkles } from 'lucide-react';
 import { BandBoxMixer } from '@/components/BandBoxMixer';
 import { StagePlayer, type StagePlayerHandle } from '@/components/StagePlayer';
 import { QueuePanel } from '@/components/QueuePanel';
 import { AddSongDialog } from '@/components/AddSongDialog';
 import { QrShareDialog } from '@/components/QrShareDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
+import { VoiceCloneDialog } from '@/components/VoiceCloneDialog';
 import { StemMixerEngine, type StemMeterSnapshot } from '@/lib/audio/stem-mixer-engine';
 import { karaokeCache, type CacheStats } from '@/lib/cache/indexeddb-cache';
 import { detectTabletWebGpuCapability, type TabletCapabilityReport } from '@/lib/ai/tablet-capability';
@@ -48,6 +49,8 @@ export default function HostStagePage() {
   const loadedStemsKeyRef = useRef<string | null>(null);
   const appliedWorkerLyricsRef = useRef<string | null>(null);
   const autoDispatchedSongIdsRef = useRef<Set<string>>(new Set());
+  const originalVocalsBlobRef = useRef<Blob | null>(null);
+  const voiceVocalBlobsRef = useRef<Map<string, Blob>>(new Map());
   const currentTimeSecRef = useRef(0);
   const isPlayingRef = useRef(false);
 
@@ -92,6 +95,9 @@ export default function HostStagePage() {
   const [addOpen, setAddOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [activeVoiceId, setActiveVoiceId] = useState<string | null>(null);
+  const [isSwappingVoice, setIsSwappingVoice] = useState(false);
   const [workerStatus, setWorkerStatus] = useState<WorkerHealthStatus | null>(null);
   const [tabletCapability, setTabletCapability] = useState<TabletCapabilityReport | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStats>({ songCount: 0, totalBytes: 0, entries: [] });
@@ -377,6 +383,9 @@ export default function HostStagePage() {
     activeQueueItemIdRef.current = playing.id;
     loadedStemsKeyRef.current = null;
     appliedWorkerLyricsRef.current = null;
+    originalVocalsBlobRef.current = null;
+    voiceVocalBlobsRef.current.clear();
+    setActiveVoiceId(null);
 
     const song = playing.song as SongRecord;
     const hasWorkerLyrics = Boolean(song.lyricsSynced && song.lyricsSynced.length > 0);
@@ -504,6 +513,7 @@ export default function HostStagePage() {
       const eng = engineRef.current;
       if (!eng || cancelled || activeQueueItemIdRef.current !== playing.id) return;
 
+      originalVocalsBlobRef.current = blobs.vocals;
       const ytPos = stageRef.current?.ytGetCurrentTime() ?? 0;
       const resumeSec = ytPos > 0.2 ? ytPos : currentTimeSecRef.current;
       const wasPlaying = isPlayingRef.current || resumeSec > 0.2;
@@ -648,6 +658,79 @@ export default function HostStagePage() {
     await fetchHostQueue();
   };
 
+  const handleSelectVoice = useCallback(
+    async (voiceId: string | null) => {
+      const eng = engineRef.current;
+      const song = playing ? (playing.song as SongRecord) : null;
+      if (!eng || !song || !engineLoaded) return;
+
+      setIsSwappingVoice(true);
+      try {
+        if (voiceId === null) {
+          if (originalVocalsBlobRef.current) {
+            await eng.replaceStemBlob('vocals', originalVocalsBlobRef.current);
+          }
+          setActiveVoiceId(null);
+          syncEngineSnapshot();
+          showToast('สลับกลับเป็นเสียงนักร้องต้นฉบับแล้ว');
+          return;
+        }
+
+        const cover = song.driveFiles?.voiceCovers?.[voiceId];
+        let blob = voiceVocalBlobsRef.current.get(voiceId);
+        if (!blob) {
+          const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
+          blob = await adapter.downloadStemViaProxy(
+            {
+              canonicalKey: song.canonicalKey,
+              format: cover?.audioFormat || song.audioFormat || 'flac',
+              stem: 'vocals',
+              voiceId,
+              fileId: cover?.fileId || undefined,
+            },
+            hostToken
+          );
+          voiceVocalBlobsRef.current.set(voiceId, blob);
+        }
+
+        await eng.replaceStemBlob('vocals', blob);
+        setActiveVoiceId(voiceId);
+        syncEngineSnapshot();
+        showToast(`สลับเป็นเสียง "${cover?.voiceName || voiceId}" แบบ Real-time แล้ว!`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'สลับเสียง AI ไม่สำเร็จ');
+      } finally {
+        setIsSwappingVoice(false);
+      }
+    },
+    [playing, engineLoaded, roomCode, hostToken, syncEngineSnapshot, showToast]
+  );
+
+  const handleExportFullCover = useCallback(
+    (voiceId: string, outFormat: 'mp3' | 'flac') => {
+      const song = playing ? (playing.song as SongRecord) : null;
+      if (!song) return;
+      const cover = song.driveFiles?.voiceCovers?.[voiceId];
+      const qs = new URLSearchParams({
+        roomCode,
+        canonicalKey: song.canonicalKey,
+        format: cover?.audioFormat || song.audioFormat || 'flac',
+        voiceId,
+        outFormat,
+        title: `${song.title}_${cover?.voiceName || voiceId}`,
+      });
+      if (hostToken) qs.set('hostToken', hostToken);
+      const a = document.createElement('a');
+      a.href = `/api/voices/export?${qs.toString()}`;
+      a.download = `${song.title}_AI_Cover.${outFormat}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast(`กำลังรวมเสียงร้อง + ดนตรีเป็นไฟล์เต็ม (.${outFormat.toUpperCase()})...`);
+    },
+    [playing, roomCode, hostToken, showToast]
+  );
+
   const settings = room?.settings ?? DEFAULT_ROOM_SETTINGS;
 
   return (
@@ -679,7 +762,15 @@ export default function HostStagePage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setVoiceOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-fuchsia-400/40 bg-fuchsia-500/15 px-3.5 py-2 text-xs font-bold text-fuchsia-200 hover:bg-fuchsia-500/25"
+          >
+            <Sparkles className="h-4 w-4" />
+            โคลนเสียงฉัน (RVC)
+          </button>
           <button
             type="button"
             onClick={() => setQrOpen(true)}
@@ -873,6 +964,16 @@ export default function HostStagePage() {
                 syncEngineSnapshot();
               })();
             }}
+            voiceCovers={
+              playing && (playing.song as SongRecord).driveFiles?.voiceCovers
+                ? Object.values((playing.song as SongRecord).driveFiles.voiceCovers!)
+                : []
+            }
+            activeVoiceId={activeVoiceId}
+            isSwappingVoice={isSwappingVoice}
+            onSelectVoice={(vid) => void handleSelectVoice(vid)}
+            onOpenVoiceStudio={() => setVoiceOpen(true)}
+            onExportFullCover={handleExportFullCover}
           />
         </div>
 
@@ -949,6 +1050,19 @@ export default function HostStagePage() {
         }}
         onRefreshWorkerStatus={() => void refreshWorkerStatus()}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <VoiceCloneDialog
+        open={voiceOpen}
+        roomCode={roomCode}
+        hostToken={hostToken}
+        playingSong={playing ? (playing.song as SongRecord) : null}
+        activeVoiceId={activeVoiceId}
+        onSelectVoice={(vid) => void handleSelectVoice(vid)}
+        onExportFullCover={handleExportFullCover}
+        onRefreshRoom={() => void fetchHostQueue()}
+        onToast={showToast}
+        onClose={() => setVoiceOpen(false)}
       />
     </div>
   );

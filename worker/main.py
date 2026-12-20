@@ -25,8 +25,22 @@ from pydantic import BaseModel
 
 from audio_fetcher import fetch_audio_from_youtube, prepare_uploaded_audio
 from config import AudioFormat, load_config
-from drive_uploader import upload_stems_to_drive
+from drive_uploader import init_resumable_session, upload_file_in_chunks, upload_stems_to_drive
 from lyrics_engine import build_synced_lyrics
+from rvc_engine import (
+    convert_song_vocals_sync,
+    delete_voice_model,
+    import_voice_model,
+    is_rvc_available,
+    list_voices,
+    mix_full_cover_sync,
+    prepare_training_dataset,
+    read_voice_meta,
+    slugify_voice_id,
+    train_voice_model_sync,
+    validate_voice_id,
+    write_voice_meta,
+)
 from stem_separator import FORMAT_SPEC, release_gpu_memory, separate_to_four_stems
 
 SAFE_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]{1,100}$")
@@ -40,6 +54,12 @@ state = {
     "busy_lane1": False,
     "busy_lane2": False,
     "current_song_id": None,
+}
+voice_jobs_state = {
+    "training_voice_id": None,
+    "converting_song_id": None,
+    "converting_voice_id": None,
+    "last_error": None,
 }
 
 
@@ -69,6 +89,19 @@ class SyncDriveRequest(BaseModel):
     title: str
     artist: str = ""
     audio_format: AudioFormat = "flac"
+
+
+class ConvertSongVoiceRequest(BaseModel):
+    song_id: str
+    canonical_key: str
+    title: str = ""
+    artist: str = ""
+    audio_format: AudioFormat = "flac"
+    voice_id: str
+    pitch_shift: int = 0
+    index_rate: float = 0.55
+    protect: float = 0.33
+    add_studio_reverb: bool = True
 
 
 def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
@@ -566,6 +599,302 @@ async def sync_cached_stems_to_drive(req: SyncDriveRequest) -> dict:
         "audio_format": req.audio_format,
         "uploaded": uploaded,
     }
+
+
+def _local_voice_vocal_path(canonical_key: str, audio_format: AudioFormat, voice_id: str) -> Path:
+    safe_key = _safe_key(canonical_key)
+    vid = validate_voice_id(voice_id)
+    if audio_format not in FORMAT_SPEC:
+        raise HTTPException(status_code=400, detail="Invalid audio_format")
+    ext = FORMAT_SPEC[audio_format]["ext"]
+    return config.stems_cache_dir / safe_key / audio_format / f"vocals_voice_{vid}.{ext}"
+
+
+@app.get("/voices", dependencies=[Depends(_verify_token)])
+def get_voices() -> dict:
+    return {
+        "ok": True,
+        "rvc": is_rvc_available(config),
+        "voices": list_voices(config),
+        "active": voice_jobs_state,
+    }
+
+
+@app.post("/voices/import", dependencies=[Depends(_verify_token)])
+async def import_voice(
+    name: str = Form(...),
+    pth_file: UploadFile = File(...),
+    index_file: Optional[UploadFile] = File(default=None),
+) -> dict:
+    try:
+        pth_bytes = await pth_file.read()
+        index_bytes = await index_file.read() if index_file is not None else None
+        meta = await asyncio.to_thread(
+            import_voice_model,
+            config,
+            name,
+            pth_bytes,
+            pth_file.filename or "model.pth",
+            index_bytes,
+            index_file.filename if index_file is not None else None,
+        )
+        return {"ok": True, "voice": meta}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/voices/train", status_code=202, dependencies=[Depends(_verify_token)])
+async def train_voice(
+    name: str = Form(...),
+    epochs: int = Form(150),
+    sample_rate: int = Form(40000),
+    files: list[UploadFile] = File(...),
+) -> dict:
+    if voice_jobs_state["training_voice_id"]:
+        raise HTTPException(
+            status_code=409,
+            detail="กำลังเทรนโมเดลเสียงอื่นอยู่บนการ์ดจอ กรุณารอให้เสร็จก่อนครับ",
+        )
+    rvc_status = is_rvc_available(config)
+    if not rvc_status.get("ready"):
+        raise HTTPException(
+            status_code=503,
+            detail=f"RVC v2 engine ยังไม่พร้อม: {rvc_status.get('missingPackages')}",
+        )
+
+    capped_epochs = max(20, min(500, int(epochs)))
+    valid_sr = int(sample_rate) if int(sample_rate) in (32000, 40000, 48000) else 40000
+    display_name = name.strip() or "My Voice"
+    voice_id = slugify_voice_id(display_name)
+
+    uploaded_payload: list[tuple[str, bytes]] = []
+    for f in files:
+        content = await f.read()
+        if content:
+            uploaded_payload.append((f.filename or "clip.wav", content))
+
+    try:
+        dataset_dir, total_sec = await asyncio.to_thread(
+            prepare_training_dataset, config, voice_id, uploaded_payload, valid_sr
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    meta = write_voice_meta(
+        config,
+        voice_id,
+        {
+            "id": voice_id,
+            "name": display_name[:60],
+            "status": "training",
+            "source": "trained",
+            "hasPth": False,
+            "hasIndex": False,
+            "sampleRate": valid_sr,
+            "epochs": capped_epochs,
+            "datasetDurationSec": total_sec,
+            "progressPct": 5,
+            "stage": "อยู่ในคิวรอการ์ดจอเริ่มเทรน...",
+            "errorMessage": None,
+        },
+    )
+
+    async def _run_train_bg() -> None:
+        voice_jobs_state["training_voice_id"] = voice_id
+        voice_jobs_state["last_error"] = None
+        async with lane1_lock:
+            try:
+                await asyncio.to_thread(
+                    train_voice_model_sync,
+                    config,
+                    voice_id,
+                    dataset_dir,
+                    capped_epochs,
+                    valid_sr,
+                )
+            except Exception as exc:
+                voice_jobs_state["last_error"] = str(exc)[:400]
+                traceback.print_exc(file=sys.stderr)
+            finally:
+                voice_jobs_state["training_voice_id"] = None
+
+    asyncio.create_task(_run_train_bg())
+    return {"ok": True, "accepted": True, "voice": meta}
+
+
+@app.delete("/voices/{voice_id}", dependencies=[Depends(_verify_token)])
+async def remove_voice(voice_id: str) -> dict:
+    try:
+        vid = validate_voice_id(voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if voice_jobs_state["training_voice_id"] == vid:
+        raise HTTPException(status_code=409, detail="ไม่สามารถลบโมเดลที่กำลังเทรนอยู่ได้")
+    deleted = await asyncio.to_thread(delete_voice_model, config, vid)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Voice model not found")
+    return {"ok": True, "deleted": vid}
+
+
+@app.post("/voices/convert-song", status_code=202, dependencies=[Depends(_verify_token)])
+async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
+    try:
+        vid = validate_voice_id(req.voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    voice_meta = read_voice_meta(config, vid)
+    if not voice_meta or voice_meta.get("status") != "ready":
+        raise HTTPException(status_code=404, detail="ไม่พบโมเดลเสียงที่พร้อมใช้งาน")
+
+    vocals_src = _local_stem_path(req.canonical_key, req.audio_format, "vocals")
+    if not vocals_src.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="ยังไม่มีไฟล์เสียงร้องแยกแทร็ก (vocals) ของเพลงนี้ในเครื่อง กรุณาแยก 4 แทร็กก่อนครับ",
+        )
+
+    out_path = _local_voice_vocal_path(req.canonical_key, req.audio_format, vid)
+
+    async def _run_convert_bg() -> None:
+        voice_jobs_state["converting_song_id"] = req.song_id
+        voice_jobs_state["converting_voice_id"] = vid
+        voice_jobs_state["last_error"] = None
+        async with lane1_lock:
+            try:
+                await asyncio.to_thread(
+                    convert_song_vocals_sync,
+                    config,
+                    vocals_src,
+                    out_path,
+                    vid,
+                    req.audio_format,
+                    req.pitch_shift,
+                    req.index_rate,
+                    req.protect,
+                    1.0,
+                    req.add_studio_reverb,
+                )
+
+                mime_type = FORMAT_SPEC[req.audio_format]["mime"]
+                file_id = ""
+                local_only = False
+                if config.gas_webapp_url and config.gas_shared_secret:
+                    try:
+                        folder_label = (
+                            f"{req.title} - {req.artist}".strip(" -") if req.artist else req.title
+                        )
+                        session_url = await asyncio.to_thread(
+                            init_resumable_session,
+                            config,
+                            req.canonical_key,
+                            f"vocals_voice_{vid}",
+                            out_path,
+                            mime_type,
+                            folder_label,
+                        )
+                        up_meta = await asyncio.to_thread(
+                            upload_file_in_chunks, out_path, session_url, mime_type
+                        )
+                        file_id = str(up_meta.get("fileId") or "")
+                    except Exception as drive_exc:
+                        local_only = True
+                        print(
+                            f"[WARN] Voice cover Drive upload failed (serving from local cache): {drive_exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
+                voice_covers = dict(existing_df.get("voiceCovers") or {})
+                voice_covers[vid] = {
+                    "voiceId": vid,
+                    "voiceName": voice_meta.get("name", vid),
+                    "pitchShift": int(req.pitch_shift),
+                    "fileId": file_id,
+                    "name": out_path.name,
+                    "bytes": out_path.stat().st_size,
+                    "mimeType": mime_type,
+                    "localCached": True,
+                    "localOnly": local_only,
+                    "audioFormat": req.audio_format,
+                }
+                updated_df = {**existing_df, "voiceCovers": voice_covers}
+                await asyncio.to_thread(
+                    _update_supabase_song,
+                    req.song_id,
+                    {"drive_files": updated_df},
+                )
+            except Exception as exc:
+                voice_jobs_state["last_error"] = str(exc)[:400]
+                traceback.print_exc(file=sys.stderr)
+            finally:
+                voice_jobs_state["converting_song_id"] = None
+                voice_jobs_state["converting_voice_id"] = None
+
+    asyncio.create_task(_run_convert_bg())
+    return {
+        "ok": True,
+        "accepted": True,
+        "song_id": req.song_id,
+        "voice_id": vid,
+        "voice_name": voice_meta.get("name", vid),
+    }
+
+
+@app.get(
+    "/stems/{canonical_key}/{audio_format}/voice/{voice_id}",
+    dependencies=[Depends(_verify_token)],
+)
+def serve_cached_voice_stem(
+    canonical_key: str, audio_format: AudioFormat, voice_id: str
+) -> FileResponse:
+    try:
+        path = _local_voice_vocal_path(canonical_key, audio_format, voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Converted AI voice stem not found")
+    mime = FORMAT_SPEC[audio_format]["mime"]
+    return FileResponse(path=path, media_type=mime, filename=path.name)
+
+
+@app.get(
+    "/voices/export-full/{canonical_key}/{audio_format}/{voice_id}",
+    dependencies=[Depends(_verify_token)],
+)
+async def export_full_voice_cover(
+    canonical_key: str,
+    audio_format: AudioFormat,
+    voice_id: str,
+    out_format: Literal["mp3", "flac"] = "mp3",
+) -> FileResponse:
+    try:
+        vocals_voice = _local_voice_vocal_path(canonical_key, audio_format, voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    guitar = _local_stem_path(canonical_key, audio_format, "guitar")
+    drums = _local_stem_path(canonical_key, audio_format, "drums")
+    others = _local_stem_path(canonical_key, audio_format, "others")
+
+    for label, p in (("vocals_voice", vocals_voice), ("guitar", guitar), ("drums", drums), ("others", others)):
+        if not p.exists():
+            raise HTTPException(status_code=404, detail=f"Missing stem for full export: {label}")
+
+    safe_key = _safe_key(canonical_key)
+    vid = validate_voice_id(voice_id)
+    exports_dir = config.stems_cache_dir / safe_key / "exports"
+    out_file = exports_dir / f"{safe_key}_{vid}_cover.{out_format}"
+
+    # Rebuild if missing or older than the converted vocals track
+    if not out_file.exists() or out_file.stat().st_mtime < vocals_voice.stat().st_mtime:
+        await asyncio.to_thread(
+            mix_full_cover_sync, vocals_voice, guitar, drums, others, out_file, out_format
+        )
+
+    mime = "audio/flac" if out_format == "flac" else "audio/mpeg"
+    return FileResponse(path=out_file, media_type=mime, filename=out_file.name)
 
 
 @app.post("/process", status_code=202, dependencies=[Depends(_verify_token)])

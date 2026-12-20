@@ -23,6 +23,7 @@ worker/tmp_jobs/
 worker/separated/
 worker/.cache/
 worker/logs/
+worker/applio/
 *.log
 
 # OS / Editor

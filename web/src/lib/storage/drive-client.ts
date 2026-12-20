@@ -190,6 +190,7 @@ export class GoogleDriveGasAdapter implements StorageAdapter {
       format: AudioFormat;
       stem: StemName;
       fileId?: string;
+      voiceId?: string;
     },
     hostToken: string
   ): Promise<Blob> {
@@ -200,6 +201,7 @@ export class GoogleDriveGasAdapter implements StorageAdapter {
       stem: params.stem,
     });
     if (params.fileId) qs.set('fileId', params.fileId);
+    if (params.voiceId) qs.set('voiceId', params.voiceId);
 
     const res = await fetch(`/api/stems/download?${qs.toString()}`, {
       method: 'GET',

@@ -3,6 +3,7 @@ import { verifyHostToken } from '@/lib/data/room-store';
 import { AUDIO_FORMAT_META, STEM_NAMES, type AudioFormat, type StemName } from '@/lib/types';
 
 const SAFE_KEY_RE = /^[a-zA-Z0-9._-]{1,100}$/;
+const SAFE_VOICE_RE = /^[a-z0-9_-]{2,48}$/;
 const VALID_FORMATS = new Set<AudioFormat>(['flac', 'opus', 'wav']);
 const VALID_STEMS = new Set<StemName>(STEM_NAMES);
 
@@ -46,6 +47,7 @@ export async function GET(req: NextRequest) {
   const canonicalKey = (sp.get('canonicalKey') || '').trim();
   const format = (sp.get('format') || 'flac').trim().toLowerCase() as AudioFormat;
   const stem = (sp.get('stem') || '').trim().toLowerCase() as StemName;
+  const voiceId = (sp.get('voiceId') || '').trim().toLowerCase();
   const fileId = (sp.get('fileId') || '').trim();
   const hostToken = req.headers.get('x-host-token') || sp.get('hostToken') || '';
 
@@ -65,6 +67,9 @@ export async function GET(req: NextRequest) {
   if (!VALID_STEMS.has(stem)) {
     return NextResponse.json({ error: 'Invalid stem' }, { status: 400 });
   }
+  if (voiceId && !SAFE_VOICE_RE.test(voiceId)) {
+    return NextResponse.json({ error: 'Invalid voiceId' }, { status: 400 });
+  }
 
   const fallbackMime = AUDIO_FORMAT_META[format].mimeType;
 
@@ -76,14 +81,14 @@ export async function GET(req: NextRequest) {
       if (process.env.WORKER_AUTH_TOKEN) {
         headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
       }
-      const workerRes = await fetch(
-        `${homePcUrl.replace(/\/$/, '')}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(stem)}`,
-        {
-          method: 'GET',
-          headers,
-          signal: AbortSignal.timeout(10000),
-        }
-      );
+      const workerEndpoint = voiceId
+        ? `${homePcUrl.replace(/\/$/, '')}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/voice/${encodeURIComponent(voiceId)}`
+        : `${homePcUrl.replace(/\/$/, '')}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(stem)}`;
+      const workerRes = await fetch(workerEndpoint, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(10000),
+      });
       if (workerRes.ok && workerRes.body) {
         const resHeaders = new Headers();
         resHeaders.set('Content-Type', workerRes.headers.get('content-type') || fallbackMime);

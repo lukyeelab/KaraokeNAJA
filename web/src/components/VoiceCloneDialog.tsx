@@ -1,0 +1,923 @@
+'use client';
+
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Cpu,
+  Download,
+  FileAudio,
+  Loader2,
+  Mic,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import type { SongRecord, VoiceCoverFile, VoiceModelRecord, VoiceWorkerStatus } from '@/lib/types';
+
+interface VoiceCloneDialogProps {
+  open: boolean;
+  roomCode: string;
+  hostToken: string;
+  playingSong: SongRecord | null;
+  activeVoiceId: string | null;
+  onSelectVoice: (voiceId: string | null) => void;
+  onExportFullCover: (voiceId: string, outFormat: 'mp3' | 'flac') => void;
+  onRefreshRoom: () => void;
+  onToast: (msg: string) => void;
+  onClose: () => void;
+}
+
+type TabId = 'library' | 'import' | 'train';
+
+export function VoiceCloneDialog({
+  open,
+  roomCode,
+  hostToken,
+  playingSong,
+  activeVoiceId,
+  onSelectVoice,
+  onExportFullCover,
+  onRefreshRoom,
+  onToast,
+  onClose,
+}: VoiceCloneDialogProps) {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const prevConvertingRef = useRef<string | null>(null);
+
+  const [tab, setTab] = useState<TabId>('library');
+  const [statusData, setStatusData] = useState<VoiceWorkerStatus | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Conversion form state
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>('');
+  const [pitchShift, setPitchShift] = useState<number>(0);
+  const [indexRate, setIndexRate] = useState<number>(0.55);
+  const [addStudioReverb, setAddStudioReverb] = useState<boolean>(true);
+  const [submittingConvert, setSubmittingConvert] = useState(false);
+
+  // Import form state
+  const [importName, setImportName] = useState('');
+  const [pthFile, setPthFile] = useState<File | null>(null);
+  const [indexFile, setIndexFile] = useState<File | null>(null);
+  const [submittingImport, setSubmittingImport] = useState(false);
+
+  // Train form state
+  const [trainName, setTrainName] = useState('เสียงของฉัน');
+  const [trainEpochs, setTrainEpochs] = useState<number>(150);
+  const [trainFiles, setTrainFiles] = useState<File[]>([]);
+  const [submittingTrain, setSubmittingTrain] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+
+  const fetchVoices = useCallback(async () => {
+    setLoadingStatus(true);
+    try {
+      const res = await fetch('/api/voices', { cache: 'no-store' });
+      const data = (await res.json()) as VoiceWorkerStatus & { error?: string };
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error || 'ไม่สามารถเชื่อมต่อ RVC v2 Worker บนคอมที่บ้านได้');
+        return;
+      }
+      setErrorMsg(null);
+      setStatusData(data);
+
+      // Detect conversion completion and refresh room so the new voiceCover appears immediately
+      const curConv = data.active?.converting_song_id ?? null;
+      if (prevConvertingRef.current && !curConv) {
+        onRefreshRoom();
+        if (data.active?.last_error) {
+          onToast(`แปลงเสียงไม่สำเร็จ: ${data.active.last_error}`);
+        } else {
+          onToast('แปลงเสียงร้องทั้งเพลงเสร็จแล้ว! กดสลับฟังหรือดาวน์โหลดได้เลย');
+        }
+      }
+      prevConvertingRef.current = curConv;
+
+      const readyVoices = (data.voices || []).filter((v) => v.status === 'ready');
+      setSelectedVoiceId((cur) =>
+        cur && readyVoices.some((v) => v.id === cur) ? cur : readyVoices[0]?.id || ''
+      );
+    } catch {
+      setErrorMsg('เชื่อมต่อ GPU Worker ไม่สำเร็จ');
+    } finally {
+      setLoadingStatus(false);
+    }
+  }, [onRefreshRoom, onToast]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) {
+      dialog.showModal();
+      void fetchVoices();
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open, fetchVoices]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const handleClose = () => {
+      dialog.returnValue = '';
+      onClose();
+    };
+    dialog.addEventListener('close', handleClose);
+    return () => dialog.removeEventListener('close', handleClose);
+  }, [onClose]);
+
+  // Poll every 3s while dialog is open and training/converting is active
+  const hasActiveJob = Boolean(
+    statusData?.active?.training_voice_id ||
+      statusData?.active?.converting_song_id ||
+      statusData?.voices?.some((v) => v.status === 'training')
+  );
+
+  useEffect(() => {
+    if (!open || !hasActiveJob) return;
+    const timer = setInterval(() => {
+      void fetchVoices();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [open, hasActiveJob, fetchVoices]);
+
+  // Cleanup microphone recorder on unmount
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, []);
+
+  const handleImportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pthFile) {
+      setErrorMsg('กรุณาเลือกไฟล์โมเดล .pth ก่อนครับ');
+      return;
+    }
+    setSubmittingImport(true);
+    setErrorMsg(null);
+    try {
+      const fd = new FormData();
+      fd.append('name', importName.trim() || pthFile.name.replace(/\.pth$/i, ''));
+      fd.append('pth_file', pthFile);
+      if (indexFile) fd.append('index_file', indexFile);
+
+      const res = await fetch(
+        `/api/voices?mode=import&roomCode=${encodeURIComponent(roomCode)}`,
+        {
+          method: 'POST',
+          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+          body: fd,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.detail || data.error || 'นำเข้าโมเดลไม่สำเร็จ');
+      }
+      setImportName('');
+      setPthFile(null);
+      setIndexFile(null);
+      onToast('นำเข้าโมเดลเสียง RVC v2 เรียบร้อย พร้อมใช้แปลงเพลงทันที!');
+      setTab('library');
+      await fetchVoices();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'นำเข้าโมเดลไม่สำเร็จ');
+    } finally {
+      setSubmittingImport(false);
+    }
+  };
+
+  const handleStartStopRecording = async () => {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop();
+      if (recordTimerRef.current) {
+        clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      setIsRecording(false);
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recordChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(recordChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size > 1000) {
+          const ext = blob.type.includes('ogg') ? 'ogg' : 'webm';
+          const file = new File([blob], `mic_recording_${Date.now()}.${ext}`, { type: blob.type });
+          setTrainFiles((prev) => [...prev, file]);
+          onToast('บันทึกคลิปเสียงจากไมค์เพิ่มเข้าชุดข้อมูลแล้ว!');
+        }
+        setRecordSeconds(0);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecordSeconds(0);
+      setIsRecording(true);
+      recordTimerRef.current = setInterval(() => {
+        setRecordSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      setErrorMsg('ไม่สามารถเข้าถึงไมโครโฟนได้ (เบราว์เซอร์ต้องการ localhost หรือ HTTPS สำหรับอัดไมค์ — หรือเลือกอัปโหลดไฟล์เสียงแทนได้เลยครับ)');
+    }
+  };
+
+  const handleTrainSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (trainFiles.length === 0) {
+      setErrorMsg('กรุณาอัปโหลดไฟล์เสียงหรืออัดเสียงจากไมค์อย่างน้อย 1 ไฟล์ (แนะนำรวม 5–15 นาที)');
+      return;
+    }
+    setSubmittingTrain(true);
+    setErrorMsg(null);
+    try {
+      const fd = new FormData();
+      fd.append('name', trainName.trim() || 'เสียงของฉัน');
+      fd.append('epochs', String(trainEpochs));
+      fd.append('sample_rate', '40000');
+      for (const f of trainFiles) {
+        fd.append('files', f);
+      }
+
+      const res = await fetch(
+        `/api/voices?mode=train&roomCode=${encodeURIComponent(roomCode)}`,
+        {
+          method: 'POST',
+          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+          body: fd,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.detail || data.error || 'เริ่มเทรนโมเดลไม่สำเร็จ');
+      }
+      setTrainFiles([]);
+      onToast('ส่งไฟล์เข้าคิวเทรน RVC v2 บนการ์ดจอ GTX 1060 แล้ว! ดูความคืบหน้าสดได้ด้านล่าง');
+      setTab('library');
+      await fetchVoices();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'เริ่มเทรนไม่สำเร็จ');
+    } finally {
+      setSubmittingTrain(false);
+    }
+  };
+
+  const handleDeleteVoice = async (voice: VoiceModelRecord) => {
+    try {
+      const res = await fetch(
+        `/api/voices?voiceId=${encodeURIComponent(voice.id)}&roomCode=${encodeURIComponent(roomCode)}`,
+        {
+          method: 'DELETE',
+          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+        }
+      );
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+        throw new Error(d.detail || d.error || 'ลบโมเดลไม่สำเร็จ');
+      }
+      if (activeVoiceId === voice.id) onSelectVoice(null);
+      onToast(`ลบโมเดล "${voice.name}" เรียบร้อย`);
+      await fetchVoices();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'ลบโมเดลไม่สำเร็จ');
+    }
+  };
+
+  const handleConvertCurrentSong = async () => {
+    if (!playingSong || !selectedVoiceId) return;
+    setSubmittingConvert(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/voices/convert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(hostToken ? { 'x-host-token': hostToken } : {}),
+        },
+        body: JSON.stringify({
+          roomCode,
+          hostToken,
+          song_id: playingSong.id,
+          canonical_key: playingSong.canonicalKey,
+          title: playingSong.title,
+          artist: playingSong.artist,
+          audio_format: playingSong.audioFormat || 'flac',
+          voice_id: selectedVoiceId,
+          pitch_shift: pitchShift,
+          index_rate: indexRate,
+          protect: 0.33,
+          add_studio_reverb: addStudioReverb,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.detail || data.error || 'ส่งคำสั่งแปลงเสียงไม่สำเร็จ');
+      }
+      prevConvertingRef.current = playingSong.id;
+      onToast('กำลังแปลงเสียงร้องทั้งเพลงเป็นเสียงคุณด้วย GTX 1060 (~15–30 วินาที)...');
+      await fetchVoices();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'แปลงเสียงไม่สำเร็จ');
+    } finally {
+      setSubmittingConvert(false);
+    }
+  };
+
+  const voices = statusData?.voices || [];
+  const readyVoices = voices.filter((v) => v.status === 'ready');
+  const existingCovers: VoiceCoverFile[] = playingSong?.driveFiles?.voiceCovers
+    ? Object.values(playingSong.driveFiles.voiceCovers)
+    : [];
+  const isConvertingThisSong = Boolean(
+    playingSong && statusData?.active?.converting_song_id === playingSong.id
+  );
+  const canConvertPlayingSong = Boolean(
+    playingSong && playingSong.status === 'ready' && readyVoices.length > 0 && !isConvertingThisSong
+  );
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      {...({ closedby: 'any' } as Record<string, string>)}
+      className="studio-dialog !w-[min(96vw,60rem)] max-h-[90vh] open:flex flex-col"
+    >
+      {/* Header */}
+      <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-5 py-4">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-fuchsia-500/20 text-fuchsia-300 ring-1 ring-fuchsia-400/40">
+            <Sparkles className="h-5 w-5" />
+          </span>
+          <div>
+            <h1 id={titleId} className="font-display text-lg font-bold text-white">
+              โคลนเสียงฉันร้องทั้งเพลง (RVC v2 Studio)
+            </h1>
+            <p className="text-xs text-slate-400">
+              นำเข้า `.pth/.index` หรือเทรนเสียงคุณ 5–15 นาทีบน GTX 1060 แล้วสลับเสียงร้องทั้งเพลงได้ทันที
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => dialogRef.current?.close()}
+          className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
+          aria-label="ปิด"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-black/25 px-5 py-2.5">
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            { id: 'library' as const, label: `คลังเสียง & แปลงเพลงนี้ (${readyVoices.length})` },
+            { id: 'import' as const, label: 'นำเข้า .pth / .index' },
+            { id: 'train' as const, label: 'เทรนเสียงฉัน (5–15 นาที)' },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                setErrorMsg(null);
+                setTab(t.id);
+              }}
+              className={`rounded-xl px-3.5 py-1.5 text-xs font-bold transition ${
+                tab === t.id
+                  ? 'bg-fuchsia-500/25 text-fuchsia-200 ring-1 ring-fuchsia-400/50'
+                  : 'bg-white/5 text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px]">
+          <span
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono-tech font-semibold ${
+              statusData?.rvc.ready
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-amber-500/20 text-amber-200'
+            }`}
+          >
+            <Cpu className="h-3 w-3" />
+            {statusData?.rvc.ready ? 'RVC v2 READY' : loadingStatus ? 'CHECKING...' : 'WORKER OFFLINE'}
+          </span>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="studio-scroll flex-1 space-y-4 overflow-y-auto p-5 text-sm">
+        {errorMsg && (
+          <div className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200">
+            {errorMsg}
+          </div>
+        )}
+
+        {/* TAB 1: Library & Convert Playing Song */}
+        {tab === 'library' && (
+          <div className="space-y-5">
+            {/* Active Song Conversion Box */}
+            <section className="rounded-2xl border border-fuchsia-400/30 bg-fuchsia-500/10 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-white">
+                    แปลงเพลงที่กำลังเปิดอยู่เป็นเสียงคุณทั้งเพลง
+                  </h2>
+                  <p className="text-xs text-slate-300">
+                    {playingSong
+                      ? `${playingSong.title}${playingSong.artist ? ` • ${playingSong.artist}` : ''}`
+                      : 'ยังไม่ได้เปิดเพลง — เลือกเพลงจากคิวและแยก 4 แทร็กก่อนครับ'}
+                  </p>
+                </div>
+                {isConvertingThisSong && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-xs font-bold text-amber-200">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    กำลังแปลงเสียงทั้งเพลง (~15–30 วิ)...
+                  </span>
+                )}
+              </div>
+
+              {readyVoices.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-white/15 bg-black/25 p-4 text-center text-xs text-slate-300">
+                  ยังไม่มีโมเดลเสียงในคลัง — กดแท็บ{' '}
+                  <button
+                    type="button"
+                    onClick={() => setTab('import')}
+                    className="font-bold text-fuchsia-300 underline"
+                  >
+                    นำเข้า .pth / .index
+                  </button>{' '}
+                  หรือ{' '}
+                  <button
+                    type="button"
+                    onClick={() => setTab('train')}
+                    className="font-bold text-cyan-300 underline"
+                  >
+                    เทรนเสียงฉัน (5–15 นาที)
+                  </button>{' '}
+                  ได้เลยครับ
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-200">
+                        เลือกโมเดลเสียง
+                      </label>
+                      <select
+                        value={selectedVoiceId}
+                        onChange={(e) => setSelectedVoiceId(e.target.value)}
+                        className="w-full rounded-xl border border-white/15 bg-[#0f131d] px-3 py-2 text-xs text-white"
+                      >
+                        {readyVoices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name} {v.hasIndex ? '(มี .index)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-xs font-semibold text-slate-200">
+                        <span>ปรับคีย์เสียง (Pitch Shift)</span>
+                        <span className="font-mono-tech text-fuchsia-300">
+                          {pitchShift > 0 ? `+${pitchShift}` : pitchShift} st
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {[
+                          { v: -12, label: '-12 (หญิง→ชาย)' },
+                          { v: 0, label: '0 (โทนเดิม)' },
+                          { v: 12, label: '+12 (ชาย→หญิง)' },
+                        ].map((preset) => (
+                          <button
+                            key={preset.v}
+                            type="button"
+                            onClick={() => setPitchShift(preset.v)}
+                            className={`flex-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition ${
+                              pitchShift === preset.v
+                                ? 'bg-fuchsia-500 text-white'
+                                : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-black/25 px-3 py-2 text-xs">
+                    <div className="flex items-center gap-3">
+                      <label className="flex items-center gap-2 text-slate-300">
+                        <span>Index Blend:</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={indexRate}
+                          onChange={(e) => setIndexRate(Number(e.target.value))}
+                          className="w-24 accent-fuchsia-400"
+                        />
+                        <span className="font-mono-tech text-fuchsia-200">
+                          {indexRate.toFixed(2)}
+                        </span>
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={addStudioReverb}
+                          onChange={(e) => setAddStudioReverb(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-fuchsia-500"
+                        />
+                        ใส่ Reverb เบาๆ ให้กลืนกับดนตรี
+                      </label>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!canConvertPlayingSong || submittingConvert}
+                      onClick={() => void handleConvertCurrentSong()}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-fuchsia-500 to-[#ff5a1f] px-4 py-2 text-xs font-bold text-white shadow-lg transition hover:brightness-110 disabled:opacity-40"
+                    >
+                      {submittingConvert || isConvertingThisSong ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Wand2 className="h-4 w-4" />
+                      )}
+                      สร้างเวอร์ชันเสียงนี้ทั้งเพลง
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Already generated voice covers for the playing song */}
+              {existingCovers.length > 0 && (
+                <div className="mt-3 space-y-1.5 border-t border-white/10 pt-3">
+                  <p className="text-[11px] font-semibold text-fuchsia-200">
+                    เวอร์ชัน AI Voice ที่สร้างเสร็จแล้วสำหรับเพลงนี้:
+                  </p>
+                  {existingCovers.map((cov) => {
+                    const isActive = activeVoiceId === cov.voiceId;
+                    return (
+                      <div
+                        key={cov.voiceId}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#131722] px-3 py-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2">
+                          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                          <span className="font-bold text-white">{cov.voiceName}</span>
+                          <span className="font-mono-tech text-[10px] text-slate-400">
+                            pitch {cov.pitchShift >= 0 ? `+${cov.pitchShift}` : cov.pitchShift}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectVoice(isActive ? null : cov.voiceId);
+                              dialogRef.current?.close();
+                            }}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                              isActive
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'bg-fuchsia-500/20 text-fuchsia-200 hover:bg-fuchsia-500/35'
+                            }`}
+                          >
+                            {isActive ? 'กำลังใช้อยู่ (คลิกกลับต้นฉบับ)' : 'สลับมาใช้เสียงนี้เลย'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onExportFullCover(cov.voiceId, 'mp3')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-white/8 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-white/15"
+                          >
+                            <Download className="h-3 w-3" />
+                            โหลด MP3
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onExportFullCover(cov.voiceId, 'flac')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-white/8 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-white/15"
+                          >
+                            <Download className="h-3 w-3" />
+                            โหลด FLAC
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Voice Models List */}
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-xs font-bold uppercase tracking-wider text-slate-300">
+                  คลังโมเดลเสียงทั้งหมด ({voices.length})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => void fetchVoices()}
+                  className="text-xs text-cyan-300 underline hover:text-cyan-200"
+                >
+                  รีเฟรช
+                </button>
+              </div>
+
+              {voices.length === 0 ? (
+                <p className="rounded-xl border border-white/10 bg-white/5 p-4 text-center text-xs text-slate-400">
+                  ยังไม่มีโมเดลเสียงในเครื่อง
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {voices.map((v) => (
+                    <div
+                      key={v.id}
+                      className="rounded-xl border border-white/10 bg-[#181e2d] p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate font-bold text-white">{v.name}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 font-mono-tech text-[10px] font-bold ${
+                                v.status === 'ready'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : v.status === 'training'
+                                    ? 'bg-amber-500/20 text-amber-200 animate-pulse'
+                                    : 'bg-rose-500/20 text-rose-200'
+                              }`}
+                            >
+                              {v.status === 'ready'
+                                ? 'READY'
+                                : v.status === 'training'
+                                  ? `TRAINING ${v.progressPct}%`
+                                  : 'FAILED'}
+                            </span>
+                            <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[10px] text-slate-300">
+                              {v.source === 'imported' ? '.pth Import' : `${v.epochs} Epochs`}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-400">
+                            {v.stage}
+                            {v.datasetDurationSec > 0
+                              ? ` • ชุดเสียง ${(v.datasetDurationSec / 60).toFixed(1)} นาที`
+                              : ''}
+                          </p>
+                          {v.errorMessage && (
+                            <p className="mt-1 text-[11px] text-rose-300">{v.errorMessage}</p>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={v.status === 'training'}
+                          onClick={() => void handleDeleteVoice(v)}
+                          className="rounded-lg bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/30 disabled:opacity-30"
+                          title="ลบโมเดลเสียงนี้"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+
+                      {v.status === 'training' && (
+                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/50">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-fuchsia-500 to-amber-400 transition-all duration-300"
+                            style={{ width: `${Math.max(5, v.progressPct)}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 2: Import .pth / .index */}
+        {tab === 'import' && (
+          <form onSubmit={(e) => void handleImportSubmit(e)} className="space-y-4">
+            <div className="rounded-xl border border-white/10 bg-white/5 p-3.5 text-xs text-slate-300">
+              รองรับไฟล์โมเดล <strong>RVC v2 (.pth)</strong> และ <strong>FAISS Index (.index)</strong>{' '}
+              ที่เทรนจาก Applio, RVC-WebUI, Google Colab หรือ Weights.gg — โยนเข้าเครื่องแล้วใช้ร้องแทนนักร้องได้ทันที!
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-200">
+                ชื่อโปรไฟล์เสียง
+              </label>
+              <input
+                type="text"
+                value={importName}
+                onChange={(e) => setImportName(e.target.value)}
+                placeholder="เช่น เสียงกอล์ฟ v2"
+                className="w-full rounded-xl border border-white/15 bg-[#0f131d] px-3.5 py-2.5 text-sm text-white"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-fuchsia-400/40 bg-fuchsia-500/5 p-5 text-center transition hover:bg-fuchsia-500/10">
+                <Upload className="mb-2 h-6 w-6 text-fuchsia-300" />
+                <span className="text-xs font-bold text-white">
+                  {pthFile ? pthFile.name : 'เลือกไฟล์โมเดล .pth (จำเป็น)'}
+                </span>
+                <span className="mt-1 text-[11px] text-slate-400">ขนาดปกติ ~50–60 MB</span>
+                <input
+                  type="file"
+                  accept=".pth"
+                  className="hidden"
+                  onChange={(e) => setPthFile(e.target.files?.[0] || null)}
+                />
+              </label>
+
+              <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-cyan-400/35 bg-cyan-500/5 p-5 text-center transition hover:bg-cyan-500/10">
+                <FileAudio className="mb-2 h-6 w-6 text-cyan-300" />
+                <span className="text-xs font-bold text-white">
+                  {indexFile ? indexFile.name : 'เลือกไฟล์ .index (ไม่บังคับ แต่แนะนำ)'}
+                </span>
+                <span className="mt-1 text-[11px] text-slate-400">ช่วยให้โทนเสียงเหมือนจริงมากขึ้น</span>
+                <input
+                  type="file"
+                  accept=".index"
+                  className="hidden"
+                  onChange={(e) => setIndexFile(e.target.files?.[0] || null)}
+                />
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              disabled={!pthFile || submittingImport}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-fuchsia-500 px-4 py-3 text-sm font-bold text-white shadow-lg transition hover:bg-fuchsia-400 disabled:opacity-40"
+            >
+              {submittingImport ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              นำเข้าโมเดลเสียงเข้าคลังทันที
+            </button>
+          </form>
+        )}
+
+        {/* TAB 3: Train Voice Model (5-15 min audio) */}
+        {tab === 'train' && (
+          <form onSubmit={(e) => void handleTrainSubmit(e)} className="space-y-4">
+            <div className="rounded-xl border border-cyan-400/30 bg-cyan-500/10 p-3.5 text-xs text-cyan-100">
+              <strong>เคล็ดลับเพื่อให้เสียงร้องเนียนเหมือนจริง:</strong> อัดเสียงพูดและร้องเพลงของคุณในห้องเงียบ{' '}
+              <strong>ไม่มีเสียงดนตรีแทรก</strong> รวมความยาวประมาณ <strong>5–15 นาที</strong> (ส่งได้หลายไฟล์พร้อมกัน)
+              เทรนครั้งเดียวบน <strong>GTX 1060 6GB</strong> เก็บไว้ใช้ร้องแทนนักร้องได้ทุกเพลงตลอดชีพ!
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-200">
+                  ชื่อโมเดลเสียงของคุณ
+                </label>
+                <input
+                  type="text"
+                  value={trainName}
+                  onChange={(e) => setTrainName(e.target.value)}
+                  placeholder="เช่น เสียงของฉัน"
+                  className="w-full rounded-xl border border-white/15 bg-[#0f131d] px-3.5 py-2 text-sm text-white"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-200">
+                  ระดับความละเอียด (Epochs)
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { ep: 100, label: '100 (เร็ว)' },
+                    { ep: 150, label: '150 (แนะนำ)' },
+                    { ep: 250, label: '250 (เนียนสุด)' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.ep}
+                      type="button"
+                      onClick={() => setTrainEpochs(opt.ep)}
+                      className={`rounded-xl px-2 py-2 text-[11px] font-bold transition ${
+                        trainEpochs === opt.ep
+                          ? 'bg-[#ff5a1f] text-white'
+                          : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Upload files OR record directly via mic */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-white/25 bg-white/5 p-5 text-center transition hover:bg-white/10">
+                <Upload className="mb-2 h-6 w-6 text-amber-300" />
+                <span className="text-xs font-bold text-white">
+                  อัปโหลดไฟล์เสียง (WAV / MP3 / M4A / FLAC)
+                </span>
+                <span className="mt-1 text-[11px] text-slate-400">
+                  เลือกได้หลายไฟล์พร้อมกัน (รวม 5–15 นาที)
+                </span>
+                <input
+                  type="file"
+                  accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.webm"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const picked = Array.from(e.target.files || []);
+                    if (picked.length > 0) setTrainFiles((prev) => [...prev, ...picked]);
+                  }}
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={() => void handleStartStopRecording()}
+                className={`flex flex-col items-center justify-center rounded-2xl border p-5 text-center transition ${
+                  isRecording
+                    ? 'border-rose-400 bg-rose-500/20 text-rose-100 animate-pulse'
+                    : 'border-white/20 bg-white/5 text-slate-200 hover:bg-white/10'
+                }`}
+              >
+                {isRecording ? (
+                  <>
+                    <Square className="mb-2 h-6 w-6 text-rose-400" />
+                    <span className="text-xs font-bold">
+                      กำลังอัดเสียง ({Math.floor(recordSeconds / 60)}:
+                      {String(recordSeconds % 60).padStart(2, '0')}) — กดเพื่อหยุด
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="mb-2 h-6 w-6 text-cyan-300" />
+                    <span className="text-xs font-bold">อัดเสียงสดจากไมโครโฟน</span>
+                    <span className="mt-1 text-[11px] text-slate-400">
+                      (ใช้ได้บน localhost หรือ HTTPS)
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {trainFiles.length > 0 && (
+              <div className="rounded-xl border border-white/10 bg-black/30 p-3 text-xs">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="font-semibold text-slate-200">
+                    ไฟล์เสียงที่เตรียมเทรน ({trainFiles.length} ไฟล์)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTrainFiles([])}
+                    className="text-[11px] text-rose-300 underline"
+                  >
+                    ล้างรายการ
+                  </button>
+                </div>
+                <ul className="max-h-28 space-y-1 overflow-y-auto text-[11px] text-slate-300">
+                  {trainFiles.map((f, i) => (
+                    <li key={`${f.name}-${i}`} className="flex justify-between gap-2">
+                      <span className="truncate">• {f.name}</span>
+                      <span className="shrink-0 font-mono-tech text-slate-400">
+                        {(f.size / (1024 * 1024)).toFixed(1)} MB
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={trainFiles.length === 0 || submittingTrain || isRecording}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#ff5a1f] to-fuchsia-500 px-4 py-3 text-sm font-bold text-white shadow-lg transition hover:brightness-110 disabled:opacity-40"
+            >
+              {submittingTrain ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+              เริ่มเทรนโมเดลเสียงของฉันด้วย GTX 1060
+            </button>
+          </form>
+        )}
+      </div>
+    </dialog>
+  );
+}

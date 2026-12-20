@@ -154,6 +154,75 @@ export class StemMixerEngine {
     return this.loadBuffers(map);
   }
 
+  /**
+   * Hot-swaps a single stem (e.g. Original Vocals <-> RVC v2 My AI Voice) seamlessly mid-song
+   * while keeping exact playback position, pitch, tempo, and all other stems locked in sync.
+   */
+  async replaceStemBlob(stem: StemName, blob: Blob): Promise<MixerEngineState> {
+    const ctx = this.getAudioContext();
+    const ab = await blob.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(ab.slice(0));
+    const wasPlaying = this.isPlaying;
+    const curPos = this.getCurrentTime();
+
+    this.buffers[stem] = decoded;
+    this.durationSec = Math.max(this.durationSec, decoded.duration);
+
+    if (this.backend === 'signalsmith-stretch') {
+      const mod = await import('signalsmith-stretch');
+      const SignalsmithStretch = mod.default;
+      const oldNode = this.stretchNodes[stem];
+      if (oldNode) {
+        try {
+          await oldNode.stop();
+          oldNode.disconnect();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+
+      const ch0 = decoded.getChannelData(0);
+      const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : ch0;
+      const node = await SignalsmithStretch(ctx, {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      node.connect(this.stemGains[stem]!);
+      await node.addBuffers([new Float32Array(ch0), new Float32Array(ch1)]);
+      this.stretchNodes[stem] = node;
+
+      if (wasPlaying) {
+        const startAt = ctx.currentTime + 0.03;
+        this.anchorInputSec = curPos;
+        this.anchorCtxTime = startAt;
+        await Promise.all(
+          STEM_NAMES.map((s) => {
+            const n = this.stretchNodes[s];
+            if (!n) return Promise.resolve();
+            const semi = s === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+            return n.schedule({
+              output: startAt,
+              active: true,
+              input: curPos,
+              rate: this.tempoRate,
+              semitones: semi,
+            });
+          })
+        );
+      }
+    } else if (this.backend === 'web-audio-fallback' && wasPlaying) {
+      const startAt = ctx.currentTime + 0.02;
+      this.anchorInputSec = curPos;
+      this.anchorCtxTime = startAt;
+      this.stopFallbackSources();
+      this.startFallbackSources(startAt, curPos);
+    }
+
+    this.applyGains();
+    return this.getState();
+  }
+
   async loadSingleFileAsDemoSplit(file: File): Promise<MixerEngineState> {
     const ctx = this.getAudioContext();
     const ab = await file.arrayBuffer();
