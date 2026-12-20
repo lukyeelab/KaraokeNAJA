@@ -38,12 +38,15 @@ interface StagePlayerProps {
   tempoRate: number;
   lyrics: SyncedLine[];
   syncOffsetMs: number;
+  mvIntroEndSec?: number;
   statusBanner?: string | null;
   onPlayPause: () => void;
   onSeek: (sec: number) => void;
   onSkipNext: () => void;
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
+  onSyncFirstLineHere?: () => void;
+  onSkipMvIntro?: () => void;
   onYoutubeClockTick?: (tick: {
     currentTimeSec: number;
     durationSec: number;
@@ -107,12 +110,15 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     tempoRate,
     lyrics,
     syncOffsetMs,
+    mvIntroEndSec = 0,
     statusBanner,
     onPlayPause,
     onSeek,
     onSkipNext,
     onAdjustSyncOffset,
     onResetSyncOffset,
+    onSyncFirstLineHere,
+    onSkipMvIntro,
     onYoutubeClockTick,
     onYoutubeEnded,
   },
@@ -473,10 +479,26 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
           </div>
         )}
 
-        {/* Karaoke Synced Lyrics Overlay */}
+        {/* Karaoke Synced Lyrics Overlay / MV Story Prologue Skip Pill */}
         {mode === 'stem_ai' && (
           <div className="pointer-events-none absolute inset-x-0 bottom-2 flex flex-col items-center justify-end px-4 pb-2 text-center">
-            {activeLyric.line ? (
+            {mvIntroEndSec > 3 && currentTimeSec < mvIntroEndSec - 0.5 ? (
+              <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-2xl border border-amber-400/35 bg-black/75 px-4 py-2.5 backdrop-blur-md shadow-xl">
+                <span className="text-xs font-medium text-amber-200">
+                  ช่วงเกริ่นนำ MV (เพลงเริ่มที่ {formatClock(mvIntroEndSec)} • อีก{' '}
+                  {Math.max(1, Math.ceil(mvIntroEndSec - currentTimeSec))} วิ)
+                </span>
+                {onSkipMvIntro && (
+                  <button
+                    type="button"
+                    onClick={onSkipMvIntro}
+                    className="rounded-xl bg-[#ff5a1f] px-3 py-1.5 text-xs font-bold text-white shadow hover:bg-[#ff6d38]"
+                  >
+                    ข้ามช่วงเกริ่นนำ →
+                  </button>
+                )}
+              </div>
+            ) : activeLyric.line ? (
               <div className="max-w-4xl space-y-1.5 rounded-2xl bg-black/45 px-5 py-2.5 backdrop-blur-[2px]">
                 <p
                   className={`font-display font-bold leading-snug tracking-wide drop-shadow-[0_3px_10px_rgba(0,0,0,0.98)] ${
@@ -607,13 +629,29 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             </button>
           </div>
 
-          {/* Live Lyrics Sync Offset Controls */}
-          <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-2.5 py-1.5">
-            <span className="text-[11px] text-slate-400">ซิงค์เนื้อ:</span>
+          {/* Live Lyrics Sync Offset Controls (Coarse ±5s / ±1s, Fine ±0.1s, & 1-Tap Sync!) */}
+          <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-black/30 px-2 py-1.5">
+            <span className="mr-0.5 text-[11px] text-slate-400">ซิงค์เนื้อ:</span>
+            <button
+              type="button"
+              onClick={() => onAdjustSyncOffset(-5000)}
+              className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[11px] hover:bg-white/15"
+              title="ช้าลง 5 วินาที"
+            >
+              -5s
+            </button>
+            <button
+              type="button"
+              onClick={() => onAdjustSyncOffset(-1000)}
+              className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[11px] hover:bg-white/15"
+              title="ช้าลง 1 วินาที"
+            >
+              -1s
+            </button>
             <button
               type="button"
               onClick={() => onAdjustSyncOffset(-100)}
-              className="rounded bg-white/8 px-2 py-0.5 font-mono-tech text-xs hover:bg-white/15"
+              className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[11px] hover:bg-white/15"
             >
               -0.1s
             </button>
@@ -630,10 +668,36 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             <button
               type="button"
               onClick={() => onAdjustSyncOffset(100)}
-              className="rounded bg-white/8 px-2 py-0.5 font-mono-tech text-xs hover:bg-white/15"
+              className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[11px] hover:bg-white/15"
             >
               +0.1s
             </button>
+            <button
+              type="button"
+              onClick={() => onAdjustSyncOffset(1000)}
+              className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[11px] hover:bg-white/15"
+              title="เร็วขึ้น 1 วินาที"
+            >
+              +1s
+            </button>
+            <button
+              type="button"
+              onClick={() => onAdjustSyncOffset(5000)}
+              className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[11px] hover:bg-white/15"
+              title="เร็วขึ้น 5 วินาที"
+            >
+              +5s
+            </button>
+            {lyrics.length > 0 && onSyncFirstLineHere && (
+              <button
+                type="button"
+                onClick={onSyncFirstLineHere}
+                className="ml-1 rounded-lg bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-bold text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
+                title="กดปุ่มนี้ทันทีเมื่อนักร้องเริ่มร้องประโยคแรกของเพลง (ซิงค์ให้ตรงเป๊ะและจำไว้ให้เพลงนี้!)"
+              >
+                ท่อนแรกเริ่มตรงนี้
+              </button>
+            )}
           </div>
         </div>
       </div>

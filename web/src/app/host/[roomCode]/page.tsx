@@ -60,6 +60,8 @@ export default function HostStagePage() {
   const [stageMode, setStageMode] = useState<QueueMode>('stem_ai');
   const [stageLyrics, setStageLyrics] = useState<SyncedLine[]>([]);
   const [syncOffsetMs, setSyncOffsetMs] = useState(0);
+  const [mvIntroEndSec, setMvIntroEndSec] = useState(0);
+  const [activeCanonicalKey, setActiveCanonicalKey] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   // Mixer UI state synced from StemMixerEngine
@@ -298,11 +300,21 @@ export default function HostStagePage() {
     setStageYoutubeId(song.youtubeId);
     setStageMode(playing.mode);
     setStageLyrics(song.lyricsSynced || []);
+    setActiveCanonicalKey(song.canonicalKey);
+    setMvIntroEndSec(0);
     setCurrentTimeSec(0);
     setDurationSec(song.durationSec || 0);
     setIsPlaying(false);
     setEngineLoaded(false);
     void engineRef.current?.pause();
+
+    // Restore saved per-song lyrics offset if the user previously calibrated this exact MV
+    const savedOffsetRaw =
+      typeof window !== 'undefined'
+        ? localStorage.getItem(`bandbox_lyrics_offset_${song.canonicalKey}`)
+        : null;
+    const hasSavedOffset = savedOffsetRaw !== null && Number.isFinite(Number(savedOffsetRaw));
+    setSyncOffsetMs(hasSavedOffset ? Number(savedOffsetRaw) : 0);
 
     if (playing.mode === 'karaoke_direct') {
       void engineRef.current?.pause();
@@ -311,15 +323,33 @@ export default function HostStagePage() {
       return;
     }
 
-    // Fetch LRCLIB synced lyrics if song doesn't have lyrics yet
+    // Fetch LRCLIB synced lyrics + SponsorBlock MV story-intro timing
     if (!song.lyricsSynced || song.lyricsSynced.length === 0) {
+      const ytQuery = song.youtubeId ? `&youtubeId=${encodeURIComponent(song.youtubeId)}` : '';
       void fetch(
-        `/api/lyrics?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist)}`
+        `/api/lyrics?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist)}${ytQuery}`
       )
         .then((r) => r.json())
-        .then((data: { lines?: SyncedLine[] }) => {
-          if (data.lines && data.lines.length > 0) setStageLyrics(data.lines);
-        })
+        .then(
+          (data: {
+            lines?: SyncedLine[];
+            mvIntroEndSec?: number;
+            suggestedOffsetMs?: number;
+          }) => {
+            if (data.lines && data.lines.length > 0) setStageLyrics(data.lines);
+            if (data.mvIntroEndSec && data.mvIntroEndSec > 3) {
+              setMvIntroEndSec(data.mvIntroEndSec);
+              if (!hasSavedOffset && typeof data.suggestedOffsetMs === 'number') {
+                setSyncOffsetMs(data.suggestedOffsetMs);
+                const mins = Math.floor(data.mvIntroEndSec / 60);
+                const secs = Math.floor(data.mvIntroEndSec % 60);
+                showToast(
+                  `ตรวจพบช่วงเกริ่นนำ MV (${mins}:${String(secs).padStart(2, '0')}) — ซิงค์เนื้อเพลงให้อัตโนมัติแล้ว!`
+                );
+              }
+            }
+          }
+        )
         .catch(() => {});
     }
 
@@ -485,6 +515,7 @@ export default function HostStagePage() {
             tempoRate={tempoRate}
             lyrics={stageLyrics}
             syncOffsetMs={syncOffsetMs}
+            mvIntroEndSec={mvIntroEndSec}
             statusBanner={statusBanner}
             onPlayPause={() => {
               if (engineLoaded && stageMode === 'stem_ai') {
@@ -510,6 +541,17 @@ export default function HostStagePage() {
                 stageRef.current?.ytSeek(sec);
               }
             }}
+            onSkipMvIntro={() => {
+              if (mvIntroEndSec > 0) {
+                setCurrentTimeSec(mvIntroEndSec);
+                if (engineLoaded && stageMode === 'stem_ai') {
+                  void engineRef.current?.seek(mvIntroEndSec).then(syncEngineSnapshot);
+                }
+                if (stageYoutubeId) {
+                  stageRef.current?.ytSeek(mvIntroEndSec);
+                }
+              }
+            }}
             onYoutubeClockTick={(tick) => {
               if (!engineLoaded || stageMode === 'karaoke_direct') {
                 setCurrentTimeSec(tick.currentTimeSec);
@@ -519,8 +561,32 @@ export default function HostStagePage() {
             }}
             onYoutubeEnded={() => void handleSkipNext()}
             onSkipNext={() => void handleSkipNext()}
-            onAdjustSyncOffset={(delta) => setSyncOffsetMs((prev) => prev + delta)}
-            onResetSyncOffset={() => setSyncOffsetMs(0)}
+            onAdjustSyncOffset={(delta) =>
+              setSyncOffsetMs((prev) => {
+                const next = prev + delta;
+                if (activeCanonicalKey) {
+                  localStorage.setItem(`bandbox_lyrics_offset_${activeCanonicalKey}`, String(next));
+                }
+                return next;
+              })
+            }
+            onResetSyncOffset={() => {
+              setSyncOffsetMs(0);
+              if (activeCanonicalKey) {
+                localStorage.removeItem(`bandbox_lyrics_offset_${activeCanonicalKey}`);
+              }
+            }}
+            onSyncFirstLineHere={() => {
+              if (stageLyrics.length === 0) return;
+              const next = Math.round((stageLyrics[0].start - currentTimeSec) * 1000);
+              setSyncOffsetMs(next);
+              if (activeCanonicalKey) {
+                localStorage.setItem(`bandbox_lyrics_offset_${activeCanonicalKey}`, String(next));
+              }
+              showToast(
+                `ซิงค์ท่อนแรกตรงนี้แล้ว (${(next / 1000).toFixed(1)}s) และบันทึกไว้ให้เพลงนี้!`
+              );
+            }}
           />
 
           <BandBoxMixer

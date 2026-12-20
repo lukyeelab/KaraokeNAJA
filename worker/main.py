@@ -133,7 +133,15 @@ def _run_pipeline_sync(
             {"status": "processing_lane1" if lane == 1 else "processing_lane2", "processing_tier": tier},
         )
         stems, vocals_wav = separate_to_four_stems(audio_path, job_dir, config, audio_format=audio_format)
-        lyrics_synced, lyrics_source = build_synced_lyrics(title, artist, str(vocals_wav), config)
+        yt_id = canonical_key[3:] if canonical_key.startswith("yt_") else None
+        lyrics_synced, lyrics_source = build_synced_lyrics(
+            title,
+            artist,
+            str(vocals_wav),
+            config,
+            youtube_id=yt_id,
+            actual_duration_sec=duration_sec,
+        )
         folder_label = f"{title} - {artist}".strip(" -") if artist else title
         uploaded = upload_stems_to_drive(
             config=config,
