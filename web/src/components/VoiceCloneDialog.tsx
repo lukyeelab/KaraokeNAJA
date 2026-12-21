@@ -51,6 +51,9 @@ export function VoiceCloneDialog({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const meterAudioCtxRef = useRef<AudioContext | null>(null);
+  const meterRafRef = useRef<number>(0);
+  const heardVoiceDuringRecRef = useRef<boolean>(false);
   const prevConvertingRef = useRef<string | null>(null);
 
   const [tab, setTab] = useState<TabId>('library');
@@ -74,10 +77,14 @@ export function VoiceCloneDialog({
   // Train form state
   const [trainName, setTrainName] = useState('เสียงของฉัน');
   const [trainEpochs, setTrainEpochs] = useState<number>(150);
-  const [trainFiles, setTrainFiles] = useState<File[]>([]);
+  const [trainClips, setTrainClips] = useState<Array<{ id: string; file: File; url: string }>>([]);
   const [submittingTrain, setSubmittingTrain] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [micSilentWarning, setMicSilentWarning] = useState<boolean>(false);
 
   const fetchVoices = useCallback(async () => {
     setLoadingStatus(true);
@@ -151,15 +158,75 @@ export function VoiceCloneDialog({
     return () => clearInterval(timer);
   }, [open, hasActiveJob, fetchVoices]);
 
-  // Cleanup microphone recorder on unmount
+  const refreshAudioDevices = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter((d) => d.kind === 'audioinput');
+      setAudioDevices(mics);
+      setSelectedDeviceId((cur) => {
+        if (cur && mics.some((m) => m.deviceId === cur)) return cur;
+        return mics[0]?.deviceId || '';
+      });
+    } catch {
+      // ignore if insecure context
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && tab === 'train') {
+      void refreshAudioDevices();
+    }
+  }, [open, tab, refreshAudioDevices]);
+
+  const stopMeter = useCallback(() => {
+    if (meterRafRef.current) {
+      cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = 0;
+    }
+    if (meterAudioCtxRef.current) {
+      void meterAudioCtxRef.current.close().catch(() => {});
+      meterAudioCtxRef.current = null;
+    }
+    setMicLevel(0);
+    setMicSilentWarning(false);
+  }, []);
+
+  const addTrainFiles = useCallback((files: File[]) => {
+    if (files.length === 0) return;
+    const items = files.map((file) => ({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      url: URL.createObjectURL(file),
+    }));
+    setTrainClips((prev) => [...prev, ...items]);
+  }, []);
+
+  const removeTrainClip = useCallback((id: string) => {
+    setTrainClips((prev) => {
+      const target = prev.find((c) => c.id === id);
+      if (target) URL.revokeObjectURL(target.url);
+      return prev.filter((c) => c.id !== id);
+    });
+  }, []);
+
+  const clearTrainClips = useCallback(() => {
+    setTrainClips((prev) => {
+      for (const c of prev) URL.revokeObjectURL(c.url);
+      return [];
+    });
+  }, []);
+
+  // Cleanup microphone recorder & object URLs on unmount
   useEffect(() => {
     return () => {
       if (recordTimerRef.current) clearInterval(recordTimerRef.current);
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop();
       }
+      stopMeter();
     };
-  }, []);
+  }, [stopMeter]);
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -207,12 +274,62 @@ export function VoiceCloneDialog({
         clearInterval(recordTimerRef.current);
         recordTimerRef.current = null;
       }
+      stopMeter();
       setIsRecording(false);
       return;
     }
 
+    setErrorMsg(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true,
+      };
+      if (selectedDeviceId) {
+        audioConstraints.deviceId = { exact: selectedDeviceId };
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      // Refresh device list now that permission is granted so real microphone names appear
+      void refreshAudioDevices();
+
+      // Attach live VU meter to verify real voice signal is entering the chosen microphone
+      heardVoiceDuringRecRef.current = false;
+      setMicSilentWarning(false);
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        meterAudioCtxRef.current = ctx;
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+        const scratch = new Float32Array(analyser.fftSize);
+        const startedAt = Date.now();
+
+        const tickMeter = () => {
+          analyser.getFloatTimeDomainData(scratch);
+          let sum = 0;
+          for (let i = 0; i < scratch.length; i++) sum += scratch[i] * scratch[i];
+          const rms = Math.sqrt(sum / scratch.length);
+          const pct = Math.min(100, Math.round(rms * 420));
+          setMicLevel(pct);
+          if (pct >= 4) {
+            heardVoiceDuringRecRef.current = true;
+            setMicSilentWarning(false);
+          } else if (!heardVoiceDuringRecRef.current && Date.now() - startedAt > 3000) {
+            setMicSilentWarning(true);
+          }
+          meterRafRef.current = requestAnimationFrame(tickMeter);
+        };
+        meterRafRef.current = requestAnimationFrame(tickMeter);
+      } catch {
+        // ignore if AudioContext blocked
+      }
+
       recordChunksRef.current = [];
       const recorder = new MediaRecorder(stream);
       recorder.ondataavailable = (ev) => {
@@ -224,8 +341,14 @@ export function VoiceCloneDialog({
         if (blob.size > 1000) {
           const ext = blob.type.includes('ogg') ? 'ogg' : 'webm';
           const file = new File([blob], `mic_recording_${Date.now()}.${ext}`, { type: blob.type });
-          setTrainFiles((prev) => [...prev, file]);
-          onToast('บันทึกคลิปเสียงจากไมค์เพิ่มเข้าชุดข้อมูลแล้ว!');
+          addTrainFiles([file]);
+          if (!heardVoiceDuringRecRef.current) {
+            setErrorMsg(
+              'คลิปที่เพิ่งอัดแทบไม่มีเสียงเข้าไมค์เลยครับ — ลองกดปุ่มเล่นฟังตัวอย่างด้านล่าง หรือเปลี่ยนตัวเลือกไมโครโฟนด้านบนแล้วอัดใหม่ครับ'
+            );
+          } else {
+            onToast('บันทึกคลิปเสียงจากไมค์แล้ว! กดปุ่มเล่นเพื่อฟังเช็กความชัดได้เลย');
+          }
         }
         setRecordSeconds(0);
       };
@@ -237,13 +360,16 @@ export function VoiceCloneDialog({
         setRecordSeconds((s) => s + 1);
       }, 1000);
     } catch {
-      setErrorMsg('ไม่สามารถเข้าถึงไมโครโฟนได้ (เบราว์เซอร์ต้องการ localhost หรือ HTTPS สำหรับอัดไมค์ — หรือเลือกอัปโหลดไฟล์เสียงแทนได้เลยครับ)');
+      stopMeter();
+      setErrorMsg(
+        'ไม่สามารถเข้าถึงไมโครโฟนได้ (ลองเปลี่ยนตัวเลือกไมค์ด้านบน หรือเปิดผ่าน localhost/HTTPS หรืออัปโหลดไฟล์เสียงแทนครับ)'
+      );
     }
   };
 
   const handleTrainSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (trainFiles.length === 0) {
+    if (trainClips.length === 0) {
       setErrorMsg('กรุณาอัปโหลดไฟล์เสียงหรืออัดเสียงจากไมค์อย่างน้อย 1 ไฟล์ (แนะนำรวม 5–15 นาที)');
       return;
     }
@@ -254,8 +380,8 @@ export function VoiceCloneDialog({
       fd.append('name', trainName.trim() || 'เสียงของฉัน');
       fd.append('epochs', String(trainEpochs));
       fd.append('sample_rate', '40000');
-      for (const f of trainFiles) {
-        fd.append('files', f);
+      for (const item of trainClips) {
+        fd.append('files', item.file);
       }
 
       const res = await fetch(
@@ -270,7 +396,7 @@ export function VoiceCloneDialog({
       if (!res.ok || !data.ok) {
         throw new Error(data.detail || data.error || 'เริ่มเทรนโมเดลไม่สำเร็จ');
       }
-      setTrainFiles([]);
+      clearTrainClips();
       onToast('ส่งไฟล์เข้าคิวเทรน RVC v2 บนการ์ดจอ GTX 1060 แล้ว! ดูความคืบหน้าสดได้ด้านล่าง');
       setTab('library');
       await fetchVoices();
@@ -831,6 +957,27 @@ export function VoiceCloneDialog({
               </div>
             </div>
 
+            {/* Microphone Selector (when on localhost / HTTPS) */}
+            {!localhostUpgradeUrl && audioDevices.length > 0 && (
+              <div className="rounded-xl border border-white/10 bg-black/25 px-3.5 py-2.5 text-xs">
+                <label className="mb-1 block font-semibold text-slate-200">
+                  เลือกไมโครโฟนที่จะใช้อัดเสียง
+                </label>
+                <select
+                  value={selectedDeviceId}
+                  disabled={isRecording}
+                  onChange={(e) => setSelectedDeviceId(e.target.value)}
+                  className="w-full rounded-lg border border-white/15 bg-[#0f131d] px-3 py-1.5 text-xs text-white disabled:opacity-50"
+                >
+                  {audioDevices.map((dev, idx) => (
+                    <option key={dev.deviceId || idx} value={dev.deviceId}>
+                      {dev.label || `ไมโครโฟน #${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             {/* Upload files OR record directly via mic */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-white/25 bg-white/5 p-5 text-center transition hover:bg-white/10">
@@ -848,7 +995,8 @@ export function VoiceCloneDialog({
                   className="hidden"
                   onChange={(e) => {
                     const picked = Array.from(e.target.files || []);
-                    if (picked.length > 0) setTrainFiles((prev) => [...prev, ...picked]);
+                    addTrainFiles(picked);
+                    e.target.value = '';
                   }}
                 />
               </label>
@@ -873,57 +1021,105 @@ export function VoiceCloneDialog({
                   </p>
                 </div>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleStartStopRecording()}
-                  className={`flex flex-col items-center justify-center rounded-2xl border p-5 text-center transition ${
+                <div
+                  className={`flex flex-col items-center justify-center rounded-2xl border p-4 text-center transition ${
                     isRecording
-                      ? 'border-rose-400 bg-rose-500/20 text-rose-100 animate-pulse'
+                      ? 'border-rose-400 bg-rose-500/15 text-rose-100'
                       : 'border-white/20 bg-white/5 text-slate-200 hover:bg-white/10'
                   }`}
                 >
-                  {isRecording ? (
-                    <>
-                      <Square className="mb-2 h-6 w-6 text-rose-400" />
-                      <span className="text-xs font-bold">
-                        กำลังอัดเสียง ({Math.floor(recordSeconds / 60)}:
-                        {String(recordSeconds % 60).padStart(2, '0')}) — กดเพื่อหยุด
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="mb-2 h-6 w-6 text-cyan-300" />
-                      <span className="text-xs font-bold">อัดเสียงสดจากไมโครโฟน</span>
-                      <span className="mt-1 text-[11px] text-slate-400">
-                        พร้อมใช้งาน (กดเพื่อเริ่มอัดได้เลย)
-                      </span>
-                    </>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartStopRecording()}
+                    className="flex w-full flex-col items-center justify-center"
+                  >
+                    {isRecording ? (
+                      <>
+                        <Square className="mb-1.5 h-6 w-6 text-rose-400" />
+                        <span className="text-xs font-bold">
+                          กำลังอัดเสียง ({Math.floor(recordSeconds / 60)}:
+                          {String(recordSeconds % 60).padStart(2, '0')}) — กดเพื่อหยุด
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="mb-1.5 h-6 w-6 text-cyan-300" />
+                        <span className="text-xs font-bold">อัดเสียงสดจากไมโครโฟน</span>
+                        <span className="mt-1 text-[11px] text-slate-400">
+                          พร้อมใช้งาน (ดูแถบเสียงสีเขียวขณะอัด)
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {isRecording && (
+                    <div className="mt-3 w-full space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] text-slate-300">
+                        <span>ระดับเสียงเข้าไมค์</span>
+                        <span className="font-mono-tech font-bold text-emerald-300">
+                          {micLevel}%
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-black/60">
+                        <div
+                          className={`h-full rounded-full transition-[width] duration-75 ${
+                            micLevel > 75
+                              ? 'bg-rose-400'
+                              : micLevel >= 4
+                                ? 'bg-emerald-400'
+                                : 'bg-slate-500'
+                          }`}
+                          style={{ width: `${Math.max(2, micLevel)}%` }}
+                        />
+                      </div>
+                      {micSilentWarning && (
+                        <p className="animate-pulse text-[11px] font-bold text-rose-300">
+                          ยังไม่ได้ยินเสียงเข้าไมค์! ลองเปลี่ยนไมโครโฟนด้านบน หรือเช็กปุ่ม Mute ที่สายไมค์
+                        </p>
+                      )}
+                    </div>
                   )}
-                </button>
+                </div>
               )}
             </div>
 
-            {trainFiles.length > 0 && (
+            {trainClips.length > 0 && (
               <div className="rounded-xl border border-white/10 bg-black/30 p-3 text-xs">
-                <div className="mb-1.5 flex items-center justify-between">
+                <div className="mb-2 flex items-center justify-between">
                   <span className="font-semibold text-slate-200">
-                    ไฟล์เสียงที่เตรียมเทรน ({trainFiles.length} ไฟล์)
+                    ไฟล์เสียงที่เตรียมเทรน ({trainClips.length} ไฟล์) — กดฟังเช็กความชัดก่อนเทรนได้ครับ
                   </span>
                   <button
                     type="button"
-                    onClick={() => setTrainFiles([])}
+                    onClick={clearTrainClips}
                     className="text-[11px] text-rose-300 underline"
                   >
                     ล้างรายการ
                   </button>
                 </div>
-                <ul className="max-h-28 space-y-1 overflow-y-auto text-[11px] text-slate-300">
-                  {trainFiles.map((f, i) => (
-                    <li key={`${f.name}-${i}`} className="flex justify-between gap-2">
-                      <span className="truncate">• {f.name}</span>
-                      <span className="shrink-0 font-mono-tech text-slate-400">
-                        {(f.size / (1024 * 1024)).toFixed(1)} MB
-                      </span>
+                <ul className="max-h-48 space-y-2 overflow-y-auto pr-1 text-[11px] text-slate-300">
+                  {trainClips.map((item) => (
+                    <li
+                      key={item.id}
+                      className="rounded-lg border border-white/10 bg-[#131722] p-2"
+                    >
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="truncate font-semibold text-white">{item.file.name}</span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="font-mono-tech text-slate-400">
+                            {(item.file.size / (1024 * 1024)).toFixed(1)} MB
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => removeTrainClip(item.id)}
+                            className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold text-rose-200 hover:bg-rose-500/35"
+                            title="ลบคลิปนี้"
+                          >
+                            ลบ
+                          </button>
+                        </div>
+                      </div>
+                      <audio controls preload="metadata" src={item.url} className="h-8 w-full" />
                     </li>
                   ))}
                 </ul>
@@ -932,7 +1128,7 @@ export function VoiceCloneDialog({
 
             <button
               type="submit"
-              disabled={trainFiles.length === 0 || submittingTrain || isRecording}
+              disabled={trainClips.length === 0 || submittingTrain || isRecording}
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#ff5a1f] to-fuchsia-500 px-4 py-3 text-sm font-bold text-white shadow-lg transition hover:brightness-110 disabled:opacity-40"
             >
               {submittingTrain ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}

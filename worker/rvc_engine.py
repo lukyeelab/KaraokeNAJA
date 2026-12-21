@@ -194,6 +194,10 @@ def prepare_training_dataset(
     ffmpeg = resolve_binary("ffmpeg")
     total_sec = 0.0
     valid_count = 0
+    skipped_silent = 0
+
+    import numpy as np
+    import soundfile as sf
 
     for idx, (orig_name, content) in enumerate(uploaded_files):
         if not content:
@@ -223,9 +227,31 @@ def prepare_training_dataset(
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode == 0 and clean_wav.exists() and clean_wav.stat().st_size > 1000:
+            try:
+                data, sr_read = sf.read(clean_wav, dtype="float32")
+                if data.ndim > 1:
+                    data = data.mean(axis=1)
+                max_amp = float(np.max(np.abs(data))) if len(data) > 0 else 0.0
+                rms = float(np.sqrt(np.mean(data ** 2))) if len(data) > 0 else 0.0
+                if max_amp < 0.008 or rms < 0.001:
+                    clean_wav.unlink(missing_ok=True)
+                    skipped_silent += 1
+                    continue
+                # Automatically normalize soft audible singing/speech up to -3 dBFS (0.70 peak)
+                if max_amp < 0.35:
+                    gain = min(20.0, 0.70 / max_amp)
+                    boosted = np.clip(data * gain, -0.98, 0.98)
+                    sf.write(clean_wav, boosted, sr_read, subtype="PCM_16")
+            except Exception:
+                pass
             dur = probe_duration_sec(clean_wav)
             total_sec += max(0.0, dur)
             valid_count += 1
+
+    if valid_count == 0 and skipped_silent > 0:
+        raise ValueError(
+            "ไม่พบเสียงพูดหรือเสียงร้องในไฟล์ที่ส่งมา (เสียงเบามาก/ไม่มีสัญญาณเข้าไมค์) — กรุณาเลือกไมโครโฟนให้ถูกตัว ดูแถบระดับเสียงให้ขยับ และกดฟังตัวอย่างก่อนเริ่มเทรนครับ"
+        )
 
     if valid_count == 0 or total_sec < 10.0:
         raise ValueError(
@@ -233,6 +259,35 @@ def prepare_training_dataset(
         )
 
     return clean_dir, round(total_sec, 1)
+
+
+def _ensure_contentvec_safetensors(config: WorkerConfig) -> None:
+    """Converts Applio's local contentvec pytorch_model.bin -> model.safetensors once so
+    transformers 4.57+ loads ContentVec safely on PyTorch 2.5.1+cu124 without CVE-2025-32434 errors."""
+    cdir = config.applio_dir / "rvc" / "models" / "embedders" / "contentvec"
+    bin_path = cdir / "pytorch_model.bin"
+    st_path = cdir / "model.safetensors"
+    if not bin_path.exists() or st_path.exists():
+        return
+    import torch
+    from safetensors.torch import save_file
+
+    try:
+        sd = torch.load(bin_path, map_location="cpu", weights_only=True)
+    except Exception:
+        sd = torch.load(bin_path, map_location="cpu", weights_only=False)
+    if not isinstance(sd, dict):
+        return
+    tensors = {
+        str(k): v.detach().cpu().contiguous().clone()
+        for k, v in sd.items()
+        if isinstance(v, torch.Tensor)
+    }
+    if not tensors:
+        return
+    tmp_path = cdir / "model.safetensors.tmp"
+    save_file(tensors, str(tmp_path))
+    tmp_path.replace(st_path)
 
 
 def _gpu_arg() -> str:
@@ -261,20 +316,24 @@ def _applio_env(config: WorkerConfig) -> dict[str, str]:
 
 
 def _find_trained_artifacts(applio_log_dir: Path, voice_id: str) -> tuple[Path | None, Path | None]:
-    if not applio_log_dir.exists():
-        return None, None
-
     pth_candidates: list[Path] = []
-    for p in applio_log_dir.glob("*.pth"):
-        name_lower = p.name.lower()
-        if name_lower.startswith(("g_", "d_", "f0g", "f0d")):
+    search_roots = [
+        applio_log_dir,
+        applio_log_dir.parent,
+        applio_log_dir.parent.parent / "assets" / "weights",
+    ]
+    seen: set[Path] = set()
+    for root in search_roots:
+        if not root.exists():
             continue
-        pth_candidates.append(p)
-
-    # Also check Applio's weights folder if present
-    weights_dir = applio_log_dir.parent.parent / "assets" / "weights"
-    if weights_dir.exists():
-        for p in weights_dir.glob(f"{voice_id}*.pth"):
+        pattern = "*.pth" if root == applio_log_dir else f"{voice_id}*.pth"
+        for p in root.glob(pattern):
+            if p in seen or not p.is_file():
+                continue
+            seen.add(p)
+            name_lower = p.name.lower()
+            if name_lower.startswith(("g_", "d_", "f0g", "f0d")):
+                continue
             pth_candidates.append(p)
 
     best_pth: Path | None = None
@@ -285,9 +344,19 @@ def _find_trained_artifacts(applio_log_dir: Path, voice_id: str) -> tuple[Path |
         else:
             best_pth = max(pth_candidates, key=lambda p: p.stat().st_mtime)
 
-    index_candidates = list(applio_log_dir.glob("*.index"))
+    index_candidates = list(applio_log_dir.glob("*.index")) if applio_log_dir.exists() else []
     best_index = max(index_candidates, key=lambda p: p.stat().st_mtime) if index_candidates else None
     return best_pth, best_index
+
+
+APPLIO_FAILURE_MARKERS = (
+    "failed for model",
+    "did you run the preprocessing step",
+    "config file not found",
+    "no audio files found",
+    "out of memory",
+    "traceback (most recent call last)",
+)
 
 
 def train_voice_model_sync(
@@ -305,6 +374,7 @@ def train_voice_model_sync(
     if not core_py.exists():
         raise RuntimeError("ยังไม่ได้ติดตั้ง Applio RVC engine ที่ worker/applio")
 
+    _ensure_contentvec_safetensors(config)
     bs = batch_size or (8 if config.vram_profile == "12gb" else 4)
     gpu_arg = _gpu_arg()
     cpu_cores = str(min(4, max(1, os.cpu_count() or 2)))
@@ -328,12 +398,17 @@ def train_voice_model_sync(
                 )
                 assert proc.stdout is not None
                 tail: list[str] = []
+                detected_error_line: str | None = None
                 for line in proc.stdout:
                     logf.write(line)
                     logf.flush()
-                    tail.append(line.rstrip())
+                    stripped = line.rstrip()
+                    tail.append(stripped)
                     if len(tail) > 40:
                         tail.pop(0)
+                    low = stripped.lower()
+                    if any(marker in low for marker in APPLIO_FAILURE_MARKERS):
+                        detected_error_line = stripped
                     if parse_epochs:
                         m = EPOCH_RE.search(line)
                         if m:
@@ -347,9 +422,9 @@ def train_voice_model_sync(
                                 stage=f"กำลังเทรนโมเดลเสียง (Epoch {ep}/{epochs})",
                             )
                 rc = proc.wait()
-                if rc != 0:
-                    err_tail = " | ".join(tail[-6:])[-420:]
-                    raise RuntimeError(f"{step_name} ล้มเหลว (exit {rc}): {err_tail}")
+                if rc != 0 or detected_error_line is not None:
+                    err_tail = detected_error_line or " | ".join(tail[-6:])[-420:]
+                    raise RuntimeError(f"{step_name} ล้มเหลว: {err_tail[:420]}")
 
             # 1. Preprocess dataset
             run_step(
@@ -377,6 +452,13 @@ def train_voice_model_sync(
                     "post",
                 ],
             )
+
+            sliced_dir = config.applio_dir / "logs" / vid / "sliced_audios"
+            sliced_files = list(sliced_dir.glob("*.wav")) if sliced_dir.exists() else []
+            if len(sliced_files) == 0:
+                raise RuntimeError(
+                    "ตัดแบ่งไฟล์เสียงไม่ได้ (ไม่พบช่วงเสียงพูด/ร้องที่ดังพอในคลิป) — กรุณาเช็กไมโครโฟน ดูแถบระดับเสียงให้ขยับ และลองอัดใหม่ครับ"
+                )
 
             # 2. Extract RMVPE F0 + ContentVec embeddings
             run_step(
@@ -504,6 +586,7 @@ def convert_song_vocals_sync(
     if not core_py.exists():
         raise RuntimeError("ยังไม่ได้ติดตั้ง Applio RVC engine ที่ worker/applio")
 
+    _ensure_contentvec_safetensors(config)
     orig_dur = probe_duration_sec(vocals_input_path)
     work_dir = config.temp_dir / f"rvc_{vid}_{uuid.uuid4().hex[:8]}"
     work_dir.mkdir(parents=True, exist_ok=True)
