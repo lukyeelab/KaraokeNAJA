@@ -38,6 +38,17 @@ export interface DriveStemFile {
   localOnly?: boolean;
 }
 
+export interface VoiceModelDriveBackup {
+  folderId?: string;
+  folderName?: string;
+  folderUrl?: string;
+  pthFileId?: string;
+  indexFileId?: string | null;
+  metaFileId?: string | null;
+  syncedAt?: string;
+  error?: string | null;
+}
+
 export interface VoiceModelRecord {
   id: string;
   name: string;
@@ -54,6 +65,7 @@ export interface VoiceModelRecord {
   canResume?: boolean;
   autoCleanup?: boolean;
   cleanedWith?: string | null;
+  driveBackup?: VoiceModelDriveBackup | null;
   createdAt: string;
   updatedAt?: string;
 }
@@ -69,6 +81,10 @@ export interface VoiceCoverFile {
   audioFormat?: AudioFormat;
   localCached?: boolean;
   localOnly?: boolean;
+  fullCoverFileId?: string;
+  fullCoverUrl?: string;
+  fullCoverName?: string;
+  fullCoverFolderUrl?: string;
 }
 
 export interface VoiceWorkerStatus {

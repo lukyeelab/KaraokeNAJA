@@ -25,7 +25,12 @@ from pydantic import BaseModel
 
 from audio_fetcher import fetch_audio_from_youtube, prepare_uploaded_audio
 from config import AudioFormat, load_config
-from drive_uploader import init_resumable_session, upload_file_in_chunks, upload_stems_to_drive
+from drive_uploader import (
+    init_resumable_session,
+    upload_file_in_chunks,
+    upload_stems_to_drive,
+    upload_voice_cover_to_drive,
+)
 from lyrics_engine import build_synced_lyrics
 from rvc_engine import (
     convert_song_vocals_sync,
@@ -38,6 +43,7 @@ from rvc_engine import (
     read_voice_meta,
     recover_interrupted_trainings,
     slugify_voice_id,
+    sync_voice_model_to_drive,
     train_voice_model_sync,
     update_voice_meta,
     validate_voice_id,
@@ -827,6 +833,26 @@ async def remove_voice(voice_id: str) -> dict:
     return {"ok": True, "deleted": vid}
 
 
+@app.post("/voices/{voice_id}/sync-drive", dependencies=[Depends(_verify_token)])
+async def sync_voice_drive(voice_id: str) -> dict:
+    try:
+        vid = validate_voice_id(voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    meta = read_voice_meta(config, vid)
+    if not meta:
+        raise HTTPException(status_code=404, detail="ไม่พบข้อมูลโมเดลเสียงนี้")
+    if meta.get("status") != "ready":
+        raise HTTPException(status_code=400, detail="โมเดลเสียงนี้ยังไม่พร้อมสำรองขึ้น Drive")
+
+    try:
+        updated = await asyncio.to_thread(sync_voice_model_to_drive, config, vid)
+        return {"ok": True, "voice": updated}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"สำรองขึ้น Google Drive ไม่สำเร็จ: {str(exc)[:300]}")
+
+
 @app.post("/voices/convert-song", status_code=202, dependencies=[Depends(_verify_token)])
 async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
     try:
@@ -870,6 +896,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                 mime_type = FORMAT_SPEC[req.audio_format]["mime"]
                 file_id = ""
                 local_only = False
+                full_cover_drive: dict = {}
                 if config.gas_webapp_url and config.gas_shared_secret:
                     try:
                         folder_label = (
@@ -896,6 +923,40 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                             flush=True,
                         )
 
+                    # Also mix a ready-to-play 320k MP3 full cover and upload to `_VoiceCovers/<voice>/<song>.mp3`
+                    try:
+                        guitar_p = _local_stem_path(req.canonical_key, req.audio_format, "guitar")
+                        drums_p = _local_stem_path(req.canonical_key, req.audio_format, "drums")
+                        others_p = _local_stem_path(req.canonical_key, req.audio_format, "others")
+                        if guitar_p.exists() and drums_p.exists() and others_p.exists():
+                            safe_key = _safe_key(req.canonical_key)
+                            exports_dir = config.stems_cache_dir / safe_key / "exports"
+                            mp3_file = exports_dir / f"{safe_key}_{vid}_cover.mp3"
+                            await asyncio.to_thread(
+                                mix_full_cover_sync,
+                                out_path,
+                                guitar_p,
+                                drums_p,
+                                others_p,
+                                mp3_file,
+                                "mp3",
+                            )
+                            full_cover_drive = await asyncio.to_thread(
+                                upload_voice_cover_to_drive,
+                                config,
+                                vid,
+                                str(voice_meta.get("name") or vid),
+                                mp3_file,
+                                req.title or req.canonical_key,
+                                req.artist or "",
+                            )
+                    except Exception as cover_exc:
+                        print(
+                            f"[WARN] Full MP3 cover upload to _VoiceCovers skipped: {cover_exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
                 existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
                 voice_covers = dict(existing_df.get("voiceCovers") or {})
                 voice_covers[vid] = {
@@ -909,6 +970,16 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     "localCached": True,
                     "localOnly": local_only,
                     "audioFormat": req.audio_format,
+                    **(
+                        {
+                            "fullCoverFileId": full_cover_drive.get("fileId", ""),
+                            "fullCoverUrl": full_cover_drive.get("fileUrl", ""),
+                            "fullCoverName": full_cover_drive.get("name", ""),
+                            "fullCoverFolderUrl": full_cover_drive.get("folderUrl", ""),
+                        }
+                        if full_cover_drive
+                        else {}
+                    ),
                 }
                 updated_df = {**existing_df, "voiceCovers": voice_covers}
                 await asyncio.to_thread(

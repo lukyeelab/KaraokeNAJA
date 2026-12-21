@@ -84,6 +84,28 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  if (modeParam === 'sync-drive') {
+    const voiceId = (sp.get('voiceId') || '').trim();
+    if (!voiceId) {
+      return NextResponse.json({ ok: false, error: 'Missing voiceId' }, { status: 400 });
+    }
+    try {
+      const target = `${homePcUrl.replace(/\/$/, '')}/voices/${encodeURIComponent(voiceId)}/sync-drive`;
+      const res = await fetch(target, {
+        method: 'POST',
+        headers: workerHeaders(),
+        signal: AbortSignal.timeout(120000),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: 'Worker Drive sync failed' }));
+      return NextResponse.json(data, { status: res.status });
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'ซิงก์โมเดลขึ้น Google Drive ไม่สำเร็จ' },
+        { status: 502 }
+      );
+    }
+  }
+
   const mode = modeParam === 'train' ? 'train' : 'import';
 
   try {

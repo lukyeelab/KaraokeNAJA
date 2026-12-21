@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
   Cpu,
   Download,
+  ExternalLink,
   FileAudio,
   Loader2,
   Mic,
@@ -82,6 +84,7 @@ export function VoiceCloneDialog({
   const [trainClips, setTrainClips] = useState<Array<{ id: string; file: File; url: string }>>([]);
   const [submittingTrain, setSubmittingTrain] = useState(false);
   const [resumingVoiceId, setResumingVoiceId] = useState<string | null>(null);
+  const [syncingDriveVoiceId, setSyncingDriveVoiceId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
@@ -435,6 +438,30 @@ export function VoiceCloneDialog({
     }
   };
 
+  const handleSyncVoiceDrive = async (voice: VoiceModelRecord) => {
+    setSyncingDriveVoiceId(voice.id);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(
+        `/api/voices?mode=sync-drive&voiceId=${encodeURIComponent(voice.id)}&roomCode=${encodeURIComponent(roomCode)}`,
+        {
+          method: 'POST',
+          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.detail || data.error || 'ซิงก์โมเดลขึ้น Google Drive ไม่สำเร็จ');
+      }
+      onToast(`สำรองโมเดล "${voice.name}" ขึ้น Google Drive 5TB เรียบร้อย!`);
+      await fetchVoices();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'ซิงก์โมเดลขึ้น Google Drive ไม่สำเร็จ');
+    } finally {
+      setSyncingDriveVoiceId(null);
+    }
+  };
+
   const handleDeleteVoice = async (voice: VoiceModelRecord) => {
     try {
       const res = await fetch(
@@ -778,6 +805,18 @@ export function VoiceCloneDialog({
                             <Download className="h-3 w-3" />
                             โหลด FLAC
                           </button>
+                          {cov.fullCoverUrl && (
+                            <a
+                              href={cov.fullCoverUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                              title={cov.fullCoverName || 'เปิดไฟล์เพลงเต็มบน Google Drive'}
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              เปิดบน Drive
+                            </a>
+                          )}
                         </div>
                       </div>
                     );
@@ -842,6 +881,18 @@ export function VoiceCloneDialog({
                                 De-Noise + De-Reverb
                               </span>
                             )}
+                            {v.driveBackup?.folderUrl && (
+                              <a
+                                href={v.driveBackup.folderUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 hover:bg-emerald-500/30"
+                                title="เปิดโฟลเดอร์โมเดลเสียงบน Google Drive 5TB"
+                              >
+                                <Cloud className="h-3 w-3" />
+                                Drive 5TB ✓
+                              </a>
+                            )}
                           </div>
                           <p className="mt-1 text-[11px] text-slate-400">
                             {v.stage}
@@ -855,6 +906,22 @@ export function VoiceCloneDialog({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">
+                          {v.status === 'ready' && !v.driveBackup?.folderUrl && (
+                            <button
+                              type="button"
+                              disabled={syncingDriveVoiceId === v.id}
+                              onClick={() => void handleSyncVoiceDrive(v)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-bold text-emerald-200 transition hover:bg-emerald-500/30 disabled:opacity-40"
+                              title="สำรองโมเดลเสียง .pth/.index ขึ้น Google Drive 5TB"
+                            >
+                              {syncingDriveVoiceId === v.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Cloud className="h-3.5 w-3.5" />
+                              )}
+                              ซิงก์ขึ้น Drive
+                            </button>
+                          )}
                           {v.status === 'failed' && v.canResume && (
                             <button
                               type="button"

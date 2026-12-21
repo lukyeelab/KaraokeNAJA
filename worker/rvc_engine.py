@@ -24,6 +24,7 @@ from typing import Any
 
 from audio_fetcher import probe_duration_sec
 from config import AudioFormat, WorkerConfig, resolve_binary
+from drive_uploader import upload_voice_model_to_drive
 from stem_separator import FORMAT_SPEC, release_gpu_memory
 
 VOICE_ID_RE = re.compile(r"^[a-z0-9_-]{2,48}$")
@@ -269,6 +270,18 @@ def recover_interrupted_trainings(config: WorkerConfig) -> int:
     return recovered
 
 
+def sync_voice_model_to_drive(config: WorkerConfig, voice_id: str) -> dict[str, Any]:
+    vid = validate_voice_id(voice_id)
+    vdir = config.voices_dir / vid
+    meta = read_voice_meta(config, vid)
+    if not meta:
+        raise FileNotFoundError(f"ไม่พบข้อมูลโมเดลเสียง {vid}")
+    if not (vdir / "model.pth").exists():
+        raise FileNotFoundError(f"ไม่พบไฟล์ model.pth ของ {vid}")
+    backup = upload_voice_model_to_drive(config, vid, vdir, meta)
+    return update_voice_meta(config, vid, driveBackup=backup)
+
+
 def import_voice_model(
     config: WorkerConfig,
     name: str,
@@ -308,7 +321,17 @@ def import_voice_model(
         "errorMessage": None,
         "createdAt": _now_iso(),
     }
-    return write_voice_meta(config, voice_id, meta)
+    saved = write_voice_meta(config, voice_id, meta)
+    if config.gas_webapp_url and config.gas_shared_secret:
+        try:
+            saved = sync_voice_model_to_drive(config, voice_id)
+        except Exception as drive_exc:
+            saved = update_voice_meta(
+                config,
+                voice_id,
+                driveBackup={"error": str(drive_exc)[:300]},
+            )
+    return saved
 
 
 def delete_voice_model(config: WorkerConfig, voice_id: str) -> bool:
@@ -787,16 +810,51 @@ def train_voice_model_sync(
                 shutil.copy2(idx_src, vdir / "model.index")
                 has_index = True
 
-            return update_voice_meta(
+            ready_meta = update_voice_meta(
                 config,
                 vid,
                 status="ready",
                 hasPth=True,
                 hasIndex=has_index,
-                progressPct=100,
-                stage="เทรนเสร็จสมบูรณ์ พร้อมแปลงเสียงร้องทั้งเพลง!",
+                progressPct=98 if (config.gas_webapp_url and config.gas_shared_secret) else 100,
+                stage=(
+                    "กำลังสำรองโมเดลเสียงขึ้น Google Drive 5TB..."
+                    if (config.gas_webapp_url and config.gas_shared_secret)
+                    else "เทรนเสร็จสมบูรณ์ พร้อมแปลงเสียงร้องทั้งเพลง!"
+                ),
                 errorMessage=None,
             )
+
+            if config.gas_webapp_url and config.gas_shared_secret:
+                try:
+                    backup = upload_voice_model_to_drive(config, vid, vdir, ready_meta)
+                    return update_voice_meta(
+                        config,
+                        vid,
+                        status="ready",
+                        hasPth=True,
+                        hasIndex=has_index,
+                        progressPct=100,
+                        stage="เทรนเสร็จสมบูรณ์ & สำรองขึ้น Google Drive แล้ว!",
+                        driveBackup=backup,
+                        errorMessage=None,
+                    )
+                except Exception as drive_exc:
+                    logf.write(f"\n[WARN] Drive model backup skipped: {drive_exc}\n")
+                    logf.flush()
+                    return update_voice_meta(
+                        config,
+                        vid,
+                        status="ready",
+                        hasPth=True,
+                        hasIndex=has_index,
+                        progressPct=100,
+                        stage="เทรนเสร็จสมบูรณ์ พร้อมแปลงเสียงร้องทั้งเพลง!",
+                        driveBackup={"error": str(drive_exc)[:300]},
+                        errorMessage=None,
+                    )
+
+            return ready_meta
     except Exception as exc:
         err = str(exc)[:500]
         try:
