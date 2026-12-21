@@ -36,8 +36,10 @@ from rvc_engine import (
     mix_full_cover_sync,
     prepare_training_dataset,
     read_voice_meta,
+    recover_interrupted_trainings,
     slugify_voice_id,
     train_voice_model_sync,
+    update_voice_meta,
     validate_voice_id,
     write_voice_meta,
 )
@@ -423,6 +425,7 @@ async def _lane2_idle_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    recover_interrupted_trainings(config)
     lane1_task = asyncio.create_task(_lane1_worker_loop())
     lane2_task = asyncio.create_task(_lane2_idle_loop())
     yield
@@ -648,6 +651,7 @@ async def train_voice(
     name: str = Form(...),
     epochs: int = Form(150),
     sample_rate: int = Form(40000),
+    auto_cleanup: bool = Form(True),
     files: list[UploadFile] = File(...),
 ) -> dict:
     if voice_jobs_state["training_voice_id"]:
@@ -693,6 +697,8 @@ async def train_voice(
             "sampleRate": valid_sr,
             "epochs": capped_epochs,
             "datasetDurationSec": total_sec,
+            "autoCleanup": bool(auto_cleanup),
+            "cleanedWith": None,
             "progressPct": 5,
             "stage": "อยู่ในคิวรอการ์ดจอเริ่มเทรน...",
             "errorMessage": None,
@@ -711,6 +717,10 @@ async def train_voice(
                     dataset_dir,
                     capped_epochs,
                     valid_sr,
+                    None,
+                    False,
+                    bool(auto_cleanup),
+                    False,
                 )
             except Exception as exc:
                 voice_jobs_state["last_error"] = str(exc)[:400]
@@ -720,6 +730,87 @@ async def train_voice(
 
     asyncio.create_task(_run_train_bg())
     return {"ok": True, "accepted": True, "voice": meta}
+
+
+@app.post("/voices/{voice_id}/resume", status_code=202, dependencies=[Depends(_verify_token)])
+async def resume_voice_training(voice_id: str, reclean: bool = False) -> dict:
+    try:
+        vid = validate_voice_id(voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if voice_jobs_state["training_voice_id"]:
+        raise HTTPException(
+            status_code=409,
+            detail="กำลังเทรนโมเดลเสียงอื่นอยู่บนการ์ดจอ กรุณารอให้เสร็จก่อนครับ",
+        )
+    rvc_status = is_rvc_available(config)
+    if not rvc_status.get("ready"):
+        raise HTTPException(
+            status_code=503,
+            detail=f"RVC v2 engine ยังไม่พร้อม: {rvc_status.get('missingPackages')}",
+        )
+
+    meta = read_voice_meta(config, vid)
+    if not meta:
+        raise HTTPException(status_code=404, detail="ไม่พบข้อมูลโมเดลเสียงนี้")
+    if meta.get("status") == "ready" or meta.get("source") == "imported":
+        raise HTTPException(status_code=400, detail="โมเดลเสียงนี้พร้อมใช้งานแล้ว ไม่จำเป็นต้องเทรนต่อ")
+
+    dataset_dir = config.voices_dir / vid / "dataset_clean"
+    if not dataset_dir.exists() or not any(dataset_dir.glob("*.wav")):
+        raise HTTPException(
+            status_code=400,
+            detail="ไม่พบไฟล์เสียงเดิมในเครื่องสำหรับเทรนต่อ กรุณาอัปโหลดหรืออัดเสียงใหม่ครับ",
+        )
+
+    capped_epochs = max(20, min(500, int(meta.get("epochs") or 150)))
+    valid_sr = int(meta.get("sampleRate") or 40000)
+    if valid_sr not in (32000, 40000, 48000):
+        valid_sr = 40000
+
+    use_auto_cleanup = True if reclean else bool(meta.get("autoCleanup", True))
+    initial_stage = (
+        "กำลังเตรียมล้างเสียงรบกวน & เทรนใหม่จากไฟล์เดิม..."
+        if reclean
+        else "กำลังเทรนต่อจากไฟล์เสียงเดิม..."
+    )
+    updated = update_voice_meta(
+        config,
+        vid,
+        status="training",
+        autoCleanup=use_auto_cleanup,
+        cleanedWith=None if reclean else meta.get("cleanedWith"),
+        stage=initial_stage,
+        errorMessage=None,
+        progressPct=5 if reclean else max(5, int(meta.get("progressPct") or 5)),
+    )
+
+    async def _run_resume_bg() -> None:
+        voice_jobs_state["training_voice_id"] = vid
+        voice_jobs_state["last_error"] = None
+        async with lane1_lock:
+            try:
+                await asyncio.to_thread(
+                    train_voice_model_sync,
+                    config,
+                    vid,
+                    dataset_dir,
+                    capped_epochs,
+                    valid_sr,
+                    None,
+                    not reclean,
+                    use_auto_cleanup,
+                    reclean,
+                )
+            except Exception as exc:
+                voice_jobs_state["last_error"] = str(exc)[:400]
+                traceback.print_exc(file=sys.stderr)
+            finally:
+                voice_jobs_state["training_voice_id"] = None
+
+    asyncio.create_task(_run_resume_bg())
+    return {"ok": True, "accepted": True, "resumed": True, "reclean": reclean, "voice": updated}
 
 
 @app.delete("/voices/{voice_id}", dependencies=[Depends(_verify_token)])

@@ -51,6 +51,9 @@ export interface VoiceModelRecord {
   progressPct: number;
   stage: string;
   errorMessage: string | null;
+  canResume?: boolean;
+  autoCleanup?: boolean;
+  cleanedWith?: string | null;
   createdAt: string;
   updatedAt?: string;
 }
@@ -74,6 +77,7 @@ export interface VoiceWorkerStatus {
     ready: boolean;
     applioInstalled: boolean;
     rmvpeReady: boolean;
+    uvrCleanupReady?: boolean;
     missingPackages: string[];
     vramProfile: string;
     recommendedBatchSize: number;

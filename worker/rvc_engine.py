@@ -15,6 +15,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,10 +28,58 @@ from stem_separator import FORMAT_SPEC, release_gpu_memory
 
 VOICE_ID_RE = re.compile(r"^[a-z0-9_-]{2,48}$")
 EPOCH_RE = re.compile(r"Epoch\s*[:=]?\s*(\d+)", re.IGNORECASE)
+_META_LOCK = threading.RLock()
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _has_clean_dataset(vdir: Path) -> bool:
+    clean_dir = vdir / "dataset_clean"
+    return clean_dir.exists() and any(clean_dir.glob("*.wav"))
+
+
+def _has_extracted_features(applio_log_dir: Path) -> bool:
+    sliced = applio_log_dir / "sliced_audios"
+    extracted = applio_log_dir / "extracted"
+    f0 = applio_log_dir / "f0"
+    filelist = applio_log_dir / "filelist.txt"
+    return (
+        sliced.exists()
+        and any(sliced.glob("*.wav"))
+        and extracted.exists()
+        and any(extracted.iterdir())
+        and f0.exists()
+        and any(f0.iterdir())
+        and filelist.exists()
+        and filelist.stat().st_size > 0
+    )
+
+
+def _has_studio_cleaned_dataset(vdir: Path) -> dict[str, Any] | None:
+    studio_dir = vdir / "dataset_studio"
+    marker = studio_dir / ".done.json"
+    if not studio_dir.exists() or not marker.exists() or not any(studio_dir.glob("*.wav")):
+        return None
+    data = _read_json_with_retry(marker)
+    if isinstance(data, dict) and data.get("ok"):
+        return data
+    return None
+
+
+def _format_eta_th(remaining_sec: float) -> str:
+    rem = max(0, int(remaining_sec))
+    if rem < 60:
+        return "< 1 นาที"
+    mins = (rem + 30) // 60
+    if mins < 60:
+        return f"~{mins} นาที"
+    hours = mins // 60
+    rem_mins = mins % 60
+    if rem_mins == 0:
+        return f"~{hours} ชม."
+    return f"~{hours} ชม. {rem_mins} นาที"
 
 
 def validate_voice_id(voice_id: str) -> str:
@@ -50,31 +100,83 @@ def _meta_path(config: WorkerConfig, voice_id: str) -> Path:
     return config.voices_dir / validate_voice_id(voice_id) / "meta.json"
 
 
+def _read_json_with_retry(path: Path, attempts: int = 6) -> dict[str, Any] | None:
+    for attempt in range(attempts):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (PermissionError, OSError):
+            if attempt + 1 < attempts:
+                time.sleep(0.03 * (attempt + 1))
+                continue
+            return None
+        except Exception:
+            return None
+    return None
+
+
 def read_voice_meta(config: WorkerConfig, voice_id: str) -> dict[str, Any] | None:
     p = _meta_path(config, voice_id)
-    if not p.exists():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    with _META_LOCK:
+        if not p.exists():
+            return None
+        return _read_json_with_retry(p)
 
 
 def write_voice_meta(config: WorkerConfig, voice_id: str, data: dict[str, Any]) -> dict[str, Any]:
     vid = validate_voice_id(voice_id)
     vdir = config.voices_dir / vid
     vdir.mkdir(parents=True, exist_ok=True)
-    data = {**data, "id": vid, "updatedAt": _now_iso()}
-    tmp = vdir / "meta.json.tmp"
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(vdir / "meta.json")
+    now = _now_iso()
+    data = {
+        "createdAt": data.get("createdAt") or now,
+        **data,
+        "id": vid,
+        "updatedAt": now,
+    }
+    payload_text = json.dumps(data, ensure_ascii=False, indent=2)
+    target = vdir / "meta.json"
+
+    with _META_LOCK:
+        tmp = vdir / f"meta.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            tmp.write_text(payload_text, encoding="utf-8")
+            last_exc: Exception | None = None
+            replaced = False
+            for attempt in range(12):
+                try:
+                    tmp.replace(target)
+                    replaced = True
+                    break
+                except (PermissionError, OSError) as exc:
+                    last_exc = exc
+                    time.sleep(0.05 * (attempt + 1))
+
+            if not replaced:
+                for attempt in range(5):
+                    try:
+                        target.write_text(payload_text, encoding="utf-8")
+                        replaced = True
+                        break
+                    except (PermissionError, OSError) as exc:
+                        last_exc = exc
+                        time.sleep(0.1 * (attempt + 1))
+
+            if not replaced and last_exc is not None:
+                raise last_exc
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
     return data
 
 
 def update_voice_meta(config: WorkerConfig, voice_id: str, **patch: Any) -> dict[str, Any]:
-    cur = read_voice_meta(config, voice_id) or {"id": voice_id, "createdAt": _now_iso()}
-    cur.update(patch)
-    return write_voice_meta(config, voice_id, cur)
+    with _META_LOCK:
+        cur = read_voice_meta(config, voice_id) or {"id": voice_id, "createdAt": _now_iso()}
+        cur.update(patch)
+        return write_voice_meta(config, voice_id, cur)
 
 
 def is_rvc_available(config: WorkerConfig) -> dict[str, Any]:
@@ -93,10 +195,18 @@ def is_rvc_available(config: WorkerConfig) -> dict[str, Any]:
             config.applio_dir / "assets" / "rmvpe" / "rmvpe.pt",
         )
     )
+    try:
+        import audio_separator  # noqa: F401
+
+        uvr_cleanup_ready = True
+    except Exception:
+        uvr_cleanup_ready = False
+
     return {
         "ready": core_py.exists() and len(missing) == 0,
         "applioInstalled": core_py.exists(),
         "rmvpeReady": rmvpe_ready,
+        "uvrCleanupReady": uvr_cleanup_ready,
         "missingPackages": missing,
         "vramProfile": config.vram_profile,
         "recommendedBatchSize": 8 if config.vram_profile == "12gb" else 4,
@@ -107,21 +217,56 @@ def list_voices(config: WorkerConfig) -> list[dict[str, Any]]:
     voices: list[dict[str, Any]] = []
     if not config.voices_dir.exists():
         return voices
+    with _META_LOCK:
+        for child in config.voices_dir.iterdir():
+            if not child.is_dir():
+                continue
+            meta_file = child / "meta.json"
+            if not meta_file.exists():
+                continue
+            meta = _read_json_with_retry(meta_file)
+            if meta is None:
+                continue
+            meta["hasPth"] = (child / "model.pth").exists()
+            meta["hasIndex"] = (child / "model.index").exists()
+            meta["canResume"] = bool(
+                meta.get("status") == "failed"
+                and meta.get("source") != "imported"
+                and _has_clean_dataset(child)
+            )
+            voices.append(meta)
+    voices.sort(key=lambda item: str(item.get("createdAt") or ""), reverse=True)
+    return voices
+
+
+def recover_interrupted_trainings(config: WorkerConfig) -> int:
+    """Marks any voice left in `training` status after a worker restart as resumable `failed`."""
+    recovered = 0
+    if not config.voices_dir.exists():
+        return 0
     for child in config.voices_dir.iterdir():
         if not child.is_dir():
             continue
         meta_file = child / "meta.json"
         if not meta_file.exists():
             continue
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            meta["hasPth"] = (child / "model.pth").exists()
-            meta["hasIndex"] = (child / "model.index").exists()
-            voices.append(meta)
-        except Exception:
-            continue
-    voices.sort(key=lambda item: str(item.get("createdAt") or ""), reverse=True)
-    return voices
+        with _META_LOCK:
+            meta = _read_json_with_retry(meta_file)
+            if not meta or meta.get("status") != "training":
+                continue
+            vid = str(meta.get("id") or child.name)
+            try:
+                update_voice_meta(
+                    config,
+                    vid,
+                    status="failed",
+                    stage="การเทรนถูกขัดจังหวะ (Worker รีสตาร์ท)",
+                    errorMessage="ไฟล์เสียงและจุดเซฟล่าสุดยังอยู่ครบ กด 'เทรนต่อจากไฟล์เดิม' เพื่อเทรนต่อได้ทันที",
+                )
+                recovered += 1
+            except Exception:
+                continue
+    return recovered
 
 
 def import_voice_model(
@@ -366,6 +511,9 @@ def train_voice_model_sync(
     epochs: int = 150,
     sample_rate: int = 40000,
     batch_size: int | None = None,
+    resume_existing: bool = False,
+    auto_cleanup: bool = True,
+    force_reclean: bool = False,
 ) -> dict[str, Any]:
     vid = validate_voice_id(voice_id)
     vdir = config.voices_dir / vid
@@ -379,11 +527,31 @@ def train_voice_model_sync(
     gpu_arg = _gpu_arg()
     cpu_cores = str(min(4, max(1, os.cpu_count() or 2)))
     env = _applio_env(config)
+    applio_log_dir = config.applio_dir / "logs" / vid
+
+    if force_reclean:
+        shutil.rmtree(vdir / "dataset_studio", ignore_errors=True)
+        shutil.rmtree(applio_log_dir, ignore_errors=True)
 
     try:
-        with log_path.open("w", encoding="utf-8", errors="replace") as logf:
+        log_mode = "a" if (resume_existing or force_reclean) else "w"
+        with log_path.open(log_mode, encoding="utf-8", errors="replace") as logf:
+            if force_reclean:
+                logf.write(f"\n\n=== RE-CLEAN & RETRAIN ({_now_iso()}) ===\n")
+                logf.flush()
+            elif resume_existing:
+                logf.write(f"\n\n=== RESUME TRAINING ({_now_iso()}) ===\n")
+                logf.flush()
+
+            def _safe_update_meta(**patch: Any) -> None:
+                try:
+                    update_voice_meta(config, vid, **patch)
+                except Exception as meta_exc:
+                    logf.write(f"\n[WARN] Non-fatal meta update skipped: {meta_exc}\n")
+                    logf.flush()
+
             def run_step(step_name: str, pct: int, cmd: list[str], parse_epochs: bool = False) -> None:
-                update_voice_meta(config, vid, status="training", progressPct=pct, stage=step_name, errorMessage=None)
+                _safe_update_meta(status="training", progressPct=pct, stage=step_name, errorMessage=None)
                 logf.write(f"\n=== {step_name} ===\n{' '.join(cmd)}\n")
                 logf.flush()
                 proc = subprocess.Popen(
@@ -399,91 +567,167 @@ def train_voice_model_sync(
                 assert proc.stdout is not None
                 tail: list[str] = []
                 detected_error_line: str | None = None
-                for line in proc.stdout:
-                    logf.write(line)
-                    logf.flush()
-                    stripped = line.rstrip()
-                    tail.append(stripped)
-                    if len(tail) > 40:
-                        tail.pop(0)
-                    low = stripped.lower()
-                    if any(marker in low for marker in APPLIO_FAILURE_MARKERS):
-                        detected_error_line = stripped
-                    if parse_epochs:
-                        m = EPOCH_RE.search(line)
-                        if m:
-                            ep = min(epochs, max(1, int(m.group(1))))
-                            ep_pct = 45 + int((ep / max(1, epochs)) * 47)
-                            update_voice_meta(
-                                config,
-                                vid,
-                                status="training",
-                                progressPct=min(92, ep_pct),
-                                stage=f"กำลังเทรนโมเดลเสียง (Epoch {ep}/{epochs})",
-                            )
+                train_started_at: float | None = None
+                first_ep: int | None = None
+                last_reported_ep = -1
+
+                try:
+                    for line in proc.stdout:
+                        logf.write(line)
+                        logf.flush()
+                        stripped = line.rstrip()
+                        tail.append(stripped)
+                        if len(tail) > 40:
+                            tail.pop(0)
+                        low = stripped.lower()
+                        if any(marker in low for marker in APPLIO_FAILURE_MARKERS):
+                            detected_error_line = stripped
+                        if parse_epochs:
+                            m = EPOCH_RE.search(line)
+                            if m:
+                                ep = min(epochs, max(1, int(m.group(1))))
+                                if ep > last_reported_ep:
+                                    now_mono = time.monotonic()
+                                    if first_ep is None or train_started_at is None:
+                                        first_ep = ep
+                                        train_started_at = now_mono
+                                        stage_text = f"กำลังเทรนโมเดลเสียง (Epoch {ep}/{epochs})"
+                                    else:
+                                        elapsed = now_mono - train_started_at
+                                        sec_per_ep = elapsed / max(1, ep - first_ep)
+                                        rem_sec = sec_per_ep * max(0, epochs - ep)
+                                        stage_text = (
+                                            f"กำลังเทรนโมเดลเสียง (Epoch {ep}/{epochs} • "
+                                            f"เหลืออีก {_format_eta_th(rem_sec)})"
+                                        )
+                                    last_reported_ep = ep
+                                    ep_pct = 45 + int((ep / max(1, epochs)) * 47)
+                                    _safe_update_meta(
+                                        status="training",
+                                        progressPct=min(92, ep_pct),
+                                        stage=stage_text,
+                                    )
+                except BaseException:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    raise
+
                 rc = proc.wait()
                 if rc != 0 or detected_error_line is not None:
                     err_tail = detected_error_line or " | ".join(tail[-6:])[-420:]
                     raise RuntimeError(f"{step_name} ล้มเหลว: {err_tail[:420]}")
 
-            # 1. Preprocess dataset
-            run_step(
-                "กำลังตัดแบ่งและปรับระดับไฟล์เสียง (Preprocess)",
-                15,
-                [
-                    sys.executable,
-                    str(core_py),
-                    "preprocess",
-                    "--model-name",
-                    vid,
-                    "--dataset-path",
-                    str(dataset_dir),
-                    "--sample-rate",
-                    str(sample_rate),
-                    "--cpu-cores",
-                    cpu_cores,
-                    "--cut-preprocess",
-                    "Automatic",
-                    "--chunk-len",
-                    "3.0",
-                    "--overlap-len",
-                    "0.3",
-                    "--normalization-mode",
-                    "post",
-                ],
-            )
+            effective_dataset_dir = dataset_dir
+            if auto_cleanup:
+                studio_dir = vdir / "dataset_studio"
+                done_info = None if force_reclean else _has_studio_cleaned_dataset(vdir)
+                if done_info is not None:
+                    effective_dataset_dir = studio_dir
+                    logf.write(
+                        f"Reusing already cleaned studio dataset ({done_info.get('label', 'UVR5')})\n"
+                    )
+                    logf.flush()
+                else:
+                    cleaner_py = Path(__file__).resolve().parent / "audio_cleaner.py"
+                    uvr_models_dir = config.voices_dir.parent / "uvr_models"
+                    run_step(
+                        "กำลังล้างเสียงรบกวน & เสียงก้องด้วย UVR5 AI (De-Noise / De-Reverb)",
+                        10,
+                        [
+                            sys.executable,
+                            str(cleaner_py),
+                            "--input-dir",
+                            str(dataset_dir),
+                            "--output-dir",
+                            str(studio_dir),
+                            "--models-dir",
+                            str(uvr_models_dir),
+                            "--sample-rate",
+                            str(sample_rate),
+                        ],
+                    )
+                    done_info = _has_studio_cleaned_dataset(vdir)
+                    if done_info is not None:
+                        effective_dataset_dir = studio_dir
+                        _safe_update_meta(
+                            autoCleanup=True,
+                            cleanedWith=done_info.get("label") or "UVR5 De-Noise + De-Reverb",
+                        )
 
-            sliced_dir = config.applio_dir / "logs" / vid / "sliced_audios"
-            sliced_files = list(sliced_dir.glob("*.wav")) if sliced_dir.exists() else []
-            if len(sliced_files) == 0:
-                raise RuntimeError(
-                    "ตัดแบ่งไฟล์เสียงไม่ได้ (ไม่พบช่วงเสียงพูด/ร้องที่ดังพอในคลิป) — กรุณาเช็กไมโครโฟน ดูแถบระดับเสียงให้ขยับ และลองอัดใหม่ครับ"
+            skip_prep_extract = (
+                resume_existing and not force_reclean and _has_extracted_features(applio_log_dir)
+            )
+            if skip_prep_extract:
+                logf.write(
+                    f"Skipping Preprocess & Extract — reusing existing features in logs/{vid}\n"
+                )
+                logf.flush()
+            else:
+                # 1. Preprocess dataset
+                run_step(
+                    "กำลังตัดแบ่งและปรับระดับไฟล์เสียง (Preprocess)",
+                    20,
+                    [
+                        sys.executable,
+                        str(core_py),
+                        "preprocess",
+                        "--model-name",
+                        vid,
+                        "--dataset-path",
+                        str(effective_dataset_dir),
+                        "--sample-rate",
+                        str(sample_rate),
+                        "--cpu-cores",
+                        cpu_cores,
+                        "--cut-preprocess",
+                        "Automatic",
+                        "--chunk-len",
+                        "3.0",
+                        "--overlap-len",
+                        "0.3",
+                        "--normalization-mode",
+                        "post",
+                    ],
                 )
 
-            # 2. Extract RMVPE F0 + ContentVec embeddings
-            run_step(
-                "กำลังสกัดโทนเสียง RMVPE & ContentVec (Extract)",
-                32,
-                [
-                    sys.executable,
-                    str(core_py),
-                    "extract",
-                    "--model-name",
-                    vid,
-                    "--f0-method",
-                    "rmvpe",
-                    "--cpu-cores",
-                    cpu_cores,
-                    "--gpu",
-                    gpu_arg,
-                    "--sample-rate",
-                    str(sample_rate),
-                    "--embedder-model",
-                    "contentvec",
-                ],
-            )
+                sliced_dir = applio_log_dir / "sliced_audios"
+                sliced_files = list(sliced_dir.glob("*.wav")) if sliced_dir.exists() else []
+                if len(sliced_files) == 0:
+                    raise RuntimeError(
+                        "ตัดแบ่งไฟล์เสียงไม่ได้ (ไม่พบช่วงเสียงพูด/ร้องที่ดังพอในคลิป) — กรุณาเช็กไมโครโฟน ดูแถบระดับเสียงให้ขยับ และลองอัดใหม่ครับ"
+                    )
 
-            # 3. Train RVC v2 HiFi-GAN model
+                # 2. Extract RMVPE F0 + ContentVec embeddings
+                run_step(
+                    "กำลังสกัดโทนเสียง RMVPE & ContentVec (Extract)",
+                    32,
+                    [
+                        sys.executable,
+                        str(core_py),
+                        "extract",
+                        "--model-name",
+                        vid,
+                        "--f0-method",
+                        "rmvpe",
+                        "--cpu-cores",
+                        cpu_cores,
+                        "--gpu",
+                        gpu_arg,
+                        "--sample-rate",
+                        str(sample_rate),
+                        "--embedder-model",
+                        "contentvec",
+                    ],
+                )
+
+            # 3. Train RVC v2 HiFi-GAN model (save checkpoint every 10 epochs, latest only)
+            save_every = min(10, max(5, epochs // 10))
             run_step(
                 f"กำลังเทรนโมเดลเสียงบน GPU (0/{epochs} Epochs)",
                 45,
@@ -494,7 +738,7 @@ def train_voice_model_sync(
                     "--model-name",
                     vid,
                     "--save-every-epoch",
-                    str(min(25, max(5, epochs // 4))),
+                    str(save_every),
                     "--save-only-latest",
                     "--total-epoch",
                     str(epochs),
@@ -513,7 +757,6 @@ def train_voice_model_sync(
                 parse_epochs=True,
             )
 
-            applio_log_dir = config.applio_dir / "logs" / vid
             pth_src, idx_src = _find_trained_artifacts(applio_log_dir, vid)
 
             if idx_src is None:
@@ -556,7 +799,10 @@ def train_voice_model_sync(
             )
     except Exception as exc:
         err = str(exc)[:500]
-        update_voice_meta(config, vid, status="failed", stage="เทรนไม่สำเร็จ", errorMessage=err)
+        try:
+            update_voice_meta(config, vid, status="failed", stage="เทรนไม่สำเร็จ", errorMessage=err)
+        except Exception:
+            pass
         raise
     finally:
         release_gpu_memory()

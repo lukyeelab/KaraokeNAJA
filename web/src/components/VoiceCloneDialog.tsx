@@ -8,6 +8,7 @@ import {
   FileAudio,
   Loader2,
   Mic,
+  RotateCcw,
   Sparkles,
   Square,
   Trash2,
@@ -77,8 +78,10 @@ export function VoiceCloneDialog({
   // Train form state
   const [trainName, setTrainName] = useState('เสียงของฉัน');
   const [trainEpochs, setTrainEpochs] = useState<number>(150);
+  const [autoCleanup, setAutoCleanup] = useState<boolean>(true);
   const [trainClips, setTrainClips] = useState<Array<{ id: string; file: File; url: string }>>([]);
   const [submittingTrain, setSubmittingTrain] = useState(false);
+  const [resumingVoiceId, setResumingVoiceId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
@@ -380,6 +383,7 @@ export function VoiceCloneDialog({
       fd.append('name', trainName.trim() || 'เสียงของฉัน');
       fd.append('epochs', String(trainEpochs));
       fd.append('sample_rate', '40000');
+      fd.append('auto_cleanup', autoCleanup ? 'true' : 'false');
       for (const item of trainClips) {
         fd.append('files', item.file);
       }
@@ -404,6 +408,30 @@ export function VoiceCloneDialog({
       setErrorMsg(err instanceof Error ? err.message : 'เริ่มเทรนไม่สำเร็จ');
     } finally {
       setSubmittingTrain(false);
+    }
+  };
+
+  const handleResumeVoice = async (voice: VoiceModelRecord) => {
+    setResumingVoiceId(voice.id);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(
+        `/api/voices?mode=resume&voiceId=${encodeURIComponent(voice.id)}&roomCode=${encodeURIComponent(roomCode)}`,
+        {
+          method: 'POST',
+          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.detail || data.error || 'สั่งเทรนต่อไม่สำเร็จ');
+      }
+      onToast('กำลังเทรนเสียงต่อจากไฟล์เดิมบน GTX 1060 แล้วครับ! ไม่ต้องอัดเสียงใหม่');
+      await fetchVoices();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'สั่งเทรนต่อไม่สำเร็จ');
+    } finally {
+      setResumingVoiceId(null);
     }
   };
 
@@ -806,6 +834,14 @@ export function VoiceCloneDialog({
                             <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-[10px] text-slate-300">
                               {v.source === 'imported' ? '.pth Import' : `${v.epochs} Epochs`}
                             </span>
+                            {(v.cleanedWith || v.autoCleanup) && (
+                              <span
+                                className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200"
+                                title={v.cleanedWith || 'UVR5 AI De-Noise + De-Reverb'}
+                              >
+                                De-Noise + De-Reverb
+                              </span>
+                            )}
                           </div>
                           <p className="mt-1 text-[11px] text-slate-400">
                             {v.stage}
@@ -818,15 +854,36 @@ export function VoiceCloneDialog({
                           )}
                         </div>
 
-                        <button
-                          type="button"
-                          disabled={v.status === 'training'}
-                          onClick={() => void handleDeleteVoice(v)}
-                          className="rounded-lg bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/30 disabled:opacity-30"
-                          title="ลบโมเดลเสียงนี้"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {v.status === 'failed' && v.canResume && (
+                            <button
+                              type="button"
+                              disabled={
+                                Boolean(statusData?.active?.training_voice_id) ||
+                                resumingVoiceId === v.id
+                              }
+                              onClick={() => void handleResumeVoice(v)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-bold text-amber-200 transition hover:bg-amber-500/35 disabled:opacity-40"
+                              title="เทรนต่อจากไฟล์เสียงเดิมที่บันทึกไว้แล้ว"
+                            >
+                              {resumingVoiceId === v.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              )}
+                              เทรนต่อจากไฟล์เดิม
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={v.status === 'training'}
+                            onClick={() => void handleDeleteVoice(v)}
+                            className="rounded-lg bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/30 disabled:opacity-30"
+                            title="ลบโมเดลเสียงนี้"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
                       </div>
 
                       {v.status === 'training' && (
@@ -956,6 +1013,24 @@ export function VoiceCloneDialog({
                 </div>
               </div>
             </div>
+
+            {/* Automatic UVR5 De-Noise + De-Reverb Toggle */}
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
+              <input
+                type="checkbox"
+                checked={autoCleanup}
+                onChange={(e) => setAutoCleanup(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+              />
+              <div>
+                <span className="font-bold text-emerald-100">
+                  ล้างเสียงรบกวน & เสียงก้องอัตโนมัติก่อนเทรน (UVR5 AI De-Noise + De-Reverb)
+                </span>
+                <p className="mt-0.5 text-[11px] text-slate-300">
+                  ตัดเสียงแอร์ พัดลม ลม นก และเสียงสะท้อนห้องออกอัตโนมัติ โดยยังคงเนื้อเสียงร้องชัดๆ ไว้ครบ
+                </p>
+              </div>
+            </label>
 
             {/* Microphone Selector (when on localhost / HTTPS) */}
             {!localhostUpgradeUrl && audioDevices.length > 0 && (

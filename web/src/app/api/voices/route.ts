@@ -55,11 +55,36 @@ export async function POST(req: NextRequest) {
   }
 
   const sp = req.nextUrl.searchParams;
-  const mode = sp.get('mode') === 'train' ? 'train' : 'import';
+  const modeParam = sp.get('mode');
   const roomCode = (sp.get('roomCode') || '').trim().toUpperCase();
   if (!(await authorizeHost(req, roomCode))) {
     return NextResponse.json({ ok: false, error: 'Host authorization required' }, { status: 403 });
   }
+
+  if (modeParam === 'resume') {
+    const voiceId = (sp.get('voiceId') || '').trim();
+    if (!voiceId) {
+      return NextResponse.json({ ok: false, error: 'Missing voiceId' }, { status: 400 });
+    }
+    const reclean = sp.get('reclean') === 'true';
+    try {
+      const target = `${homePcUrl.replace(/\/$/, '')}/voices/${encodeURIComponent(voiceId)}/resume${reclean ? '?reclean=true' : ''}`;
+      const res = await fetch(target, {
+        method: 'POST',
+        headers: workerHeaders(),
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: 'Worker resume failed' }));
+      return NextResponse.json(data, { status: res.status });
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'สั่งเทรนต่อไม่สำเร็จ' },
+        { status: 502 }
+      );
+    }
+  }
+
+  const mode = modeParam === 'train' ? 'train' : 'import';
 
   try {
     const formData = await req.formData();
