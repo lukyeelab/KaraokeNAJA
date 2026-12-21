@@ -104,9 +104,6 @@ export class StemMixerEngine {
 
     // Try SignalsmithStretch AudioWorklet/WASM first for independent Pitch + Tempo
     try {
-      const mod = await import('signalsmith-stretch');
-      const SignalsmithStretch = mod.default;
-
       for (const stem of STEM_NAMES) {
         const oldNode = this.stretchNodes[stem];
         if (oldNode) {
@@ -118,17 +115,7 @@ export class StemMixerEngine {
           }
         }
 
-        const buf = stems[stem];
-        const ch0 = buf.getChannelData(0);
-        const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
-        const node = await SignalsmithStretch(ctx, {
-          numberOfInputs: 0,
-          numberOfOutputs: 1,
-          outputChannelCount: [2],
-        });
-        node.connect(this.stemGains[stem]!);
-        await node.addBuffers([new Float32Array(ch0), new Float32Array(ch1)]);
-        this.stretchNodes[stem] = node;
+        this.stretchNodes[stem] = await this.createStretchNode(ctx, stem, stems[stem]);
       }
       this.backend = 'signalsmith-stretch';
     } catch {
@@ -162,16 +149,13 @@ export class StemMixerEngine {
     const ctx = this.getAudioContext();
     const ab = await blob.arrayBuffer();
     const decoded = await ctx.decodeAudioData(ab.slice(0));
-    const wasPlaying = this.isPlaying;
-    const curPos = this.getCurrentTime();
 
     this.buffers[stem] = decoded;
     this.durationSec = Math.max(this.durationSec, decoded.duration);
 
     if (this.backend === 'signalsmith-stretch') {
-      const mod = await import('signalsmith-stretch');
-      const SignalsmithStretch = mod.default;
       const oldNode = this.stretchNodes[stem];
+      const newNode = await this.createStretchNode(ctx, stem, decoded);
       if (oldNode) {
         try {
           await oldNode.stop();
@@ -180,21 +164,12 @@ export class StemMixerEngine {
           // ignore cleanup errors
         }
       }
+      this.stretchNodes[stem] = newNode;
 
-      const ch0 = decoded.getChannelData(0);
-      const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : ch0;
-      const node = await SignalsmithStretch(ctx, {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-      });
-      node.connect(this.stemGains[stem]!);
-      await node.addBuffers([new Float32Array(ch0), new Float32Array(ch1)]);
-      this.stretchNodes[stem] = node;
-
-      if (wasPlaying) {
+      if (this.isPlaying) {
+        const resumePos = this.getCurrentTime();
         const startAt = ctx.currentTime + 0.03;
-        this.anchorInputSec = curPos;
+        this.anchorInputSec = resumePos;
         this.anchorCtxTime = startAt;
         await Promise.all(
           STEM_NAMES.map((s) => {
@@ -204,19 +179,20 @@ export class StemMixerEngine {
             return n.schedule({
               output: startAt,
               active: true,
-              input: curPos,
+              input: resumePos,
               rate: this.tempoRate,
               semitones: semi,
             });
           })
         );
       }
-    } else if (this.backend === 'web-audio-fallback' && wasPlaying) {
+    } else if (this.backend === 'web-audio-fallback' && this.isPlaying) {
+      const resumePos = this.getCurrentTime();
       const startAt = ctx.currentTime + 0.02;
-      this.anchorInputSec = curPos;
+      this.anchorInputSec = resumePos;
       this.anchorCtxTime = startAt;
       this.stopFallbackSources();
-      this.startFallbackSources(startAt, curPos);
+      this.startFallbackSources(startAt, resumePos);
     }
 
     this.applyGains();
@@ -461,6 +437,59 @@ export class StemMixerEngine {
     if (this.ctx) {
       await this.ctx.close().catch(() => {});
       this.ctx = null;
+    }
+  }
+
+  private async createStretchNode(
+    ctx: AudioContext,
+    stem: StemName,
+    buf: AudioBuffer
+  ): Promise<StretchNode> {
+    const mod = await import('signalsmith-stretch');
+    const SignalsmithStretch = mod.default;
+
+    // MUST keep numberOfInputs: 1 (SignalsmithStretch default) so inputList[0] is []
+    // rather than undefined inside WasmProcessor.process() when inactive.
+    const node = await SignalsmithStretch(ctx, {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
+    node.onprocessorerror = () => {
+      void this.fallbackToWebAudioOnError();
+    };
+    node.connect(this.stemGains[stem]!);
+
+    const ch0 = buf.getChannelData(0);
+    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
+    await node.addBuffers([new Float32Array(ch0), new Float32Array(ch1)]);
+    return node;
+  }
+
+  private async fallbackToWebAudioOnError(): Promise<void> {
+    if (this.backend !== 'signalsmith-stretch') return;
+    const wasPlaying = this.isPlaying;
+    const curPos = this.getCurrentTime();
+    this.backend = 'web-audio-fallback';
+
+    for (const stem of STEM_NAMES) {
+      const node = this.stretchNodes[stem];
+      if (node) {
+        try {
+          node.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.stretchNodes = {};
+
+    if (wasPlaying && this.ctx) {
+      const startAt = this.ctx.currentTime + 0.02;
+      this.anchorInputSec = curPos;
+      this.anchorCtxTime = startAt;
+      this.stopFallbackSources();
+      this.startFallbackSources(startAt, curPos);
     }
   }
 
