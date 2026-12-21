@@ -20,7 +20,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from audio_fetcher import probe_duration_sec
 from config import AudioFormat, WorkerConfig, resolve_binary
@@ -475,6 +475,12 @@ def _applio_env(config: WorkerConfig) -> dict[str, str]:
     env["TORCH_HOME"] = str(cache_root / "torch")
     env["HF_HOME"] = str(cache_root / "huggingface")
     env["XDG_CACHE_HOME"] = str(cache_root)
+    applio_cfg_dir = cache_root / "applio_config"
+    applio_cfg_file = applio_cfg_dir / "config.json"
+    if not applio_cfg_file.exists():
+        applio_cfg_dir.mkdir(parents=True, exist_ok=True)
+        applio_cfg_file.write_text("{}\n", encoding="utf-8")
+    env["APPLIO_CONFIG_DIR"] = str(applio_cfg_dir)
     env["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
     env["PYTHONUTF8"] = "1"
     ffmpeg_dir = str(Path(resolve_binary("ffmpeg")).parent)
@@ -877,6 +883,7 @@ def convert_song_vocals_sync(
     protect: float = 0.33,
     volume_envelope: float = 1.0,
     add_studio_reverb: bool = True,
+    on_progress: Callable[[str], None] | None = None,
 ) -> Path:
     """Converts a full separated vocals stem into the target RVC v2 voice model."""
     vid = validate_voice_id(voice_id)
@@ -890,16 +897,25 @@ def convert_song_vocals_sync(
     if not core_py.exists():
         raise RuntimeError("ยังไม่ได้ติดตั้ง Applio RVC engine ที่ worker/applio")
 
+    fast_infer_py = Path(__file__).resolve().parent / "rvc_infer_fast.py"
     _ensure_contentvec_safetensors(config)
     orig_dur = probe_duration_sec(vocals_input_path)
     work_dir = config.temp_dir / f"rvc_{vid}_{uuid.uuid4().hex[:8]}"
     work_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg = resolve_binary("ffmpeg")
 
+    def _report(msg: str) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(msg)
+            except Exception:
+                pass
+
     try:
         in_wav = work_dir / "vocals_in.wav"
         raw_out_wav = work_dir / "vocals_rvc.wav"
 
+        _report("กำลังเตรียมไฟล์เสียงร้อง...")
         # Convert input vocals stem to clean 44.1kHz WAV for Applio
         res_in = subprocess.run(
             [
@@ -927,8 +943,9 @@ def convert_song_vocals_sync(
 
         cmd = [
             sys.executable,
-            str(core_py),
-            "infer",
+            str(fast_infer_py),
+            "--applio-dir",
+            str(config.applio_dir),
             "--input-path",
             str(in_wav),
             "--output-path",
@@ -947,26 +964,57 @@ def convert_song_vocals_sync(
             str(max(0.0, min(0.5, float(protect)))),
             "--f0-method",
             "rmvpe",
-            "--export-format",
-            "WAV",
             "--embedder-model",
             "contentvec",
+            "--vram-profile",
+            str(config.vram_profile),
         ]
 
-        res = subprocess.run(
+        _report("กำลังโหลดโมเดลเสียงบนการ์ดจอ GTX 1060...")
+        proc = subprocess.Popen(
             cmd,
             cwd=str(config.applio_dir),
             env=_applio_env(config),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-            check=False,
         )
-        if res.returncode != 0 or not raw_out_wav.exists():
-            err_detail = (res.stderr or res.stdout or "").strip()[-600:]
-            raise RuntimeError(f"RVC infer failed ({res.returncode}): {err_detail}")
+        assert proc.stdout is not None
+        tail: list[str] = []
+        try:
+            for line in proc.stdout:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                tail.append(stripped)
+                if len(tail) > 40:
+                    tail.pop(0)
+                if stripped.startswith("INFER_STAGE:"):
+                    _report(stripped.split("INFER_STAGE:", 1)[1].strip())
+                elif stripped.startswith("INFER_CHUNK:"):
+                    part = stripped.split("INFER_CHUNK:", 1)[1].strip()
+                    _report(f"กำลังแปลงเสียงด้วย GTX 1060 (ช่วง {part})...")
+                elif stripped.startswith(("INFER_METRIC:", "INFER_DONE:")):
+                    print(f"[RVC] {stripped}", flush=True)
+        except BaseException:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            raise
 
+        rc = proc.wait()
+        if rc != 0 or not raw_out_wav.exists():
+            err_detail = " | ".join(tail[-8:])[-600:]
+            raise RuntimeError(f"RVC infer failed ({rc}): {err_detail}")
+
+        _report(f"กำลังปรับแต่งเสียง & บันทึก {audio_format.upper()}...")
         # Post-process to exact original stereo duration + optional gentle studio reverb blend
         output_path.parent.mkdir(parents=True, exist_ok=True)
         af_chain = (

@@ -103,6 +103,7 @@ export interface VoiceWorkerStatus {
     training_voice_id: string | null;
     converting_song_id: string | null;
     converting_voice_id: string | null;
+    converting_stage?: string | null;
     last_error: string | null;
   };
 }

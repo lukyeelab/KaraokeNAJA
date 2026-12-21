@@ -514,7 +514,7 @@ export function VoiceCloneDialog({
         throw new Error(data.detail || data.error || 'ส่งคำสั่งแปลงเสียงไม่สำเร็จ');
       }
       prevConvertingRef.current = playingSong.id;
-      onToast('กำลังแปลงเสียงร้องทั้งเพลงเป็นเสียงคุณด้วย GTX 1060 (~15–30 วินาที)...');
+      onToast('กำลังแปลงเสียงร้องทั้งเพลงเป็นเสียงคุณด้วย GTX 1060 (~40–75 วินาที)...');
       await fetchVoices();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'แปลงเสียงไม่สำเร็จ');
@@ -634,7 +634,7 @@ export function VoiceCloneDialog({
                 {isConvertingThisSong && (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-xs font-bold text-amber-200">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    กำลังแปลงเสียงทั้งเพลง (~15–30 วิ)...
+                    {statusData?.active?.converting_stage || 'กำลังแปลงเสียงทั้งเพลงด้วย GTX 1060...'}
                   </span>
                 )}
               </div>
