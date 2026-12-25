@@ -7,9 +7,16 @@ import {
   parseYouTubeId,
 } from '../karaoke-detect';
 import { findActiveLyric, parseLrc } from '../lrc-parser';
+import {
+  isThaiCombiningMark,
+  shouldInsertSpaceBetween,
+  splitBalancedLyricLines,
+  splitBalancedWordRows,
+} from '../lyric-line-wrap';
 import { CHUNK_ALIGNMENT_BYTES, computeChunkRanges } from '../storage/drive-client';
 import {
   addSongToQueue,
+  checkGuestPriorityJumpQuota,
   createRoom,
   getDevJobsForTests,
   getRoomQueue,
@@ -254,5 +261,165 @@ describe('room-store 2-lane queue, deduplication, play-next, and format replacem
       return { ...cur, voiceCovers: next };
     });
     expect(Object.keys(afterDelete?.voiceCovers || {})).toEqual(['voice_me__v2']);
+  });
+});
+
+describe('lyric-line-wrap (Thai & English balanced karaoke wrapping)', () => {
+  it('prevents lonely English orphan words like "days" and keeps contractions intact', () => {
+    const lines = splitBalancedLyricLines("And you won't catch me counting down the days", 30);
+    expect(lines).toHaveLength(2);
+    // Line 2 must NOT be a 1-word orphan like "days"
+    expect(lines[1].text.split(/\s+/).length).toBeGreaterThanOrEqual(3);
+    expect(lines[0].text.split(/\s+/).length).toBeGreaterThanOrEqual(3);
+    // Contraction "won't" stays glued together
+    expect(`${lines[0].text} ${lines[1].text}`).toBe(
+      "And you won't catch me counting down the days"
+    );
+    expect(lines.some((l) => l.text.includes("won't"))).toBe(true);
+    // Sequential wipe ratios cover [0..1] cleanly
+    expect(lines[0].startRatio).toBe(0);
+    expect(lines[0].endRatio).toBeGreaterThan(0.35);
+    expect(lines[0].endRatio).toBeLessThan(0.65);
+    expect(lines[1].startRatio).toBeCloseTo(lines[0].endRatio, 5);
+    expect(lines[1].endRatio).toBe(1);
+  });
+
+  it('segments long Thai lyrics on valid word boundaries with zero split combining marks', () => {
+    const thaiLine = 'ถ้าเธอรักฉันจริงก็อย่าปล่อยให้ฉันต้องรอเก้ออยู่คนเดียวตรงนี้';
+    const lines = splitBalancedLyricLines(thaiLine, 30);
+    expect(lines).toHaveLength(2);
+    expect(lines[0].isThai).toBe(true);
+    expect(lines[1].isThai).toBe(true);
+    expect(lines[0].text + lines[1].text).toBe(thaiLine);
+    expect(isThaiCombiningMark(lines[1].text)).toBe(false);
+    // Balanced length — no tiny stray syllable on line 2
+    expect(lines[1].text.length).toBeGreaterThan(10);
+    expect(lines[0].text.length).toBeGreaterThan(10);
+  });
+
+  it('keeps short lines on a single line without unnecessary splitting', () => {
+    const en = splitBalancedLyricLines('Christmas came early this year', 30);
+    expect(en).toHaveLength(1);
+    expect(en[0].text).toBe('Christmas came early this year');
+
+    const th = splitBalancedLyricLines('เธอมีรอยยิ้มอันตราย', 30);
+    expect(th).toHaveLength(1);
+    expect(th[0].text).toBe('เธอมีรอยยิ้มอันตราย');
+  });
+
+  it('balances word-level karaoke rows and suppresses artificial spaces between Thai words', () => {
+    const words = [
+      { start: 0, end: 0.4, text: 'And' },
+      { start: 0.4, end: 0.8, text: 'you' },
+      { start: 0.8, end: 1.3, text: "won't" },
+      { start: 1.3, end: 1.8, text: 'catch' },
+      { start: 1.8, end: 2.2, text: 'me' },
+      { start: 2.2, end: 2.8, text: 'counting' },
+      { start: 2.8, end: 3.3, text: 'down' },
+      { start: 3.3, end: 3.7, text: 'the' },
+      { start: 3.7, end: 4.2, text: 'days' },
+    ];
+    const rows = splitBalancedWordRows(words, 30);
+    expect(rows).toHaveLength(2);
+    expect(rows[1].words.length).toBeGreaterThanOrEqual(3);
+    const flattenedIndices = rows.flatMap((r) => r.words.map((w) => w.originalIndex));
+    expect(flattenedIndices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+    expect(shouldInsertSpaceBetween('รัก', 'เธอ')).toBe(false);
+    expect(shouldInsertSpaceBetween('counting', 'down')).toBe(true);
+    expect(shouldInsertSpaceBetween('รัก', 'you')).toBe(true);
+  });
+});
+
+describe('1-person 1-active-jump (ลัดคิว) fairness rule', () => {
+  beforeEach(() => {
+    resetDevStateForTests();
+  });
+
+  it('limits each guest to 1 active priority jump until finished, while Host has unlimited jumps', async () => {
+    await createRoom('Party Room', 'FAIR01');
+
+    // Initial song playing
+    const base = await addSongToQueue('FAIR01', {
+      sourceInput: 'https://youtu.be/11111111111',
+      title: 'Base Song',
+      requestedBy: 'Host',
+    });
+    await mutateQueueItem('FAIR01', 'set_playing', base.queueItem.id);
+
+    // Normal queued song
+    await addSongToQueue('FAIR01', {
+      sourceInput: 'https://youtu.be/22222222222',
+      title: 'Normal Queue Song',
+      requestedBy: 'Host',
+    });
+
+    // 1. Guest A jumps 1 song -> succeeds & tagged isPriorityJump
+    const jumpA1 = await addSongToQueue('FAIR01', {
+      sourceInput: 'https://youtu.be/33333333333',
+      title: 'Guest A Jumped Song',
+      requestedBy: 'ต้น',
+      requestedDeviceId: 'dev_ton',
+      playNext: true,
+      isGuestPriorityJump: true,
+    });
+    expect(jumpA1.queueItem.isPriorityJump).toBe(true);
+    expect(jumpA1.queueItem.requestedDeviceId).toBe('dev_ton');
+
+    // 2. Guest A tries to jump a 2nd song while 1st is queued -> BLOCKED!
+    const quotaWhileQueued = await checkGuestPriorityJumpQuota('FAIR01', {
+      requestedDeviceId: 'dev_ton',
+      requestedBy: 'ต้น',
+    });
+    expect(quotaWhileQueued.allowed).toBe(false);
+    if (!quotaWhileQueued.allowed) {
+      expect(quotaWhileQueued.blockingStatus).toBe('queued');
+    }
+
+    // 3. Guest B (different person/device) can still jump 1 song!
+    const jumpB1 = await addSongToQueue('FAIR01', {
+      sourceInput: 'https://youtu.be/44444444444',
+      title: 'Guest B Jumped Song',
+      requestedBy: 'มายด์',
+      requestedDeviceId: 'dev_mind',
+      playNext: true,
+      isGuestPriorityJump: true,
+    });
+    expect(jumpB1.queueItem.isPriorityJump).toBe(true);
+
+    // 4. Host jumps unlimited songs (even on behalf of ต้น!) without consuming guest quota
+    const hostJumpForTon = await addSongToQueue('FAIR01', {
+      sourceInput: 'https://youtu.be/55555555555',
+      title: 'Host Jump For Friend',
+      requestedBy: 'บอม',
+      requestedDeviceId: 'dev_bom',
+      playNext: true,
+      isGuestPriorityJump: false,
+    });
+    expect(hostJumpForTon.queueItem.isPriorityJump).toBe(false);
+    const bomQuota = await checkGuestPriorityJumpQuota('FAIR01', {
+      requestedDeviceId: 'dev_bom',
+      requestedBy: 'บอม',
+    });
+    expect(bomQuota.allowed).toBe(true);
+
+    // 5. Guest A's jumped song starts playing -> STILL blocked until it finishes!
+    await mutateQueueItem('FAIR01', 'set_playing', jumpA1.queueItem.id);
+    const quotaWhilePlaying = await checkGuestPriorityJumpQuota('FAIR01', {
+      requestedDeviceId: 'dev_ton',
+      requestedBy: 'ต้น',
+    });
+    expect(quotaWhilePlaying.allowed).toBe(false);
+    if (!quotaWhilePlaying.allowed) {
+      expect(quotaWhilePlaying.blockingStatus).toBe('playing');
+    }
+
+    // 6. Guest A's jumped song finishes (`skip` -> `played`) -> UNLOCKED immediately!
+    await mutateQueueItem('FAIR01', 'skip');
+    const quotaAfterFinished = await checkGuestPriorityJumpQuota('FAIR01', {
+      requestedDeviceId: 'dev_ton',
+      requestedBy: 'ต้น',
+    });
+    expect(quotaAfterFinished.allowed).toBe(true);
   });
 });

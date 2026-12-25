@@ -779,13 +779,28 @@ export function VoiceCloneDialog({
                       : 'ยังไม่ได้เปิดเพลง — เลือกเพลงจากคิวและแยก 4 แทร็กก่อนครับ'}
                   </p>
                 </div>
-                {isConvertingThisSong && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-xs font-bold text-amber-200">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    {statusData?.active?.converting_stage || 'กำลังแปลงเสียงทั้งเพลงด้วย GTX 1060...'}
-                  </span>
+                {(isConvertingThisSong || isConvertingOtherSong) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-xs font-bold text-amber-200">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      {statusData?.active?.converting_stage || 'กำลังแปลงเสียงทั้งเพลงด้วย GTX 1060...'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="rounded-full border border-white/15 bg-white/10 px-3 py-1 text-xs font-semibold text-white transition hover:bg-white/20"
+                    >
+                      ซ่อนไปร้องเพลงต่อ →
+                    </button>
+                  </div>
                 )}
               </div>
+
+              {(isConvertingThisSong || isConvertingOtherSong) && (
+                <p className="rounded-xl border border-fuchsia-400/25 bg-fuchsia-500/10 px-3 py-2 text-xs text-fuchsia-200">
+                  ทำงานพื้นหลังบนการ์ดจอ GTX 1060 อัตโนมัติ — คุณสามารถกดปิดหน้าต่างนี้ไปร้องหรือเปลี่ยนเพลงอื่นต่อได้เลย พอเสร็จแล้วเวอร์ชันเสียงใหม่จะขึ้นในแถบ AI VOCALS ให้ทันทีครับ
+                </p>
+              )}
 
               {readyVoices.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-white/15 bg-black/25 p-4 text-center text-xs text-slate-300">

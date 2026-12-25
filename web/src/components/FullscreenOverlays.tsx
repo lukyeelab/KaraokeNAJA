@@ -1,9 +1,12 @@
 'use client';
 
-import type { CSSProperties } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AudioLines,
+  Check,
   ChevronDown,
+  CornerDownRight,
+  Library,
   ListVideo,
   Loader2,
   Lock,
@@ -12,20 +15,26 @@ import {
   Plus,
   QrCode,
   RotateCcw,
+  Search,
   Sparkles,
   Unlock,
   X,
+  Youtube,
 } from 'lucide-react';
 import {
   getVoiceCoverKey,
   getVoiceCoverLabel,
+  type AudioFormat,
   type MixerChannelName,
   type MixerFlags,
   type MixerLevels,
   type QueueItem,
+  type SlimQueueSong,
   type SongStatus,
   type VoiceCoverFile,
 } from '@/lib/types';
+import type { YouTubeSearchItem } from '@/lib/youtube-search';
+import type { SongSubmitPayload } from './YouTubeMusicSearchBar';
 
 function formatClock(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '';
@@ -692,5 +701,715 @@ export function FullscreenMixerDrawer({
         )}
       </div>
     </aside>
+  );
+}
+
+export interface FullscreenSearchControlProps {
+  defaultAudioFormat: AudioFormat;
+  defaultReplaceExisting: boolean;
+  requestedBy: string;
+  onSubmitSong: (payload: SongSubmitPayload) => Promise<void>;
+}
+
+interface FullscreenSearchOverlayProps extends FullscreenSearchControlProps {
+  onClose: () => void;
+  onPointerEnter?: () => void;
+  onPointerLeave?: () => void;
+}
+
+interface FsSearchApiResponse {
+  query: string;
+  hasMore: boolean;
+  youtubeProbe: YouTubeSearchItem | null;
+  cached: SlimQueueSong[];
+  youtubeResults: YouTubeSearchItem[];
+}
+
+interface FsLibraryApiResponse {
+  songs: SlimQueueSong[];
+  total: number;
+  hasMore: boolean;
+}
+
+export function FullscreenSearchOverlay({
+  defaultAudioFormat,
+  defaultReplaceExisting,
+  requestedBy,
+  onSubmitSong,
+  onClose,
+  onPointerEnter,
+  onPointerLeave,
+}: FullscreenSearchOverlayProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const suggestAbortRef = useRef<AbortController | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  const [query, setQuery] = useState('');
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [cachedResults, setCachedResults] = useState<SlimQueueSong[]>([]);
+  const [youtubeResults, setYoutubeResults] = useState<YouTubeSearchItem[]>([]);
+  const [youtubeProbe, setYoutubeProbe] = useState<YouTubeSearchItem | null>(null);
+  const [resultLimit, setResultLimit] = useState(8);
+  const [hasMore, setHasMore] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [librarySongs, setLibrarySongs] = useState<SlimQueueSong[]>([]);
+  const [libraryTotal, setLibraryTotal] = useState(0);
+  const [libraryHasMore, setLibraryHasMore] = useState(false);
+  const [loadingLibrary, setLoadingLibrary] = useState(false);
+
+  const [addingKey, setAddingKey] = useState<string | null>(null);
+  const [addedKeys, setAddedKeys] = useState<Record<string, boolean>>({});
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const loadLibrary = useCallback(async (offset = 0, append = false) => {
+    setLoadingLibrary(true);
+    try {
+      const res = await fetch(`/api/songs/library?limit=9&offset=${offset}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as FsLibraryApiResponse;
+      setLibrarySongs((prev) => {
+        if (!append) return data.songs || [];
+        const seen = new Set(prev.map((s) => s.id));
+        const merged = [...prev];
+        for (const s of data.songs || []) {
+          if (!seen.has(s.id)) merged.push(s);
+        }
+        return merged;
+      });
+      setLibraryTotal(data.total || 0);
+      setLibraryHasMore(Boolean(data.hasMore));
+    } catch {
+      // ignore transient network error
+    } finally {
+      setLoadingLibrary(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLibrary(0, false);
+  }, [loadLibrary]);
+
+  const runSearch = useCallback(async (raw: string, limit = 8, isMore = false) => {
+    const q = raw.trim();
+    if (q.length < 2) {
+      setCachedResults([]);
+      setYoutubeResults([]);
+      setYoutubeProbe(null);
+      setHasMore(false);
+      return;
+    }
+
+    searchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    searchAbortRef.current = ctrl;
+
+    if (isMore) setLoadingMore(true);
+    else setSearching(true);
+    setError(null);
+
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`, {
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error('ค้นหาไม่สำเร็จ');
+      const data = (await res.json()) as FsSearchApiResponse;
+      setCachedResults(data.cached || []);
+      setYoutubeResults(data.youtubeResults || []);
+      setYoutubeProbe(data.youtubeProbe || null);
+      setHasMore(Boolean(data.hasMore));
+      setResultLimit(limit);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setError('ค้นหา YouTube ไม่สำเร็จ กรุณาลองอีกครั้ง');
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setSearching(false);
+        setLoadingMore(false);
+      }
+    }
+  }, []);
+
+  // Fast YouTube autocomplete suggestions (~160ms)
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setSuggestions([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      suggestAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      suggestAbortRef.current = ctrl;
+      void fetch(`/api/search/suggest?q=${encodeURIComponent(trimmed)}`, { signal: ctrl.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { suggestions?: string[] } | null) => {
+          if (!ctrl.signal.aborted && data?.suggestions) {
+            setSuggestions(data.suggestions.slice(0, 5));
+          }
+        })
+        .catch(() => {});
+    }, 160);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  // Debounced live search (~320ms)
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setCachedResults([]);
+      setYoutubeResults([]);
+      setYoutubeProbe(null);
+      setHasMore(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void runSearch(trimmed, 8, false);
+    }, 320);
+    return () => clearTimeout(timer);
+  }, [query, runSearch]);
+
+  const handleQueue = useCallback(
+    async (key: string, payload: SongSubmitPayload) => {
+      setAddingKey(key);
+      setError(null);
+      try {
+        await onSubmitSong(payload);
+        setAddedKeys((prev) => ({ ...prev, [key]: true }));
+        setTimeout(() => {
+          setAddedKeys((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        }, 2800);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
+      } finally {
+        setAddingKey(null);
+      }
+    },
+    [onSubmitSong]
+  );
+
+  const trimmed = query.trim();
+
+  return (
+    <div
+      onClick={onClose}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
+      aria-label="ค้นหาเพลงในโหมดเต็มจอ"
+      className="absolute inset-0 z-40 flex items-start justify-center bg-black/55 px-3 pb-24 pt-10 backdrop-blur-[2px] sm:px-6"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-full w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0c0e17]/95 shadow-2xl backdrop-blur-xl"
+      >
+        {/* Top YouTube Music Search Input */}
+        <div className="flex items-center gap-2.5 border-b border-white/10 px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-[#ff7a2f]" />
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && trimmed.length >= 2) {
+                e.preventDefault();
+                void runSearch(trimmed, 8, false);
+              }
+            }}
+            placeholder="ค้นหาเพลง ศิลปิน หรือวางลิงก์ YouTube (ไม่ต้องออกจากเต็มจอ)..."
+            className="w-full bg-transparent text-sm text-white placeholder:text-slate-400 focus:outline-none"
+          />
+          {searching && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-400" />}
+          {query && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                inputRef.current?.focus();
+              }}
+              aria-label="ล้างคำค้นหา"
+              className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/15 bg-white/8 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/18"
+          >
+            <X className="h-3.5 w-3.5" />
+            ปิด
+          </button>
+        </div>
+
+        {/* Autocomplete Suggestion Chips */}
+        {suggestions.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-white/8 bg-white/[0.02] px-4 py-2">
+            {suggestions.map((sug) => (
+              <button
+                key={sug}
+                type="button"
+                onClick={() => {
+                  setQuery(sug);
+                  void runSearch(sug, 8, false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/6 px-3 py-1 text-xs text-slate-200 transition hover:border-[#ff5a1f]/50 hover:bg-white/12 hover:text-white"
+              >
+                <Search className="h-3 w-3 text-slate-400" />
+                {sug}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Scrollable Results / Ready Library Body */}
+        <div className="flex-1 space-y-4 overflow-y-auto p-4">
+          {error && (
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              {error}
+            </div>
+          )}
+
+          {/* Empty query -> Ready Library Grid */}
+          {!trimmed && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300">
+                  <Library className="h-4 w-4" />
+                  คลังเพลงพร้อมร้องทันที ({libraryTotal})
+                </span>
+              </div>
+
+              {loadingLibrary && librarySongs.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#ff5a1f]" />
+                  กำลังโหลดคลังเพลง...
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
+                  {librarySongs.map((song) => {
+                    const key = `fs_lib_${song.id}`;
+                    const jumpKey = `${key}_next`;
+                    const isAdding = addingKey === key;
+                    const isJumping = addingKey === jumpKey;
+                    const isAdded = Boolean(addedKeys[key]);
+                    const isJumped = Boolean(addedKeys[jumpKey]);
+                    const sourceUrl = song.youtubeId
+                      ? `https://www.youtube.com/watch?v=${song.youtubeId}`
+                      : song.canonicalKey;
+
+                    return (
+                      <div
+                        key={song.id}
+                        className="group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]"
+                      >
+                        <button
+                          type="button"
+                          disabled={isAdding || isJumping}
+                          onClick={() =>
+                            void handleQueue(key, {
+                              sourceInput: sourceUrl,
+                              title: song.title,
+                              artist: song.artist,
+                              durationSec: song.durationSec,
+                              requestedBy,
+                              modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                              audioFormatOverride: song.audioFormat || defaultAudioFormat,
+                              replaceExisting: false,
+                              playNext: false,
+                            })
+                          }
+                          title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
+                          className="flex flex-1 flex-col text-left"
+                        >
+                          <div className="relative aspect-video w-full overflow-hidden bg-black">
+                            {song.thumbnailUrl ? (
+                              /* eslint-disable-next-line @next/next/no-img-element */
+                              <img
+                                src={song.thumbnailUrl}
+                                alt={song.title}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-full w-full items-center justify-center text-slate-500">
+                                <Music2 className="h-6 w-6" />
+                              </div>
+                            )}
+                            <span className="absolute left-2 top-2 rounded-full bg-emerald-500/90 px-2 py-0.5 text-[10px] font-bold text-slate-950">
+                              {song.audioFormat.toUpperCase()} พร้อมร้อง
+                            </span>
+                            {song.durationSec > 0 && (
+                              <span className="absolute bottom-1.5 right-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono-tech text-[10px] text-white">
+                                {formatClock(song.durationSec)}
+                              </span>
+                            )}
+                            {isAdded && (
+                              <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-xs font-bold text-emerald-300">
+                                <Check className="mr-1 h-3.5 w-3.5" />
+                                เข้าคิวแล้ว
+                              </span>
+                            )}
+                          </div>
+                          <div className="p-2.5 pb-1.5">
+                            <p className="truncate text-xs font-bold text-white group-hover:text-emerald-300">
+                              {song.title}
+                            </p>
+                            <p className="truncate text-[11px] text-slate-400">{song.artist}</p>
+                          </div>
+                        </button>
+                        <div className="px-2.5 pb-2.5">
+                          <button
+                            type="button"
+                            disabled={isAdding || isJumping}
+                            onClick={() =>
+                              void handleQueue(jumpKey, {
+                                sourceInput: sourceUrl,
+                                title: song.title,
+                                artist: song.artist,
+                                durationSec: song.durationSec,
+                                requestedBy,
+                                modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                                audioFormatOverride: song.audioFormat || defaultAudioFormat,
+                                replaceExisting: false,
+                                playNext: true,
+                              })
+                            }
+                            className={`inline-flex w-full items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                              isJumped
+                                ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
+                                : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
+                            }`}
+                          >
+                            {isJumping ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : isJumped ? (
+                              <Check className="h-3 w-3" />
+                            ) : (
+                              <CornerDownRight className="h-3 w-3" />
+                            )}
+                            {isJumped ? 'ลัดคิวแล้ว' : 'ลัดคิว'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {libraryHasMore && (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    disabled={loadingLibrary}
+                    onClick={() => void loadLibrary(librarySongs.length, true)}
+                    className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/8 px-4 py-1.5 text-xs font-semibold text-white hover:bg-white/15"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                    โหลดคลังเพิ่ม
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Direct YouTube URL Probe */}
+          {trimmed && youtubeProbe && (
+            <div className="flex items-center gap-3 rounded-xl border border-[#ff5a1f]/40 bg-[#ff5a1f]/10 p-3">
+              <div className="h-12 w-20 shrink-0 overflow-hidden rounded-lg bg-black">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={youtubeProbe.thumbnailUrl}
+                  alt={youtubeProbe.title}
+                  className="h-full w-full object-cover"
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-bold text-white">{youtubeProbe.title}</p>
+                <p className="truncate text-xs text-slate-300">
+                  {youtubeProbe.artist || youtubeProbe.channel}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={addingKey === 'fs_probe'}
+                onClick={() =>
+                  void handleQueue('fs_probe', {
+                    sourceInput: youtubeProbe.sourceUrl,
+                    title: youtubeProbe.title,
+                    artist: youtubeProbe.artist,
+                    durationSec: youtubeProbe.durationSec,
+                    requestedBy,
+                    modeOverride: youtubeProbe.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                    audioFormatOverride: defaultAudioFormat,
+                    replaceExisting: defaultReplaceExisting,
+                    playNext: false,
+                  })
+                }
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#ff5a1f] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#ff6d38]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                เพิ่มลิงก์นี้
+              </button>
+            </div>
+          )}
+
+          {/* Cached matches + YouTube search results */}
+          {trimmed && (
+            <div className="space-y-4">
+              {cachedResults.length > 0 && (
+                <div className="space-y-2">
+                  <span className="text-xs font-bold text-emerald-300">
+                    เจอในคลังพร้อมร้อง ({cachedResults.length})
+                  </span>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {cachedResults.map((song) => {
+                      const key = `fs_c_${song.id}`;
+                      const jumpKey = `${key}_next`;
+                      const isAdding = addingKey === key;
+                      const isJumping = addingKey === jumpKey;
+                      const isAdded = Boolean(addedKeys[key]);
+                      const isJumped = Boolean(addedKeys[jumpKey]);
+                      const sourceUrl = song.youtubeId
+                        ? `https://www.youtube.com/watch?v=${song.youtubeId}`
+                        : song.canonicalKey;
+
+                      return (
+                        <div
+                          key={song.id}
+                          className="flex items-center gap-2.5 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.07] p-2"
+                        >
+                          <button
+                            type="button"
+                            disabled={isAdding || isJumping}
+                            onClick={() =>
+                              void handleQueue(key, {
+                                sourceInput: sourceUrl,
+                                title: song.title,
+                                artist: song.artist,
+                                durationSec: song.durationSec,
+                                requestedBy,
+                                modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                                audioFormatOverride: song.audioFormat || defaultAudioFormat,
+                                replaceExisting: false,
+                                playNext: false,
+                              })
+                            }
+                            className="group flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                          >
+                            <div className="h-11 w-18 shrink-0 overflow-hidden rounded bg-black">
+                              {song.thumbnailUrl && (
+                                /* eslint-disable-next-line @next/next/no-img-element */
+                                <img
+                                  src={song.thumbnailUrl}
+                                  alt={song.title}
+                                  className="h-full w-full object-cover"
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-bold text-white group-hover:text-emerald-300">
+                                {song.title} {isAdded ? '✓' : ''}
+                              </p>
+                              <p className="truncate text-[11px] text-slate-300">{song.artist}</p>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isAdding || isJumping}
+                            onClick={() =>
+                              void handleQueue(jumpKey, {
+                                sourceInput: sourceUrl,
+                                title: song.title,
+                                artist: song.artist,
+                                durationSec: song.durationSec,
+                                requestedBy,
+                                modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                                audioFormatOverride: song.audioFormat || defaultAudioFormat,
+                                replaceExisting: false,
+                                playNext: true,
+                              })
+                            }
+                            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold ${
+                              isJumped
+                                ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-100'
+                                : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
+                            }`}
+                          >
+                            {isJumped ? <Check className="h-3 w-3" /> : <CornerDownRight className="h-3 w-3" />}
+                            {isJumped ? 'ลัดคิวแล้ว' : 'ลัดคิว'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-300">
+                  <Youtube className="h-4 w-4 text-rose-400" />
+                  ผลลัพธ์ YouTube ({youtubeResults.length})
+                </div>
+
+                {searching && youtubeResults.length === 0 ? (
+                  <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#ff5a1f]" />
+                    กำลังค้นหา “{trimmed}”...
+                  </div>
+                ) : youtubeResults.length === 0 && !youtubeProbe ? (
+                  <p className="py-8 text-center text-xs text-slate-400">
+                    ไม่พบคลิป YouTube ที่ตรงกับ &ldquo;{trimmed}&rdquo;
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
+                    {youtubeResults.map((yt) => {
+                      const key = `fs_yt_${yt.youtubeId}`;
+                      const jumpKey = `${key}_next`;
+                      const isAdding = addingKey === key;
+                      const isJumping = addingKey === jumpKey;
+                      const isAdded = Boolean(addedKeys[key]);
+                      const isJumped = Boolean(addedKeys[jumpKey]);
+                      const isReadyCached = yt.cachedSong?.status === 'ready';
+
+                      return (
+                        <div
+                          key={yt.youtubeId}
+                          className="group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]"
+                        >
+                          <button
+                            type="button"
+                            disabled={isAdding || isJumping}
+                            onClick={() =>
+                              void handleQueue(key, {
+                                sourceInput: yt.sourceUrl,
+                                title: yt.title,
+                                artist: yt.artist,
+                                durationSec: yt.durationSec,
+                                requestedBy,
+                                modeOverride: yt.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                                audioFormatOverride: defaultAudioFormat,
+                                replaceExisting: defaultReplaceExisting,
+                                playNext: false,
+                              })
+                            }
+                            title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
+                            className="flex flex-1 flex-col text-left"
+                          >
+                            <div className="relative aspect-video w-full overflow-hidden bg-black">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={yt.thumbnailUrl}
+                                alt={yt.title}
+                                className="h-full w-full object-cover"
+                              />
+                              {isReadyCached && (
+                                <span className="absolute left-2 top-2 rounded-full bg-emerald-500/90 px-2 py-0.5 text-[10px] font-bold text-slate-950">
+                                  พร้อมร้องทันที
+                                </span>
+                              )}
+                              {yt.durationText && (
+                                <span className="absolute bottom-1.5 right-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono-tech text-[10px] text-white">
+                                  {yt.durationText}
+                                </span>
+                              )}
+                              {isAdded && (
+                                <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-xs font-bold text-emerald-300">
+                                  <Check className="mr-1 h-3.5 w-3.5" />
+                                  เข้าคิวแล้ว
+                                </span>
+                              )}
+                            </div>
+                            <div className="p-2.5 pb-1.5">
+                              <p className="line-clamp-2 text-xs font-bold leading-snug text-white group-hover:text-[#ff8c52]">
+                                {yt.title}
+                              </p>
+                              <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                                {yt.artist || yt.channel}
+                              </p>
+                            </div>
+                          </button>
+                          <div className="px-2.5 pb-2.5">
+                            <button
+                              type="button"
+                              disabled={isAdding || isJumping}
+                              onClick={() =>
+                                void handleQueue(jumpKey, {
+                                  sourceInput: yt.sourceUrl,
+                                  title: yt.title,
+                                  artist: yt.artist,
+                                  durationSec: yt.durationSec,
+                                  requestedBy,
+                                  modeOverride: yt.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                                  audioFormatOverride: defaultAudioFormat,
+                                  replaceExisting: defaultReplaceExisting,
+                                  playNext: true,
+                                })
+                              }
+                              className={`inline-flex w-full items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                                isJumped
+                                  ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
+                                  : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
+                              }`}
+                            >
+                              {isJumping ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : isJumped ? (
+                                <Check className="h-3 w-3" />
+                              ) : (
+                                <CornerDownRight className="h-3 w-3" />
+                              )}
+                              {isJumped ? 'ลัดคิวแล้ว' : 'ลัดคิว'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {hasMore && (
+                  <div className="flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={() => void runSearch(trimmed, Math.min(24, resultLimit + 8), true)}
+                      className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/8 px-4 py-1.5 text-xs font-semibold text-white hover:bg-white/15"
+                    >
+                      {loadingMore ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                      โหลดคลิปเพิ่ม
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Slim Footer */}
+        <div className="flex items-center justify-between border-t border-white/10 bg-white/[0.02] px-4 py-2 text-[11px] text-slate-400">
+          <span>
+            ผู้ขอ: <strong className="text-slate-200">{requestedBy}</strong> • ฟอร์แมต:{' '}
+            <strong className="uppercase text-slate-200">{defaultAudioFormat}</strong>
+          </span>
+          <span className="hidden sm:inline">
+            เพลงยังเล่นต่อในเต็มจอไม่สะดุด • คลิกพื้นที่ว่างเพื่อปิด
+          </span>
+        </div>
+      </div>
+    </div>
   );
 }

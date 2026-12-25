@@ -62,6 +62,7 @@ class WorkerConfig:
     demucs_model: str
     demucs_segment: int
     whisper_model: str
+    concert_whisper_model: str
     whisper_compute_type: str
     unload_between_stages: bool
     enable_lane2_idle: bool
@@ -88,12 +89,14 @@ def load_config() -> WorkerConfig:
     if vram_profile == "12gb":
         default_segment = 7
         whisper_model = os.getenv("WHISPER_MODEL", "medium")
+        concert_whisper_model = os.getenv("CONCERT_WHISPER_MODEL", "large-v3-turbo")
         whisper_compute = os.getenv("WHISPER_COMPUTE_TYPE", "float16")
         unload_between = False
     else:
         # Optimized for NVIDIA GTX 1060 6GB (Pascal sm_61): avoids CUDA OOM (htdemucs max segment is 7.8s)
         default_segment = 7
         whisper_model = os.getenv("WHISPER_MODEL", "small")
+        concert_whisper_model = os.getenv("CONCERT_WHISPER_MODEL", "large-v3-turbo")
         whisper_compute = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
         unload_between = True
 
@@ -126,6 +129,7 @@ def load_config() -> WorkerConfig:
         demucs_model=demucs_model,
         demucs_segment=segment,
         whisper_model=whisper_model,
+        concert_whisper_model=concert_whisper_model,
         whisper_compute_type=whisper_compute,
         unload_between_stages=unload_between,
         enable_lane2_idle=os.getenv("ENABLE_LANE2_IDLE", "true").strip().lower() == "true",

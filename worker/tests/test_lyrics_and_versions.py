@@ -84,6 +84,44 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
         self.assertAlmostEqual(aligned[2]["start"], 75.0, delta=0.5)
         self.assertAlmostEqual(aligned[3]["start"], 81.5, delta=0.5)
 
+    def test_rearranged_live_version_handles_repeated_chorus_without_skipping(self) -> None:
+        # Simulates acoustic/live rearrangement (e.g. ข้างกัน Piano & i Live) where Chorus repeats
+        # and Bridge appears cleanly between Chorus 2 and Chorus 3.
+        lrclib_lines = [
+            {"start": 10.0, "end": 16.0, "text": "เธออยู่ตรงนั้น ยืนอยู่ข้างฉัน", "words": []},
+            {"start": 16.5, "end": 23.0, "text": "ฉันไม่เคยแม้แต่ฝัน ว่าจะได้พบเธอท่ามกลาง", "words": []},
+            {"start": 23.5, "end": 30.0, "text": "คนทั้งเมืองอีกเป็นล้าน โดยไม่ต้องตามหาใคร", "words": []},
+            {"start": 50.0, "end": 56.0, "text": "หากว่ามีสิ่งใด มาทำให้เราไม่เข้าใจ", "words": []},
+        ]
+        whisper_words = [
+            # Chorus #1 (14s - 31s)
+            {"start": 14.0, "end": 19.0, "text": "เธออยู่ตรงนั้นยืนอยู่ข้างฉัน"},
+            {"start": 20.0, "end": 25.0, "text": "ฉันไม่เคยแม้แต่ฝันว่าจะได้พบเธอท่ามกลาง"},
+            {"start": 26.0, "end": 31.0, "text": "คนทั้งเมืองอีกเป็นล้านโดยไม่ต้องตามหาใคร"},
+            # Chorus #2 (104s - 122s, slightly imperfect Thai ASR on line 2!)
+            {"start": 104.0, "end": 109.0, "text": "เธออยู่ตรงนั้นยืนอยู่ข้างฉัน"},
+            {"start": 110.0, "end": 115.0, "text": "ฉันไม่เคยแม้แต่ฝันว่าจะได้พบเธอ"},
+            {"start": 116.0, "end": 122.0, "text": "คนทั้งเมืองอีกเป็นล้านโดยไม่ต้องตามหาใคร"},
+            # Bridge (145s - 152s)
+            {"start": 145.0, "end": 152.0, "text": "หากว่ามีสิ่งใดมาทำให้เราไม่เข้าใจ"},
+            # Chorus #3 (192s - 208s)
+            {"start": 192.0, "end": 197.0, "text": "เธออยู่ตรงนั้นยืนอยู่ข้างฉัน"},
+            {"start": 198.0, "end": 203.0, "text": "ฉันไม่เคยแม้แต่ฝันว่าจะได้พบเธอท่ามกลาง"},
+            {"start": 204.0, "end": 209.0, "text": "คนทั้งเมืองอีกเป็นล้านโดยไม่ต้องตามหาใคร"},
+        ]
+
+        aligned, ratio = _align_lrclib_to_whisper_stream(lrclib_lines, whisper_words, max_dur=240.0)
+        self.assertGreaterEqual(ratio, 0.95)
+        # All 10 sung lines across Chorus 1 + Chorus 2 + Bridge + Chorus 3 must be preserved!
+        self.assertEqual(len(aligned), 10)
+        # Chorus #2 line 2 MUST stay at ~110s (NEVER jump 88s ahead to 198s!)
+        self.assertAlmostEqual(aligned[4]["start"], 110.0, delta=0.5)
+        # Bridge MUST lock at ~145s (NEVER crushed into outro!)
+        self.assertAlmostEqual(aligned[6]["start"], 145.0, delta=0.5)
+        # No stuck 33-second lines!
+        for ln in aligned:
+            self.assertLessEqual(ln["end"] - ln["start"], 10.5)
+
     def test_multi_version_cover_numbering(self) -> None:
         # Empty -> v1
         v1, cid1 = _compute_next_voice_cover_version({}, "voice_4d3bd5")

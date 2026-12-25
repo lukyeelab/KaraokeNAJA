@@ -22,6 +22,8 @@ interface QueuePanelProps {
   wishlistCount: number;
   wishlist: QueueItem[];
   cachedKeys: Set<string>;
+  prefetchingKey?: string | null;
+  preloadedReadyKey?: string | null;
   roomAudioFormat: AudioFormat;
   lyrics: SyncedLine[];
   currentTimeSec: number;
@@ -46,9 +48,20 @@ function formatClock(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-function statusMeta(item: QueueItem, inIndexedDb: boolean) {
+function statusMeta(
+  item: QueueItem,
+  inIndexedDb: boolean,
+  isPrefetching: boolean,
+  isPreloadedRam: boolean
+) {
   if (item.mode === 'karaoke_direct') {
     return { text: 'Direct', dot: 'bg-emerald-400', cls: 'text-emerald-300' };
+  }
+  if (isPreloadedRam) {
+    return { text: 'พร้อมเล่นไร้สะดุด ⚡', dot: 'bg-cyan-400', cls: 'text-cyan-300' };
+  }
+  if (isPrefetching) {
+    return { text: 'กำลังโหลด FLAC รอ...', dot: 'bg-sky-400 animate-pulse', cls: 'text-sky-300' };
   }
   if (inIndexedDb) {
     return { text: 'พร้อมร้อง (แคช)', dot: 'bg-cyan-400', cls: 'text-cyan-300' };
@@ -77,6 +90,8 @@ export function QueuePanel({
   wishlistCount,
   wishlist,
   cachedKeys,
+  prefetchingKey = null,
+  preloadedReadyKey = null,
   roomAudioFormat,
   lyrics,
   currentTimeSec,
@@ -226,7 +241,9 @@ export function QueuePanel({
           ) : (
             queued.map((item, idx) => {
               const inIdb = cachedKeys.has(item.song.canonicalKey);
-              const status = statusMeta(item, inIdb);
+              const isPrefetching = prefetchingKey === item.song.canonicalKey;
+              const isPreloadedRam = preloadedReadyKey === item.song.canonicalKey;
+              const status = statusMeta(item, inIdb, isPrefetching, isPreloadedRam);
               const dur = formatClock(item.song.durationSec);
               const formatDiffers =
                 item.mode === 'stem_ai' &&
@@ -265,13 +282,20 @@ export function QueuePanel({
 
                   {/* Crisp Readable Title + Artist/Status */}
                   <div className="min-w-0 flex-1">
-                    <button
-                      type="button"
-                      onClick={() => onPlayItem(item.id)}
-                      className="block w-full truncate text-left text-sm font-medium text-white hover:text-[#ff8c3a]"
-                    >
-                      {item.song.title}
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onPlayItem(item.id)}
+                        className="min-w-0 truncate text-left text-sm font-medium text-white hover:text-[#ff8c3a]"
+                      >
+                        {item.song.title}
+                      </button>
+                      {item.isPriorityJump && (
+                        <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                          ลัดคิว
+                        </span>
+                      )}
+                    </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
                       <span className="truncate max-w-[140px]">
                         {item.song.artist || item.requestedBy}

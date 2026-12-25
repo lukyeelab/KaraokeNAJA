@@ -8,13 +8,21 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Music2, Play } from 'lucide-react';
+import { Maximize2, Music2, Play } from 'lucide-react';
 import { findActiveLyric } from '@/lib/lrc-parser';
+import {
+  hasThaiScript,
+  shouldInsertSpaceBetween,
+  splitBalancedLyricLines,
+  splitBalancedWordRows,
+} from '@/lib/lyric-line-wrap';
 import type { LyricsAlignmentMode, QueueItem, QueueMode, SyncedLine } from '@/lib/types';
 import {
   FullscreenMixerDrawer,
+  FullscreenSearchOverlay,
   FullscreenUpNextShelf,
   type FullscreenMixerControlProps,
+  type FullscreenSearchControlProps,
 } from './FullscreenOverlays';
 import { PlayerControlBar } from './PlayerControlBar';
 
@@ -24,6 +32,7 @@ export interface StagePlayerHandle {
   ytSeek: (sec: number) => void;
   ytGetCurrentTime: () => number;
   ytSetVolume: (vol: number) => void;
+  ytFadeOutAndMute: (durationMs?: number) => void;
   toggleFullscreen: () => void;
 }
 
@@ -72,6 +81,9 @@ interface StagePlayerProps {
   onExitAndOpenVoiceStudio?: () => void;
   onExitAndOpenQr?: () => void;
   mixerProps?: FullscreenMixerControlProps;
+  fullscreenSearchProps?: FullscreenSearchControlProps;
+  miniMode?: boolean;
+  onRestoreFromMini?: () => void;
 }
 
 declare global {
@@ -174,6 +186,9 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     onExitAndOpenVoiceStudio,
     onExitAndOpenQr,
     mixerProps,
+    fullscreenSearchProps,
+    miniMode = false,
+    onRestoreFromMini,
   },
   ref
 ) {
@@ -192,6 +207,8 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   const masterVolumeRef = useRef(masterVolume);
   const prevNonZeroVolRef = useRef(90);
   const lastDriftSeekAtRef = useRef(0);
+  const handoffGraceUntilRef = useRef(0);
+  const ytFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fsControlsVisible, setFsControlsVisible] = useState(true);
@@ -199,11 +216,13 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   const [fsUpNextPinned, setFsUpNextPinned] = useState(false);
   const [fsUpNextDismissedForPause, setFsUpNextDismissedForPause] = useState(false);
   const [fsMixerOpen, setFsMixerOpen] = useState(false);
+  const [fsSearchOpen, setFsSearchOpen] = useState(false);
   const [fsSyncPopoverOpen, setFsSyncPopoverOpen] = useState(false);
 
   const isFullscreenRef = useRef(isFullscreen);
   const fsUpNextOpenRef = useRef(fsUpNextOpen);
   const fsMixerOpenRef = useRef(fsMixerOpen);
+  const fsSearchOpenRef = useRef(fsSearchOpen);
   const fsSyncPopoverOpenRef = useRef(fsSyncPopoverOpen);
   const fsHoveringUiRef = useRef(false);
   const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -220,6 +239,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   isFullscreenRef.current = isFullscreen;
   fsUpNextOpenRef.current = fsUpNextOpen;
   fsMixerOpenRef.current = fsMixerOpen;
+  fsSearchOpenRef.current = fsSearchOpen;
   fsSyncPopoverOpenRef.current = fsSyncPopoverOpen;
 
   const scheduleFsAutoHide = useCallback(() => {
@@ -232,6 +252,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       !isPlayingPropRef.current ||
       fsUpNextOpenRef.current ||
       fsMixerOpenRef.current ||
+      fsSearchOpenRef.current ||
       fsSyncPopoverOpenRef.current ||
       fsHoveringUiRef.current
     ) {
@@ -243,6 +264,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         isPlayingPropRef.current &&
         !fsUpNextOpenRef.current &&
         !fsMixerOpenRef.current &&
+        !fsSearchOpenRef.current &&
         !fsSyncPopoverOpenRef.current &&
         !fsHoveringUiRef.current
       ) {
@@ -269,6 +291,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       setFsUpNextPinned(false);
       setFsUpNextDismissedForPause(false);
       setFsMixerOpen(false);
+      setFsSearchOpen(false);
       setFsSyncPopoverOpen(false);
       return;
     }
@@ -302,7 +325,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
 
   useEffect(() => {
     if (!isFullscreen) return;
-    if (fsUpNextOpen || fsMixerOpen || fsSyncPopoverOpen) {
+    if (fsUpNextOpen || fsMixerOpen || fsSearchOpen || fsSyncPopoverOpen) {
       setFsControlsVisible(true);
       if (fsHideTimerRef.current) {
         clearTimeout(fsHideTimerRef.current);
@@ -311,11 +334,12 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     } else {
       scheduleFsAutoHide();
     }
-  }, [isFullscreen, fsUpNextOpen, fsMixerOpen, fsSyncPopoverOpen, scheduleFsAutoHide]);
+  }, [isFullscreen, fsUpNextOpen, fsMixerOpen, fsSearchOpen, fsSyncPopoverOpen, scheduleFsAutoHide]);
 
   useEffect(() => {
     return () => {
       if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+      if (ytFadeTimerRef.current) clearInterval(ytFadeTimerRef.current);
     };
   }, []);
 
@@ -342,8 +366,32 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
 
   const handleToggleFsMixer = useCallback(() => {
     setFsMixerOpen((prev) => !prev);
+    setFsSearchOpen(false);
     wakeFsControls();
   }, [wakeFsControls]);
+
+  const handleToggleFsSearch = useCallback(() => {
+    setFsSearchOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setFsUpNextOpen(false);
+        setFsMixerOpen(false);
+      }
+      return next;
+    });
+    wakeFsControls();
+  }, [wakeFsControls]);
+
+  const handleOpenInFullscreenSearch = useCallback(() => {
+    if (fullscreenSearchProps) {
+      setFsUpNextOpen(false);
+      setFsMixerOpen(false);
+      setFsSearchOpen(true);
+      wakeFsControls();
+      return;
+    }
+    onExitAndOpenAddSong?.();
+  }, [fullscreenSearchProps, onExitAndOpenAddSong, wakeFsControls]);
 
   // YouTube-style Keyboard Shortcuts in Fullscreen
   useEffect(() => {
@@ -381,6 +429,9 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         handleToggleFsUpNext();
       } else if (e.key === 'x' || e.key === 'X') {
         handleToggleFsMixer();
+      } else if ((e.key === 's' || e.key === 'S' || e.key === '/') && fullscreenSearchProps) {
+        e.preventDefault();
+        handleToggleFsSearch();
       } else if (e.key === 'm' || e.key === 'M') {
         const nextVol = masterVolumeRef.current > 0 ? 0 : prevNonZeroVolRef.current || 90;
         onMasterVolumeChange(nextVol);
@@ -397,6 +448,8 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     onMasterVolumeChange,
     handleToggleFsUpNext,
     handleToggleFsMixer,
+    handleToggleFsSearch,
+    fullscreenSearchProps,
     wakeFsControls,
   ]);
 
@@ -471,6 +524,50 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             // ignore
           }
         }
+      },
+      ytFadeOutAndMute: (durationMs = 160) => {
+        if (ytFadeTimerRef.current) {
+          clearInterval(ytFadeTimerRef.current);
+          ytFadeTimerRef.current = null;
+        }
+        handoffGraceUntilRef.current = Date.now() + 900;
+        const player = ytPlayerRef.current;
+        if (!player || !ytReadyRef.current) return;
+        const startVol = Math.max(0, Math.min(100, Math.round(masterVolumeRef.current || 90)));
+        if (durationMs <= 20 || startVol <= 0) {
+          try {
+            player.mute();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        const steps = 5;
+        const stepMs = Math.max(16, Math.round(durationMs / steps));
+        let step = 0;
+        ytFadeTimerRef.current = setInterval(() => {
+          step += 1;
+          const p = ytPlayerRef.current;
+          if (!p || !ytReadyRef.current) {
+            if (ytFadeTimerRef.current) clearInterval(ytFadeTimerRef.current);
+            ytFadeTimerRef.current = null;
+            return;
+          }
+          try {
+            if (step >= steps) {
+              p.mute();
+              p.setVolume?.(startVol);
+              if (ytFadeTimerRef.current) clearInterval(ytFadeTimerRef.current);
+              ytFadeTimerRef.current = null;
+            } else {
+              const nextVol = Math.max(0, Math.round(startVol * (1 - step / steps)));
+              p.setVolume?.(nextVol);
+            }
+          } catch {
+            if (ytFadeTimerRef.current) clearInterval(ytFadeTimerRef.current);
+            ytFadeTimerRef.current = null;
+          }
+        }, stepMs);
       },
       toggleFullscreen: () => {
         void toggleFullscreen();
@@ -678,7 +775,10 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     if (!player || !ytReadyRef.current || !youtubeId) return;
 
     if (hasAudioLoaded && mode === 'stem_ai') {
-      player.mute();
+      const inHandoffGrace = Date.now() < handoffGraceUntilRef.current;
+      if (!inHandoffGrace) {
+        player.mute();
+      }
       try {
         player.setPlaybackRate(tempoRate);
       } catch {
@@ -687,7 +787,8 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       if (isPlaying) {
         player.playVideo();
         const ytTime = player.getCurrentTime?.() ?? 0;
-        if (Math.abs(ytTime - currentTimeSecRef.current) > 0.5) {
+        const driftLimit = inHandoffGrace ? 1.1 : 0.55;
+        if (Math.abs(ytTime - currentTimeSecRef.current) > driftLimit) {
           lastDriftSeekAtRef.current = Date.now();
           player.seekTo(currentTimeSecRef.current, true);
         }
@@ -733,7 +834,18 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
 
   const activeLyric = findActiveLyric(lyrics, currentTimeSec, syncOffsetMs);
   const canControlPlayback = hasAudioLoaded || Boolean(youtubeId);
-  const shouldRenderLyrics = showLyricsOverlay && mode === 'stem_ai';
+  const isMiniActive = miniMode && !isFullscreen;
+  const shouldRenderLyrics = showLyricsOverlay && mode === 'stem_ai' && !isMiniActive;
+  const maxLyricUnits = isFullscreen ? 38 : 30;
+  const balancedWordRows =
+    shouldRenderLyrics && activeLyric.line && activeLyric.line.words.length > 0
+      ? splitBalancedWordRows(activeLyric.line.words, maxLyricUnits)
+      : [];
+  const balancedTextLines =
+    shouldRenderLyrics && activeLyric.line && activeLyric.line.words.length === 0
+      ? splitBalancedLyricLines(activeLyric.line.text, maxLyricUnits)
+      : [];
+  const activeLineIsThai = activeLyric.line ? hasThaiScript(activeLyric.line.text) : false;
   const fsCursorHidden = isFullscreen && isPlaying && !fsControlsVisible;
   const lyricsBottomClass = !isFullscreen
     ? 'bottom-3'
@@ -752,7 +864,9 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       className={`overflow-hidden bg-black ${
         isFullscreen
           ? `relative h-screen w-screen rounded-none border-0 ${fsCursorHidden ? 'cursor-none' : ''}`
-          : 'rounded-2xl border border-white/10'
+          : isMiniActive
+            ? 'rounded-xl border border-white/20'
+            : 'rounded-2xl border border-white/10'
       }`}
     >
       {/* Pure, Unobstructed 16:9 MV Canvas (Full edge-to-edge cinema in Fullscreen!) */}
@@ -765,24 +879,48 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
           <div className="absolute inset-0">
             <div ref={ytHostRef} className="pointer-events-none h-full w-full" />
 
-            {/* Unified Click-to-Play / Double-Click-to-Fullscreen Surface (100% synced with bottom bar!) */}
+            {/* Unified Click-to-Play / Double-Click-to-Fullscreen Surface (or Click-to-Restore in Mini-Player) */}
             <button
               type="button"
               onClick={() => {
+                if (isMiniActive && onRestoreFromMini) {
+                  onRestoreFromMini();
+                  return;
+                }
                 onPlayPause();
                 if (isFullscreen) wakeFsControls();
               }}
-              onDoubleClick={() => void toggleFullscreen()}
-              disabled={!canControlPlayback}
-              aria-label={isPlaying ? 'หยุดวิดีโอชั่วคราว' : 'เล่นวิดีโอ'}
+              onDoubleClick={() => {
+                if (isMiniActive && onRestoreFromMini) {
+                  onRestoreFromMini();
+                  return;
+                }
+                void toggleFullscreen();
+              }}
+              disabled={!canControlPlayback && !isMiniActive}
+              aria-label={
+                isMiniActive
+                  ? 'กลับไปหน้าเวทีเต็มจอ'
+                  : isPlaying
+                    ? 'หยุดวิดีโอชั่วคราว'
+                    : 'เล่นวิดีโอ'
+              }
               className={`group absolute inset-0 z-10 flex items-center justify-center bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-4px] focus-visible:outline-[#ff5a1f] ${
                 fsCursorHidden ? 'cursor-none' : 'cursor-pointer'
               }`}
             >
-              {!isPlaying && canControlPlayback && (
-                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/65 text-white ring-1 ring-white/25 backdrop-blur-sm transition group-hover:scale-105 group-hover:bg-[#ff5a1f]">
-                  <Play className="ml-1 h-8 w-8 fill-current" />
+              {isMiniActive ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1.5 text-xs font-bold text-white opacity-0 ring-1 ring-white/25 backdrop-blur-sm transition group-hover:opacity-100">
+                  <Maximize2 className="h-3.5 w-3.5 text-[#ff7a2f]" />
+                  กลับหน้าเวที
                 </span>
+              ) : (
+                !isPlaying &&
+                canControlPlayback && (
+                  <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/65 text-white ring-1 ring-white/25 backdrop-blur-sm transition group-hover:scale-105 group-hover:bg-[#ff5a1f]">
+                    <Play className="ml-1 h-8 w-8 fill-current" />
+                  </span>
+                )
               )}
             </button>
 
@@ -804,6 +942,26 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
                 ? artist || 'กำลังใช้เสียง 4 แทร็กแบบ Real-time'
                 : 'ค้นหาเพลงจากแถบด้านบน หรือกด "+ เพิ่มเพลง" ที่คิวทางขวาเพื่อเริ่มร้องได้เลย'}
             </p>
+            {isMiniActive && onRestoreFromMini && (
+              <button
+                type="button"
+                onClick={onRestoreFromMini}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#ff5a1f] px-3 py-1 text-xs font-bold text-white"
+              >
+                <Maximize2 className="h-3 w-3" />
+                กลับหน้าเวที
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Mini-Player Compact Top Bar (when searching with MV running in corner) */}
+        {isMiniActive && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-t from-black/90 via-black/45 to-transparent px-2.5 pb-2 pt-6">
+            <p className="truncate text-[11px] font-semibold text-white">{title || 'กำลังเล่น'}</p>
+            <span className="shrink-0 rounded bg-[#ff5a1f]/90 px-1.5 py-0.5 text-[10px] font-bold text-white">
+              กำลังเล่น
+            </span>
           </div>
         )}
 
@@ -823,6 +981,8 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             <div className="hidden shrink-0 items-center gap-2 rounded-full border border-white/12 bg-black/50 px-3 py-1 font-mono-tech text-[11px] text-slate-300 backdrop-blur-sm md:flex">
               <span>Space เล่น/หยุด</span>
               <span>•</span>
+              <span>S ค้นหา</span>
+              <span>•</span>
               <span>Q คิวถัดไป</span>
               <span>•</span>
               <span>X มิกเซอร์</span>
@@ -833,13 +993,13 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         )}
 
         {/* Transient Status Toast (only appears briefly on actions) */}
-        {statusBanner && (
+        {statusBanner && !isMiniActive && (
           <div className="pointer-events-none absolute left-1/2 top-4 z-20 -translate-x-1/2 rounded-full border border-white/15 bg-[#12141c]/90 px-4 py-1.5 text-xs font-medium text-slate-100 shadow-lg backdrop-blur-md">
             {statusBanner}
           </div>
         )}
 
-        {/* Synced Karaoke Lyrics Overlay (Controlled 1-to-1 by the CC button!) */}
+        {/* Synced Karaoke Lyrics Overlay (Balanced Thai + English line wrapping & sequential wipe!) */}
         {shouldRenderLyrics && (
           <div
             className={`pointer-events-none absolute inset-x-0 z-20 flex flex-col items-center justify-end px-4 pb-1 text-center transition-all duration-300 ${lyricsBottomClass}`}
@@ -861,49 +1021,72 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
                 )}
               </div>
             ) : activeLyric.line ? (
-              <div className="max-w-4xl space-y-1.5 rounded-xl bg-black/55 px-5 py-2.5 backdrop-blur-[2px]">
+              <div className="max-w-[92%] space-y-1.5 rounded-xl bg-black/60 px-5 py-2.5 backdrop-blur-[2px]">
                 <p
-                  className={`font-display font-bold leading-snug tracking-wide drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)] ${
+                  lang={activeLineIsThai ? 'th' : 'en'}
+                  style={{ textWrap: 'balance' }}
+                  className={`font-display font-bold leading-snug tracking-normal drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)] ${
                     isFullscreen
-                      ? 'text-3xl sm:text-5xl md:text-6xl'
-                      : 'text-xl sm:text-3xl md:text-4xl'
+                      ? 'text-[clamp(1.85rem,3.6vw,3.5rem)]'
+                      : 'text-[clamp(1.2rem,2.3vw,2.05rem)]'
                   }`}
                 >
-                  {activeLyric.line.words.length > 0 ? (
-                    activeLyric.line.words.map((w, idx) => {
-                      const sung = idx <= activeLyric.activeWordIndex;
-                      const current = idx === activeLyric.activeWordIndex;
-                      return (
-                        <span
-                          key={`${w.start}-${idx}`}
-                          className={`mx-1 inline-block transition-colors duration-150 ${
-                            current
-                              ? 'text-[#ff8c3a]'
-                              : sung
-                                ? 'text-amber-200'
-                                : 'text-white/90'
-                          }`}
-                        >
-                          {w.text}
+                  {balancedWordRows.length > 0
+                    ? balancedWordRows.map((row, rowIdx) => (
+                        <span key={`row-${rowIdx}`} className="block">
+                          {row.words.map(({ word, originalIndex }, tokenIdx) => {
+                            const sung = originalIndex <= activeLyric.activeWordIndex;
+                            const current = originalIndex === activeLyric.activeWordIndex;
+                            const prevText =
+                              tokenIdx > 0 ? row.words[tokenIdx - 1].word.text : '';
+                            const addGap =
+                              tokenIdx > 0 && shouldInsertSpaceBetween(prevText, word.text);
+                            return (
+                              <span
+                                key={`${word.start}-${originalIndex}`}
+                                className={`inline transition-colors duration-150 ${
+                                  addGap ? 'ml-[0.26em]' : ''
+                                } ${
+                                  current
+                                    ? 'text-[#ff8c3a]'
+                                    : sung
+                                      ? 'text-amber-200'
+                                      : 'text-white/92'
+                                }`}
+                              >
+                                {word.text}
+                              </span>
+                            );
+                          })}
                         </span>
-                      );
-                    })
-                  ) : (
-                    <span
-                      className="bg-clip-text text-transparent"
-                      style={{
-                        backgroundImage: `linear-gradient(90deg, #ff8c3a ${Math.round(
-                          activeLyric.lineProgress * 100
-                        )}%, rgba(255,255,255,0.94) ${Math.round(activeLyric.lineProgress * 100)}%)`,
-                      }}
-                    >
-                      {activeLyric.line.text}
-                    </span>
-                  )}
+                      ))
+                    : balancedTextLines.map((row, rowIdx) => {
+                        const span = Math.max(0.001, row.endRatio - row.startRatio);
+                        const pct = Math.max(
+                          0,
+                          Math.min(100, ((activeLyric.lineProgress - row.startRatio) / span) * 100)
+                        );
+                        return (
+                          <span key={`line-${rowIdx}`} className="block">
+                            <span
+                              className="bg-clip-text text-transparent"
+                              style={{
+                                backgroundImage: `linear-gradient(90deg, #ff8c3a ${pct.toFixed(
+                                  1
+                                )}%, rgba(255,255,255,0.94) ${pct.toFixed(1)}%)`,
+                              }}
+                            >
+                              {row.text}
+                            </span>
+                          </span>
+                        );
+                      })}
                 </p>
 
                 {activeLyric.nextLine && (
                   <p
+                    lang={hasThaiScript(activeLyric.nextLine.text) ? 'th' : 'en'}
+                    style={{ textWrap: 'balance' }}
                     className={`font-medium text-slate-200/90 drop-shadow ${
                       isFullscreen ? 'text-lg sm:text-2xl' : 'text-xs sm:text-base'
                     }`}
@@ -978,7 +1161,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             setFsUpNextPinned(false);
           }}
           onHide={handleHideFsUpNext}
-          onAddSong={onExitAndOpenAddSong}
+          onAddSong={handleOpenInFullscreenSearch}
           onPointerEnter={() => {
             fsHoveringUiRef.current = true;
             wakeFsControls();
@@ -997,11 +1180,30 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
           tempoRate={tempoRate}
           engineLoaded={hasAudioLoaded}
           disabled={mode === 'karaoke_direct'}
-          onOpenAddSong={onExitAndOpenAddSong}
+          onOpenAddSong={handleOpenInFullscreenSearch}
           onOpenVoiceStudio={onExitAndOpenVoiceStudio}
           onOpenQr={onExitAndOpenQr}
           onClose={() => {
             setFsMixerOpen(false);
+            wakeFsControls();
+          }}
+          onPointerEnter={() => {
+            fsHoveringUiRef.current = true;
+            wakeFsControls();
+          }}
+          onPointerLeave={() => {
+            fsHoveringUiRef.current = false;
+            scheduleFsAutoHide();
+          }}
+        />
+      )}
+
+      {/* In-Fullscreen YouTube Music Search Overlay (NEVER exits Fullscreen!) */}
+      {isFullscreen && fsSearchOpen && fullscreenSearchProps && (
+        <FullscreenSearchOverlay
+          {...fullscreenSearchProps}
+          onClose={() => {
+            setFsSearchOpen(false);
             wakeFsControls();
           }}
           onPointerEnter={() => {
@@ -1020,6 +1222,8 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         <PlayerControlBar
           embeddedInFullscreen
           hiddenInFullscreen={!fsControlsVisible}
+          searchOpen={fsSearchOpen}
+          onToggleSearch={fullscreenSearchProps ? handleToggleFsSearch : undefined}
           upNextCount={upcomingQueue.length}
           upNextOpen={fsUpNextOpen}
           onToggleUpNext={handleToggleFsUpNext}

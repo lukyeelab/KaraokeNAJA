@@ -5,7 +5,7 @@ import { useParams } from 'next/navigation';
 import {
   CheckCircle2,
   ChevronDown,
-  ChevronUpCircle,
+  CornerDownRight,
   Edit3,
   ListMusic,
   Loader2,
@@ -38,9 +38,10 @@ export default function GuestJoinPage() {
   const [playing, setPlaying] = useState<QueueItem | null>(null);
   const [queued, setQueued] = useState<QueueItem[]>([]);
 
-  // IndexedDB Guest Name Profile (asks on first scan, remembers on IndexedDB, allows switching anytime)
+  // IndexedDB Guest Name + DeviceId Profile (enforces 1-person = 1 active priority jump!)
   const [profileReady, setProfileReady] = useState(false);
   const [nickname, setNickname] = useState('');
+  const [deviceId, setDeviceId] = useState('');
   const [draftNickname, setDraftNickname] = useState('');
   const [editingName, setEditingName] = useState(false);
 
@@ -52,7 +53,6 @@ export default function GuestJoinPage() {
   const [title, setTitle] = useState('');
   const [artist, setArtist] = useState('');
   const [mode, setMode] = useState<QueueMode>('stem_ai');
-  const [playNext, setPlayNext] = useState(false);
 
   const [searching, setSearching] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -105,6 +105,7 @@ export default function GuestJoinPage() {
       if (!active) return;
       if (profile?.name) {
         setNickname(profile.name);
+        setDeviceId(profile.deviceId);
         setDraftNickname(profile.name);
         setEditingName(false);
       } else {
@@ -121,8 +122,9 @@ export default function GuestJoinPage() {
     e.preventDefault();
     const cleaned = draftNickname.trim();
     if (!cleaned) return;
-    const saved = await saveGuestProfile(cleaned);
+    const saved = await saveGuestProfile(cleaned, deviceId || undefined);
     setNickname(saved.name);
+    setDeviceId(saved.deviceId);
     setDraftNickname(saved.name);
     setEditingName(false);
   };
@@ -230,6 +232,7 @@ export default function GuestJoinPage() {
     songArtist?: string;
     durationSec?: number;
     songMode: QueueMode;
+    jumpQueue?: boolean;
   }) => {
     setSubmitting(true);
     setFeedback(null);
@@ -244,8 +247,9 @@ export default function GuestJoinPage() {
           artist: payload.songArtist || undefined,
           durationSec: payload.durationSec || undefined,
           requestedBy: nickname.trim() || 'Guest',
+          requestedDeviceId: deviceId || undefined,
           modeOverride: payload.songMode,
-          playNext,
+          playNext: Boolean(payload.jumpQueue),
         }),
       });
       const data = (await res.json()) as { deduplicatedCacheHit?: boolean; error?: string };
@@ -259,11 +263,12 @@ export default function GuestJoinPage() {
       setYoutubeResults([]);
       setCachedMatches([]);
       setHasMore(false);
-      setPlayNext(false);
       setFeedback(
-        data.deduplicatedCacheHit
-          ? 'เพิ่มเข้าคิวแล้ว! (มีไฟล์แคชพร้อมเล่นทันทีพร้อม MV)'
-          : 'เพิ่มเข้าคิวแล้ว! ระบบกำลังเตรียมเพลงในพื้นหลัง'
+        payload.jumpQueue
+          ? 'ลัดคิวให้แล้ว! (รอเพลงนี้เล่นจบจึงจะใช้สิทธิ์ลัดคิวใหม่ได้)'
+          : data.deduplicatedCacheHit
+            ? 'เพิ่มเข้าคิวแล้ว! (มีไฟล์แคชพร้อมเล่นทันทีพร้อม MV)'
+            : 'เพิ่มเข้าคิวแล้ว! ระบบกำลังเตรียมเพลงในพื้นหลัง'
       );
       await loadQueue();
     } catch (err) {
@@ -283,20 +288,45 @@ export default function GuestJoinPage() {
       songArtist: artist.trim() || undefined,
       durationSec: selectedDurationSec || undefined,
       songMode: mode,
+      jumpQueue: false,
     });
   };
 
   const handleGuestMutate = async (action: 'play_next' | 'remove', queueItemId: string) => {
+    setError(null);
+    setFeedback(null);
     const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, queueItemId }),
+      body: JSON.stringify({
+        action,
+        queueItemId,
+        requestedDeviceId: deviceId || undefined,
+        requestedBy: nickname.trim() || 'Guest',
+      }),
     });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (res.ok) {
-      setFeedback(action === 'remove' ? 'ลบออกจากคิวแล้ว' : 'ลัดคิวเรียบร้อย');
+      setFeedback(
+        action === 'remove'
+          ? 'ลบออกจากคิวแล้ว'
+          : 'ลัดคิวเรียบร้อย! (รอเพลงนี้เล่นจบจึงจะลัดคิวใหม่ได้)'
+      );
       await loadQueue();
+    } else if (data.error) {
+      setError(data.error);
     }
   };
+
+  // Detect if this friend already has an active priority-jumped song (queued or playing)
+  const normalizedName = nickname.trim().toLowerCase();
+  const activeMyJumpSong =
+    [playing, ...queued].find((item): item is QueueItem => {
+      if (!item || !item.isPriorityJump) return false;
+      if (deviceId && item.requestedDeviceId && item.requestedDeviceId === deviceId) return true;
+      if (normalizedName && item.requestedBy.trim().toLowerCase() === normalizedName) return true;
+      return false;
+    }) ?? null;
 
   // First-time QR Scan Name Prompt (remembered in IndexedDB; switchable anytime!)
   if (profileReady && editingName) {
@@ -416,12 +446,20 @@ export default function GuestJoinPage() {
           </div>
         </div>
 
+        {activeMyJumpSong && (
+          <div className="rounded-xl border border-amber-400/35 bg-amber-500/12 px-3 py-2 text-xs text-amber-200">
+            คุณใช้สิทธิ์ลัดคิวแล้ว (เพลง &ldquo;{activeMyJumpSong.song.title}&rdquo; •{' '}
+            {activeMyJumpSong.status === 'playing' ? 'กำลังเล่นอยู่' : 'รอคิว'}) —
+            รอให้เพลงนี้เล่นจบก่อนจึงจะกดลัดคิวใหม่ได้ (แต่ยังกดชื่อเพลงเพิ่มเข้าคิวปกติได้ไม่จำกัด)
+          </div>
+        )}
+
         {/* Ready Songs Library Upfront when search box is empty */}
         {sourceInput.trim().length < 2 && readyLibrary.length > 0 && (
           <div className="space-y-2.5 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-3">
             <p className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-200">
               <CheckCircle2 className="h-4 w-4 text-emerald-300" />
-              เพลงที่แยก 4 แทร็กพร้อมร้องทันที ({readyTotal} เพลง):
+              เพลงพร้อมร้องทันที ({readyTotal}) • กดชื่อเพลงเพื่อเพิ่มคิว
             </p>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {readyLibrary.map((s) => (
@@ -429,22 +467,6 @@ export default function GuestJoinPage() {
                   key={s.id}
                   className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#131722] p-2"
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    {s.thumbnailUrl && (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img
-                        src={s.thumbnailUrl}
-                        alt={s.title}
-                        className="h-11 w-16 shrink-0 rounded-lg object-cover"
-                      />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-bold text-white">{s.title}</p>
-                      <p className="truncate text-xs text-slate-400">
-                        {s.artist || 'ไม่ระบุศิลปิน'} • {s.audioFormat.toUpperCase()}
-                      </p>
-                    </div>
-                  </div>
                   <button
                     type="button"
                     disabled={submitting}
@@ -457,11 +479,52 @@ export default function GuestJoinPage() {
                         songArtist: s.artist,
                         durationSec: s.durationSec,
                         songMode: s.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                        jumpQueue: false,
                       })
                     }
-                    className="shrink-0 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                    className="group flex min-w-0 flex-1 items-center gap-2 text-left disabled:opacity-50"
                   >
-                    + เพิ่มเลย
+                    {s.thumbnailUrl && (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img
+                        src={s.thumbnailUrl}
+                        alt={s.title}
+                        className="h-11 w-16 shrink-0 rounded-lg object-cover"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-bold text-white group-hover:text-emerald-300">
+                        {s.title}
+                      </p>
+                      <p className="truncate text-xs text-slate-400">
+                        {s.artist || 'ไม่ระบุศิลปิน'} • {s.audioFormat.toUpperCase()}
+                      </p>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting || Boolean(activeMyJumpSong)}
+                    title={
+                      activeMyJumpSong
+                        ? `ใช้สิทธิ์ลัดคิวไปแล้ว รอ "${activeMyJumpSong.song.title}" เล่นจบก่อน`
+                        : 'ลัดคิวขึ้นเป็นเพลงถัดไป (1 คน / 1 คิว)'
+                    }
+                    onClick={() =>
+                      void submitSongPayload({
+                        sourceUrl: s.youtubeId
+                          ? `https://www.youtube.com/watch?v=${s.youtubeId}`
+                          : s.title,
+                        songTitle: s.title,
+                        songArtist: s.artist,
+                        durationSec: s.durationSec,
+                        songMode: s.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                        jumpQueue: true,
+                      })
+                    }
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/18 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500 hover:text-slate-950 disabled:opacity-35"
+                  >
+                    <CornerDownRight className="h-3.5 w-3.5" />
+                    ลัดคิว
                   </button>
                 </div>
               ))}
@@ -496,12 +559,6 @@ export default function GuestJoinPage() {
                 key={s.id}
                 className="flex items-center justify-between gap-2 rounded-lg bg-[#131722] p-2 text-xs"
               >
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-semibold text-white">{s.title}</p>
-                  <p className="truncate text-[11px] text-slate-400">
-                    {s.artist} • {s.audioFormat.toUpperCase()}
-                  </p>
-                </div>
                 <button
                   type="button"
                   disabled={submitting}
@@ -514,11 +571,37 @@ export default function GuestJoinPage() {
                       songArtist: s.artist,
                       durationSec: s.durationSec,
                       songMode: s.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                      jumpQueue: false,
                     })
                   }
-                  className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950"
+                  className="group min-w-0 flex-1 text-left"
                 >
-                  + เพิ่มเลย
+                  <p className="truncate font-semibold text-white group-hover:text-emerald-300">
+                    {s.title}
+                  </p>
+                  <p className="truncate text-[11px] text-slate-400">
+                    {s.artist} • {s.audioFormat.toUpperCase()} • กดเพื่อเพิ่มคิว
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting || Boolean(activeMyJumpSong)}
+                  onClick={() =>
+                    void submitSongPayload({
+                      sourceUrl: s.youtubeId
+                        ? `https://www.youtube.com/watch?v=${s.youtubeId}`
+                        : s.title,
+                      songTitle: s.title,
+                      songArtist: s.artist,
+                      durationSec: s.durationSec,
+                      songMode: s.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                      jumpQueue: true,
+                    })
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/18 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500 hover:text-slate-950 disabled:opacity-35"
+                >
+                  <CornerDownRight className="h-3.5 w-3.5" />
+                  ลัดคิว
                 </button>
               </div>
             ))}
@@ -541,29 +624,43 @@ export default function GuestJoinPage() {
               {youtubeResults.map((item) => (
                 <article
                   key={item.youtubeId}
-                  className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0e121b]"
+                  className="group flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0e121b]"
                 >
-                  <div className="relative aspect-video w-full bg-black">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={item.thumbnailUrl}
-                      alt={item.rawTitle}
-                      className="h-full w-full object-cover"
-                    />
-                    {item.durationText && (
-                      <span className="absolute bottom-2 right-2 rounded bg-black/85 px-1.5 py-0.5 font-mono-tech text-[11px] font-bold text-white">
-                        {item.durationText}
-                      </span>
-                    )}
-                    {item.cachedSong?.status === 'ready' && (
-                      <span className="absolute left-2 top-2 rounded bg-emerald-500/95 px-2 py-0.5 font-mono-tech text-[10px] font-bold text-slate-950">
-                        มีในคลังแล้ว!
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex flex-1 flex-col justify-between gap-2.5 p-3">
-                    <div>
-                      <p className="line-clamp-2 text-xs font-bold leading-snug text-white">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() =>
+                      void submitSongPayload({
+                        sourceUrl: item.sourceUrl,
+                        songTitle: item.title,
+                        songArtist: item.artist,
+                        durationSec: item.durationSec,
+                        songMode: item.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                        jumpQueue: false,
+                      })
+                    }
+                    className="flex flex-1 flex-col text-left disabled:opacity-60"
+                  >
+                    <div className="relative aspect-video w-full bg-black">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={item.thumbnailUrl}
+                        alt={item.rawTitle}
+                        className="h-full w-full object-cover"
+                      />
+                      {item.durationText && (
+                        <span className="absolute bottom-2 right-2 rounded bg-black/85 px-1.5 py-0.5 font-mono-tech text-[11px] font-bold text-white">
+                          {item.durationText}
+                        </span>
+                      )}
+                      {item.cachedSong?.status === 'ready' && (
+                        <span className="absolute left-2 top-2 rounded bg-emerald-500/95 px-2 py-0.5 font-mono-tech text-[10px] font-bold text-slate-950">
+                          มีในคลังแล้ว!
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex-1 p-3 pb-1.5">
+                      <p className="line-clamp-2 text-xs font-bold leading-snug text-white group-hover:text-[#ff8c52]">
                         {item.rawTitle}
                       </p>
                       <p className="mt-1 truncate text-[11px] text-slate-400">
@@ -571,9 +668,16 @@ export default function GuestJoinPage() {
                         {item.viewsText ? ` • ${item.viewsText}` : ''}
                       </p>
                     </div>
+                  </button>
+                  <div className="px-3 pb-3 pt-1">
                     <button
                       type="button"
-                      disabled={submitting}
+                      disabled={submitting || Boolean(activeMyJumpSong)}
+                      title={
+                        activeMyJumpSong
+                          ? `ใช้สิทธิ์ลัดคิวไปแล้ว รอ "${activeMyJumpSong.song.title}" เล่นจบก่อน`
+                          : 'ลัดคิวขึ้นเป็นเพลงถัดไป (จำกัด 1 คน / 1 คิว)'
+                      }
                       onClick={() =>
                         void submitSongPayload({
                           sourceUrl: item.sourceUrl,
@@ -581,12 +685,13 @@ export default function GuestJoinPage() {
                           songArtist: item.artist,
                           durationSec: item.durationSec,
                           songMode: item.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                          jumpQueue: true,
                         })
                       }
-                      className="inline-flex w-full items-center justify-center gap-1 rounded-xl bg-[#ff5a1f] py-2 text-xs font-bold text-white"
+                      className="inline-flex w-full items-center justify-center gap-1 rounded-xl border border-amber-400/35 bg-amber-500/18 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500 hover:text-slate-950 disabled:opacity-35"
                     >
-                      <Plus className="h-3.5 w-3.5" />
-                      เพิ่มเข้าคิว
+                      <CornerDownRight className="h-3.5 w-3.5" />
+                      {activeMyJumpSong ? 'รอลัดคิว (ใช้สิทธิ์แล้ว)' : 'ลัดคิว'}
                     </button>
                   </div>
                 </article>
@@ -611,27 +716,35 @@ export default function GuestJoinPage() {
           </div>
         )}
 
-        {room?.settings.allowGuestReorder && (
-          <label className="flex items-center gap-2 text-xs text-slate-300">
-            <input
-              type="checkbox"
-              checked={playNext}
-              onChange={(e) => setPlayNext(e.target.checked)}
-              className="h-4 w-4 accent-[#ff5a1f]"
-            />
-            ลัดคิวขึ้นเป็นเพลงถัดไป (Play Next)
-          </label>
-        )}
-
         {selectedUrl && (
-          <button
-            type="submit"
-            disabled={submitting}
-            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#ff5a1f] py-2.5 text-sm font-bold text-white shadow hover:bg-[#ff6d38] disabled:opacity-40"
-          >
-            <Plus className="h-4 w-4" />
-            {submitting ? 'กำลังส่งคิว...' : `เพิ่ม "${title || sourceInput}" เข้าคิว`}
-          </button>
+          <div className="flex gap-2">
+            <button
+              type="submit"
+              disabled={submitting}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#ff5a1f] py-2.5 text-sm font-bold text-white shadow hover:bg-[#ff6d38] disabled:opacity-40"
+            >
+              <Plus className="h-4 w-4" />
+              {submitting ? 'กำลังส่งคิว...' : `เพิ่ม "${title || sourceInput}"`}
+            </button>
+            <button
+              type="button"
+              disabled={submitting || Boolean(activeMyJumpSong)}
+              onClick={() =>
+                void submitSongPayload({
+                  sourceUrl: selectedUrl,
+                  songTitle: title.trim() || undefined,
+                  songArtist: artist.trim() || undefined,
+                  durationSec: selectedDurationSec || undefined,
+                  songMode: mode,
+                  jumpQueue: true,
+                })
+              }
+              className="inline-flex items-center gap-1 rounded-xl border border-amber-400/35 bg-amber-500/20 px-4 py-2.5 text-xs font-bold text-amber-200 hover:bg-amber-500 hover:text-slate-950 disabled:opacity-35"
+            >
+              <CornerDownRight className="h-4 w-4" />
+              ลัดคิว
+            </button>
+          </div>
         )}
 
         {feedback && <p className="text-xs text-emerald-300">{feedback}</p>}
@@ -668,28 +781,36 @@ export default function GuestJoinPage() {
                 className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#181e2d] px-3 py-2.5"
               >
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-semibold text-white">
-                    <span className="mr-1.5 font-mono-tech text-xs text-slate-400">#{idx + 1}</span>
-                    {item.song.title}
-                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <p className="truncate text-sm font-semibold text-white">
+                      <span className="mr-1.5 font-mono-tech text-xs text-slate-400">#{idx + 1}</span>
+                      {item.song.title}
+                    </p>
+                    {item.isPriorityJump && (
+                      <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                        ลัดคิว
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[11px] text-slate-400">
                     ขอโดย {item.requestedBy} •{' '}
                     {item.mode === 'karaoke_direct' ? 'Direct' : item.song.status}
                   </p>
                 </div>
 
-                {room?.settings.allowGuestReorder && (
-                  <div className="flex items-center gap-1">
-                    {idx > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void handleGuestMutate('play_next', item.id)}
-                        className="rounded-lg bg-cyan-500/15 p-1.5 text-cyan-200"
-                        aria-label="ลัดคิว"
-                      >
-                        <ChevronUpCircle className="h-4 w-4" />
-                      </button>
-                    )}
+                <div className="flex shrink-0 items-center gap-1">
+                  {idx > 0 && !item.isPriorityJump && (
+                    <button
+                      type="button"
+                      disabled={Boolean(activeMyJumpSong)}
+                      onClick={() => void handleGuestMutate('play_next', item.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500 hover:text-slate-950 disabled:opacity-35"
+                    >
+                      <CornerDownRight className="h-3 w-3" />
+                      ลัดคิว
+                    </button>
+                  )}
+                  {room?.settings.allowGuestReorder && (
                     <button
                       type="button"
                       onClick={() => void handleGuestMutate('remove', item.id)}
@@ -698,8 +819,8 @@ export default function GuestJoinPage() {
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             ))
           )}

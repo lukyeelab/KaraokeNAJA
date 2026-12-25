@@ -24,8 +24,10 @@ WORD_TAG_RE = re.compile(r"<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>\s*([^<]+)")
 BRACKET_NOISE_RE = re.compile(r"\s*[\[\(「『].*?[\]\)」』]")
 LIVE_CONCERT_RE = re.compile(
     r"(?:\blive\b|\bconcert\b|คอนเสิร์ต|แสดงสด|ร้องสด|เล่นสด|\bacoustic\b|"
-    r"piano\s*&\s*i|\bfancam\b|\bunofficial\b|\bcover\b|\bsession\b|\bunplugged\b|"
-    r"\bfestival\b|\bstage\b|\btour\b|\bmedley\b|the\s+mask|ห้องซ้อม|เปิดหมวก)",
+    r"piano\s*&\s*i|\bpiano\b|\bfancam\b|\bunofficial\b|\bcover\b|\bsession\b|\bunplugged\b|"
+    r"\bfestival\b|\bstage\b|\btour\b|\bmedley\b|the\s+mask|the\s+voice|ห้องซ้อม|เปิดหมวก|"
+    r"เรียบเรียง|เวอร์ชั่?น|\bversion\b|\bver\.?\b|\bremix\b|\brearrange|\bmashup\b|"
+    r"\borchestra\b|\bsymphony\b|\bjazz\b|\blo-?fi\b|\bslowed\b|sped\s*up)",
     re.IGNORECASE,
 )
 NORM_KEEP_RE = re.compile(r"[^\u0E00-\u0E7Fa-z0-9]+")
@@ -37,12 +39,12 @@ def is_likely_live_or_unofficial(
     actual_duration_sec: float = 0.0,
     studio_duration_sec: float = 0.0,
 ) -> bool:
-    """Detects concert/live/unofficial clips where studio LRC drifts due to banter or tempo."""
+    """Detects concert/live/rearranged/acoustic/unofficial clips where studio LRC drifts."""
     combined = f"{title or ''} {artist or ''}"
     if LIVE_CONCERT_RE.search(combined):
         return True
     if actual_duration_sec > 0 and studio_duration_sec > 0:
-        if abs(float(actual_duration_sec) - float(studio_duration_sec)) > 20.0:
+        if abs(float(actual_duration_sec) - float(studio_duration_sec)) > 12.0:
             return True
     return False
 
@@ -613,9 +615,14 @@ def _load_mono_16k_float32(audio_path: str) -> np.ndarray:
     return np.frombuffer(res.stdout, dtype=np.float32).copy()
 
 
-def _create_whisper_model(config: WorkerConfig, force_cpu: bool = False):
+def _create_whisper_model(
+    config: WorkerConfig,
+    force_cpu: bool = False,
+    model_override: str | None = None,
+):
     from faster_whisper import WhisperModel
 
+    model_name = (model_override or config.whisper_model or "small").strip()
     device = "cpu"
     if not force_cpu:
         try:
@@ -629,18 +636,18 @@ def _create_whisper_model(config: WorkerConfig, force_cpu: bool = False):
     if device == "cuda":
         try:
             return WhisperModel(
-                config.whisper_model,
+                model_name,
                 device="cuda",
                 compute_type=config.whisper_compute_type,
             ), "cuda"
         except Exception as exc:
             print(
-                f"[WARN] Whisper CUDA init failed, falling back to CPU int8: {exc}",
+                f"[WARN] Whisper CUDA init ({model_name}) failed, falling back to CPU int8: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
 
-    return WhisperModel(config.whisper_model, device="cpu", compute_type="int8"), "cpu"
+    return WhisperModel(model_name, device="cpu", compute_type="int8"), "cpu"
 
 
 def detect_first_vocal_onset_sec(vocals_wav_path: str, config: WorkerConfig) -> float | None:
@@ -767,9 +774,9 @@ def _transcribe_vocals_words(
     language_hint: str | None = None,
     initial_prompt: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Transcribes isolated vocals stem with word timestamps & `condition_on_previous_text=False`.
+    """Transcribes isolated vocals stem with `large-v3-turbo` (falling back to `small`) and word timestamps.
 
-    Returns (flat_words, segment_lines). Safe on GTX 1060 6GB (frees VRAM after running).
+    Safe on GTX 1060 6GB (`int8` uses ~1.5 GB VRAM and frees VRAM immediately on exit).
     """
     try:
         audio_16k = _load_mono_16k_float32(vocals_wav_path)
@@ -778,15 +785,24 @@ def _transcribe_vocals_words(
         return [], []
 
     prompt = (initial_prompt or "").strip()[:240] or None
+    preferred_model = getattr(config, "concert_whisper_model", None) or config.whisper_model
+    attempts: list[tuple[str, bool]] = [(preferred_model, False)]
+    if preferred_model != config.whisper_model:
+        attempts.append((config.whisper_model, False))
+    attempts.append((config.whisper_model, True))
 
-    for force_cpu in (False, True):
+    for model_name, force_cpu in attempts:
         model = None
         used_device = "cpu"
         try:
-            model, used_device = _create_whisper_model(config, force_cpu=force_cpu)
+            model, used_device = _create_whisper_model(
+                config, force_cpu=force_cpu, model_override=model_name
+            )
             transcribe_kwargs: dict[str, Any] = {
                 "word_timestamps": True,
                 "vad_filter": True,
+                "vad_parameters": {"min_silence_duration_ms": 450},
+                "beam_size": 3,
                 "condition_on_previous_text": False,
             }
             if language_hint:
@@ -805,11 +821,21 @@ def _transcribe_vocals_words(
                 seg_start = max(0.0, float(seg.start))
                 seg_end = max(seg_start + 0.1, float(seg.end))
                 words_in_seg: list[dict[str, Any]] = []
+                repeat_norm = ""
+                repeat_run = 0
                 if getattr(seg, "words", None):
                     for w in seg.words:
                         w_text = (w.word or "").strip()
                         if not w_text:
                             continue
+                        w_norm = _norm_lyric_text(w_text)
+                        if w_norm and w_norm == repeat_norm and len(w_norm) <= 4:
+                            repeat_run += 1
+                            if repeat_run >= 5:
+                                continue  # Strip Whisper hallucination loops
+                        else:
+                            repeat_norm = w_norm
+                            repeat_run = 0
                         ws = max(0.0, float(w.start))
                         we = max(ws + 0.05, float(w.end))
                         w_entry = {"start": round(ws, 3), "end": round(we, 3), "text": w_text}
@@ -820,23 +846,27 @@ def _transcribe_vocals_words(
                         {"start": round(seg_start, 3), "end": round(seg_end, 3), "text": text}
                     )
 
-                seg_lines.append(
-                    {
-                        "start": round(seg_start, 3),
-                        "end": round(seg_end, 3),
-                        "text": text,
-                        "words": words_in_seg,
-                    }
-                )
-            return flat_words, seg_lines
-        except Exception as exc:
+                if words_in_seg or text:
+                    seg_lines.append(
+                        {
+                            "start": round(seg_start, 3),
+                            "end": round(seg_end, 3),
+                            "text": text,
+                            "words": words_in_seg,
+                        }
+                    )
             print(
-                f"[WARN] Concert Whisper transcription failed on {used_device}: {exc}",
+                f"[INFO] Concert Whisper ({model_name}/{used_device}) transcribed {len(flat_words)} words across {len(seg_lines)} segments.",
                 file=sys.stderr,
                 flush=True,
             )
-            if used_device == "cpu" or force_cpu:
-                return [], []
+            return flat_words, seg_lines
+        except Exception as exc:
+            print(
+                f"[WARN] Concert Whisper ({model_name}/{used_device}) failed: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
         finally:
             if model is not None:
                 del model
@@ -844,256 +874,327 @@ def _transcribe_vocals_words(
     return [], []
 
 
-def _align_lrclib_to_whisper_stream(
-    lrclib_lines: list[dict[str, Any]],
+def _lyric_similarity(a: str, b: str) -> float:
+    """Combined SequenceMatcher + character-bigram Dice similarity (robust to Thai singing typos)."""
+    if not a or not b:
+        return 0.0
+    seq = difflib.SequenceMatcher(None, a, b).ratio()
+    bg_a = _char_bigrams(a)
+    bg_b = _char_bigrams(b)
+    if not bg_a or not bg_b:
+        return seq
+    dice = (2.0 * len(bg_a & bg_b)) / float(len(bg_a) + len(bg_b))
+    return 0.55 * seq + 0.45 * dice
+
+
+def _group_whisper_words_into_phrases(
     whisper_words: list[dict[str, Any]],
-    max_dur: float = 0.0,
-) -> tuple[list[dict[str, Any]], float]:
-    """Monotonically aligns clean LRCLIB lyric lines onto a Whisper concert word stream.
+) -> list[dict[str, Any]]:
+    """Groups chronological Whisper word entries into natural acoustic singing phrases."""
+    phrases: list[dict[str, Any]] = []
+    cur_words: list[dict[str, Any]] = []
+    cur_norm_len = 0
 
-    Handles arbitrary mid-song artist banter (jumping over 10-140s speech gaps cleanly) and
-    live tempo differences while preserving clean LRCLIB spelling.
-    """
-    if not lrclib_lines or not whisper_words:
-        return [], 0.0
+    def _flush() -> None:
+        nonlocal cur_words, cur_norm_len
+        if not cur_words:
+            return
+        st = max(0.0, float(cur_words[0]["start"]))
+        en = max(st + 0.15, float(cur_words[-1]["end"]))
+        raw_text = " ".join(str(w["text"]).strip() for w in cur_words if str(w["text"]).strip())
+        norm_text = _norm_lyric_text(raw_text)
+        if norm_text:
+            phrases.append(
+                {
+                    "start": st,
+                    "end": en,
+                    "text": raw_text,
+                    "norm": norm_text,
+                    "words": list(cur_words),
+                }
+            )
+        cur_words = []
+        cur_norm_len = 0
 
-    stream_chars_parts: list[str] = []
-    char_times: list[tuple[float, float]] = []
     for w in whisper_words:
-        norm_w = _norm_lyric_text(str(w.get("text") or ""))
+        txt = str(w.get("text") or "").strip()
+        norm_w = _norm_lyric_text(txt)
         if not norm_w:
             continue
         ws = max(0.0, float(w.get("start") or 0.0))
         we = max(ws + 0.05, float(w.get("end") or ws + 0.2))
-        stream_chars_parts.append(norm_w)
-        n_ch = len(norm_w)
-        dur_w = we - ws
-        for c_i in range(n_ch):
-            c_st = ws + (c_i / float(n_ch)) * dur_w
-            c_en = ws + ((c_i + 1) / float(n_ch)) * dur_w
-            char_times.append((c_st, c_en))
+        entry = {"start": ws, "end": we, "text": txt, "norm": norm_w}
 
-    stream_chars = "".join(stream_chars_parts)
-    total_chars = len(stream_chars)
-    if total_chars < 6:
+        if cur_words:
+            gap = ws - float(cur_words[-1]["end"])
+            dur_if_added = we - float(cur_words[0]["start"])
+            if gap > 0.68 or dur_if_added > 7.4 or (cur_norm_len + len(norm_w) > 52 and gap > 0.18):
+                _flush()
+
+        cur_words.append(entry)
+        cur_norm_len += len(norm_w)
+
+    _flush()
+    return phrases
+
+
+def _split_phrase_time_by_char_ratio(
+    phrase: dict[str, Any],
+    ratio: float,
+) -> tuple[float, float, float, float]:
+    """Splits a phrase's real acoustic [start, end] cleanly at a character ratio using word timestamps."""
+    st = float(phrase["start"])
+    en = float(phrase["end"])
+    ratio = max(0.15, min(0.85, ratio))
+    words = phrase.get("words") or []
+    total_chars = sum(len(str(w.get("norm") or _norm_lyric_text(str(w.get("text") or "")))) for w in words)
+    if total_chars <= 0 or len(words) <= 1:
+        mid = st + (en - st) * ratio
+        return st, max(st + 0.25, mid - 0.03), min(en - 0.25, mid), en
+
+    target_chars = total_chars * ratio
+    accum = 0
+    split_t = st + (en - st) * ratio
+    for idx, w in enumerate(words):
+        w_len = len(str(w.get("norm") or _norm_lyric_text(str(w.get("text") or ""))))
+        if accum + w_len >= target_chars:
+            if w_len > 0:
+                frac = max(0.0, min(1.0, (target_chars - accum) / float(w_len)))
+                split_t = float(w["start"]) + frac * max(0.05, float(w["end"]) - float(w["start"]))
+            else:
+                split_t = float(w["end"])
+            # Prefer snapping to exact word gap if very close
+            if idx + 1 < len(words) and abs(split_t - float(w["end"])) < 0.18:
+                split_t = (float(w["end"]) + float(words[idx + 1]["start"])) / 2.0
+            break
+        accum += w_len
+
+    mid = max(st + 0.3, min(en - 0.3, split_t))
+    return st, max(st + 0.25, mid - 0.03), mid, en
+
+
+def _align_lrclib_to_whisper_stream(
+    lrclib_lines: list[dict[str, Any]],
+    whisper_words: list[dict[str, Any]],
+    max_dur: float = 0.0,
+    sing_mask: np.ndarray | None = None,
+    sing_fps: int = 20,
+) -> tuple[list[dict[str, Any]], float]:
+    """Audio-First Rearrangement-Safe Aligner for live concerts, acoustic & rearranged versions.
+
+    Walks the ACTUAL sung acoustic phrases in chronological order and maps each sung phrase
+    to the best matching clean canonical LRCLIB lyric line (with continuity bonus for normal
+    verse/chorus flow, while natively supporting repeated choruses, skipped bridges, tempo
+    rubato, and 45s+ concert fan banter — never jumping 88s ahead or leaving 33s stuck lines!).
+    """
+    if not lrclib_lines or not whisper_words:
         return [], 0.0
 
-    # Anchor matching pass (monotonic cursor)
-    anchors: list[dict[str, Any] | None] = [None] * len(lrclib_lines)
-    cursor = 0
-    last_anchor_time = 0.0
-    matched_count = 0
+    phrases = _group_whisper_words_into_phrases(whisper_words)
+    if not phrases:
+        return [], 0.0
 
+    lrc_entries: list[dict[str, Any]] = []
     for idx, ln in enumerate(lrclib_lines):
-        norm_ln = _norm_lyric_text(str(ln.get("text") or ""))
-        L = len(norm_ln)
-        if L < 2 or cursor >= total_chars:
+        txt = str(ln.get("text") or "").strip()
+        norm = _norm_lyric_text(txt)
+        if not norm:
             continue
+        lrc_entries.append({"idx": idx, "text": txt, "norm": norm})
 
-        ln_bigrams = _char_bigrams(norm_ln)
-        step = max(1, L // 6)
-        win_sizes = sorted({max(2, int(round(L * 0.78))), L, max(3, int(round(L * 1.28)))})
+    if not lrc_entries:
+        return [], 0.0
 
-        # Determine search end index (unlimited for line 0; up to +140s ahead for subsequent lines
-        # so long concert banter between verses is effortlessly bridged!)
-        if idx == 0 or matched_count == 0:
-            search_end = total_chars
-        else:
-            time_limit = last_anchor_time + 140.0
-            search_end = cursor
-            while search_end < total_chars and char_times[search_end][0] <= time_limit:
-                search_end += 1
+    def _continuity_bonus(cand_j: int, prev_j: int | None) -> float:
+        if prev_j is None:
+            return 0.06 if cand_j <= 2 else 0.0
+        diff = cand_j - prev_j
+        if diff == 1:
+            return 0.16
+        if diff == 2:
+            return 0.09
+        if 3 <= diff <= 4:
+            return 0.04
+        if diff == 0:
+            return -0.18
+        return 0.0
 
-        if search_end <= cursor:
-            continue
+    def _phrase_sing_ratio(st: float, en: float) -> float:
+        if sing_mask is None or len(sing_mask) == 0:
+            return 0.0
+        i0 = max(0, int(round(st * sing_fps)))
+        i1 = min(len(sing_mask), int(round(en * sing_fps)))
+        if i1 <= i0:
+            return 0.0
+        return float(sing_mask[i0:i1].mean())
 
-        best_sim = 0.0
-        best_span: tuple[int, int] | None = None
-        first_strong_time: float | None = None
-        pos = cursor
+    aligned: list[dict[str, Any]] = []
+    last_lrc_pos: int | None = None
+    matched_lrc_indices: set[int] = set()
+    p_idx = 0
+    n_phrases = len(phrases)
+    n_lrc = len(lrc_entries)
 
-        while pos < search_end:
-            pos_time = char_times[pos][0]
-            delta_t = pos_time - last_anchor_time if matched_count > 0 else 0.0
-            # Once we found a strong match (>= 0.56), only inspect +12s further to refine its
-            # local peak without accidentally jumping ahead to a repeated Chorus #2!
-            if first_strong_time is not None and pos_time > first_strong_time + 12.0:
-                break
+    while p_idx < n_phrases:
+        p = phrases[p_idx]
+        p_norm = str(p["norm"])
+        p_st = float(p["start"])
+        p_en = float(p["end"])
 
-            local_best = 0.0
-            local_end = pos + L
-            for wlen in win_sizes:
-                end_pos = min(total_chars, pos + wlen)
-                if end_pos <= pos + 1:
+        # 1. Score single LRCLIB lines against current acoustic phrase
+        best_j = -1
+        best_raw = 0.0
+        best_score = -1.0
+        for j, entry in enumerate(lrc_entries):
+            raw = _lyric_similarity(p_norm, entry["norm"])
+            score = raw + _continuity_bonus(j, last_lrc_pos)
+            # Small bonus if exact same line has not yet been used (disambiguates Chorus #1 vs #2 vs #3!)
+            if j not in matched_lrc_indices:
+                score += 0.03
+            if score > best_score:
+                best_score = score
+                best_raw = raw
+                best_j = j
+
+        # 2. Check if singer merged TWO adjacent LRCLIB lines into one breath (common in ballads!)
+        best_pair: tuple[int, float, float] | None = None
+        if len(p_norm) >= 16:
+            for j in range(n_lrc - 1):
+                comb_norm = lrc_entries[j]["norm"] + lrc_entries[j + 1]["norm"]
+                if len(p_norm) < len(comb_norm) * 0.58:
                     continue
-                cand = stream_chars[pos:end_pos]
-                # Fast bigram overlap pre-filter before SequenceMatcher
-                cand_bg = _char_bigrams(cand)
-                if ln_bigrams and cand_bg:
-                    overlap = len(ln_bigrams & cand_bg) / float(max(len(ln_bigrams), len(cand_bg)))
-                    if overlap < 0.14 and best_sim >= 0.38:
-                        continue
-                sim = difflib.SequenceMatcher(None, norm_ln, cand).ratio()
-                if sim > local_best:
-                    local_best = sim
-                    local_end = end_pos
+                pair_raw = _lyric_similarity(p_norm, comb_norm)
+                pair_score = pair_raw + _continuity_bonus(j, last_lrc_pos)
+                if j not in matched_lrc_indices:
+                    pair_score += 0.03
+                if best_pair is None or pair_score > best_pair[2]:
+                    best_pair = (j, pair_raw, pair_score)
 
-            # Short lines (< 16 chars) can falsely match random Thai substrings far ahead;
-            # require a stricter score for short lines and a high-confidence match (>= 0.62, L >= 16)
-            # before jumping across a long solo or concert banter (> 28s).
-            if matched_count > 0 and delta_t > 28.0:
-                min_required = 0.62 if L >= 16 else 0.80
-            else:
-                min_required = 0.42 if L >= 16 else 0.56
-            if local_best >= min_required and local_best > best_sim:
-                best_sim = local_best
-                best_span = (pos, local_end)
-                if best_sim >= 0.56 and first_strong_time is None:
-                    first_strong_time = pos_time
+        if best_pair is not None and best_pair[1] >= 0.44 and best_pair[2] >= best_score + 0.06:
+            j0 = best_pair[0]
+            len1 = max(1, len(lrc_entries[j0]["norm"]))
+            len2 = max(1, len(lrc_entries[j0 + 1]["norm"]))
+            ratio = len1 / float(len1 + len2)
+            s1, e1, s2, e2 = _split_phrase_time_by_char_ratio(p, ratio)
+            aligned.append(
+                {"start": s1, "end": e1, "text": lrc_entries[j0]["text"], "words": []}
+            )
+            aligned.append(
+                {"start": s2, "end": e2, "text": lrc_entries[j0 + 1]["text"], "words": []}
+            )
+            matched_lrc_indices.add(j0)
+            matched_lrc_indices.add(j0 + 1)
+            last_lrc_pos = j0 + 1
+            p_idx += 1
+            continue
 
-            pos += step
+        # 3. Check if ONE long LRCLIB line was split across two adjacent acoustic phrases (p + p+1)
+        if p_idx + 1 < n_phrases:
+            p_next = phrases[p_idx + 1]
+            gap_next = float(p_next["start"]) - p_en
+            comb_dur = float(p_next["end"]) - p_st
+            if 0.0 <= gap_next <= 1.6 and comb_dur <= 9.5:
+                merged_norm = p_norm + str(p_next["norm"])
+                best_mj = -1
+                best_mraw = 0.0
+                best_mscore = -1.0
+                for j, entry in enumerate(lrc_entries):
+                    raw = _lyric_similarity(merged_norm, entry["norm"])
+                    score = raw + _continuity_bonus(j, last_lrc_pos)
+                    if j not in matched_lrc_indices:
+                        score += 0.03
+                    if score > best_mscore:
+                        best_mscore = score
+                        best_mraw = raw
+                        best_mj = j
+                if best_mj >= 0 and best_mraw >= 0.42 and best_mscore >= best_score + 0.08:
+                    aligned.append(
+                        {
+                            "start": p_st,
+                            "end": float(p_next["end"]),
+                            "text": lrc_entries[best_mj]["text"],
+                            "words": [],
+                        }
+                    )
+                    matched_lrc_indices.add(best_mj)
+                    last_lrc_pos = best_mj
+                    p_idx += 2
+                    continue
 
-        # Local 1-char refinement around the winning span
-        if best_span is not None:
-            p0, p1 = best_span
-            ref_lo = max(cursor, p0 - step)
-            ref_hi = min(search_end - 1, p0 + step)
-            for rp in range(ref_lo, ref_hi + 1):
-                for wlen in win_sizes:
-                    re_pos = min(total_chars, rp + wlen)
-                    if re_pos <= rp + 1:
-                        continue
-                    sim = difflib.SequenceMatcher(None, norm_ln, stream_chars[rp:re_pos]).ratio()
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_span = (rp, re_pos)
+        # 4. Accept strong single-line match (strict threshold for non-sequential jumps, forgiving for exact next line)
+        is_sequential = last_lrc_pos is not None and best_j == last_lrc_pos + 1
+        min_raw = 0.26 if is_sequential else 0.36
+        if best_j >= 0 and best_raw >= min_raw:
+            aligned.append(
+                {
+                    "start": p_st,
+                    "end": p_en,
+                    "text": lrc_entries[best_j]["text"],
+                    "words": [],
+                }
+            )
+            matched_lrc_indices.add(best_j)
+            last_lrc_pos = best_j
+            p_idx += 1
+            continue
 
-        if best_span is not None and best_sim >= 0.35:
-            s_idx, e_idx = best_span
-            # Trim leading/trailing non-matching chars via matching blocks so preceding banter never pulls start backward
-            cand = stream_chars[s_idx:e_idx]
-            blocks = [
-                b for b in difflib.SequenceMatcher(None, norm_ln, cand).get_matching_blocks() if b.size > 0
+        # 5. Unmatched acoustic phrase: keep ONLY if real sustained singing (rearranged extra verse),
+        #    drop dry spoken concert banter so crowd talk never pollutes lyrics!
+        if (
+            sing_mask is not None
+            and len(p_norm) >= 8
+            and (p_en - p_st) >= 1.2
+            and _phrase_sing_ratio(p_st, p_en) >= 0.48
+        ):
+            clean_words = [
+                {
+                    "start": round(float(w["start"]), 3),
+                    "end": round(float(w["end"]), 3),
+                    "text": str(w["text"]),
+                }
+                for w in (p.get("words") or [])
             ]
-            if blocks:
-                trim_s = s_idx + blocks[0].b
-                trim_e = s_idx + blocks[-1].b + blocks[-1].size
-                if trim_e > trim_s:
-                    s_idx, e_idx = trim_s, trim_e
-            a_start = char_times[s_idx][0]
-            a_end = max(a_start + 0.4, char_times[e_idx - 1][1])
-            anchors[idx] = {
-                "start": a_start,
-                "end": a_end,
-                "sim": best_sim,
-            }
-            cursor = e_idx
-            last_anchor_time = a_end
-            matched_count += 1
+            aligned.append(
+                {
+                    "start": p_st,
+                    "end": p_en,
+                    "text": str(p["text"]).strip(),
+                    "words": clean_words,
+                }
+            )
+        p_idx += 1
 
-    match_ratio = matched_count / float(max(1, len(lrclib_lines)))
-    if matched_count < 3 or (match_ratio < 0.18 and matched_count < 6):
+    match_ratio = len(matched_lrc_indices) / float(max(1, n_lrc))
+    if len(matched_lrc_indices) < 3 and len(aligned) < 4:
         return [], match_ratio
 
-    # Interpolate unmatched lines safely between neighboring anchors (without stretching across banter!)
-    anchor_indices = [i for i, a in enumerate(anchors) if a is not None]
-    resolved: list[tuple[float, float]] = [(0.0, 0.0)] * len(lrclib_lines)
-
-    for i in anchor_indices:
-        a = anchors[i]
-        assert a is not None
-        resolved[i] = (float(a["start"]), float(a["end"]))
-
-    # Before first anchor
-    first_a = anchor_indices[0]
-    if first_a > 0:
-        a_start = resolved[first_a][0]
-        studio_a = float(lrclib_lines[first_a]["start"])
-        for i in range(first_a):
-            delta = float(lrclib_lines[i]["start"]) - studio_a
-            st = max(0.0, a_start + delta)
-            studio_dur = max(1.0, min(6.0, float(lrclib_lines[i]["end"]) - float(lrclib_lines[i]["start"])))
-            resolved[i] = (st, st + studio_dur)
-
-    # Between consecutive anchors
-    for k in range(len(anchor_indices) - 1):
-        ia = anchor_indices[k]
-        ib = anchor_indices[k + 1]
-        if ib - ia <= 1:
-            continue
-        t_a_end = resolved[ia][1]
-        t_b_start = max(t_a_end + 0.2, resolved[ib][0])
-        actual_gap = t_b_start - t_a_end
-        studio_a_end = float(lrclib_lines[ia]["end"])
-        studio_b_start = max(studio_a_end + 0.2, float(lrclib_lines[ib]["start"]))
-        studio_gap = studio_b_start - studio_a_end
-        count_unmatched = ib - ia - 1
-
-        if actual_gap > studio_gap + 12.0:
-            # Mid-song banter happened inside this gap — keep unmatched lines at realistic studio
-            # pacing right after Anchor A so subtitles don't crawl across the artist's speech!
-            cur_t = t_a_end + 0.15
-            for i in range(ia + 1, ib):
-                studio_step = max(1.5, min(6.0, float(lrclib_lines[i]["end"]) - float(lrclib_lines[i]["start"])))
-                st = min(cur_t, max(t_a_end, t_b_start - 0.5))
-                en = min(t_b_start - 0.05, st + studio_step)
-                en = max(st + 0.4, en)
-                resolved[i] = (st, en)
-                cur_t = en + 0.15
-        else:
-            # Normal tempo variation: linearly scale studio timestamps into [t_a_end, t_b_start]
-            scale = actual_gap / float(max(0.2, studio_gap))
-            for idx_offset, i in enumerate(range(ia + 1, ib)):
-                rel_st = max(0.0, float(lrclib_lines[i]["start"]) - studio_a_end)
-                rel_en = max(rel_st + 0.4, float(lrclib_lines[i]["end"]) - studio_a_end)
-                st = t_a_end + rel_st * scale
-                en = min(t_b_start - 0.05, t_a_end + rel_en * scale)
-                if en <= st + 0.35:
-                    slot = actual_gap / float(max(1, count_unmatched))
-                    st = t_a_end + idx_offset * slot
-                    en = min(t_b_start - 0.05, st + max(0.4, slot * 0.9))
-                resolved[i] = (st, max(st + 0.4, en))
-
-    # After last anchor
-    last_a = anchor_indices[-1]
-    if last_a < len(lrclib_lines) - 1:
-        a_end = resolved[last_a][1]
-        studio_last = float(lrclib_lines[last_a]["end"])
-        for i in range(last_a + 1, len(lrclib_lines)):
-            delta = max(0.15, float(lrclib_lines[i]["start"]) - studio_last)
-            st = a_end + delta
-            studio_dur = max(1.2, min(6.0, float(lrclib_lines[i]["end"]) - float(lrclib_lines[i]["start"])))
-            en = st + studio_dur
-            if max_dur > 0:
-                st = min(st, max(0.0, max_dur - 0.6))
-                en = min(en, max_dur)
-            resolved[i] = (st, max(st + 0.4, en))
-
-    # Enforce strict monotonic non-overlapping timestamps
-    aligned: list[dict[str, Any]] = []
-    for i, ln in enumerate(lrclib_lines):
-        st, en = resolved[i]
-        if aligned:
-            prev_st = aligned[-1]["start"]
-            if st < prev_st + 0.2:
-                st = prev_st + 0.2
-            if aligned[-1]["end"] > st:
-                aligned[-1]["end"] = round(max(aligned[-1]["start"] + 0.25, st - 0.03), 3)
-        en = max(st + 0.4, en)
-        if max_dur > 0 and st >= max_dur - 0.3:
-            continue
+    # Enforce strict monotonic non-overlapping timestamps & sane per-line duration bounds
+    final_lines: list[dict[str, Any]] = []
+    for item in aligned:
+        st = max(0.0, float(item["start"]))
+        en = max(st + 0.35, float(item["end"]))
+        if en - st > 10.5:
+            en = st + 10.5
         if max_dur > 0:
+            if st >= max_dur - 0.3:
+                continue
             en = min(en, max_dur)
-        aligned.append(
+        if final_lines:
+            prev = final_lines[-1]
+            if st < prev["start"] + 0.2:
+                st = prev["start"] + 0.2
+            if prev["end"] > st:
+                prev["end"] = round(max(prev["start"] + 0.25, st - 0.03), 3)
+        final_lines.append(
             {
-                "start": round(max(0.0, st), 3),
+                "start": round(st, 3),
                 "end": round(max(st + 0.35, en), 3),
-                "text": str(ln.get("text") or "").strip(),
-                "words": [],
+                "text": str(item["text"]).strip(),
+                "words": item.get("words") or [],
             }
         )
 
-    return aligned, match_ratio
+    return final_lines, match_ratio
 
 
 def align_concert_lyrics_with_whisper(
@@ -1136,12 +1237,16 @@ def align_concert_lyrics_with_whisper(
 
     if candidate_lines and whisper_words:
         aligned, match_ratio = _align_lrclib_to_whisper_stream(
-            candidate_lines, whisper_words, max_dur=max_dur
+            candidate_lines,
+            whisper_words,
+            max_dur=max_dur,
+            sing_mask=sing,
+            sing_fps=fps,
         )
         if aligned and (match_ratio >= 0.18 or len(aligned) >= 6):
             if len(sing) > 0:
                 aligned = _snap_line_boundaries_to_sing_mask(
-                    aligned, sing, fps, max_dur, snap_starts=True
+                    aligned, sing, fps, max_dur, snap_starts=False
                 )
             return aligned, "lrclib", "concert"
 
@@ -1220,7 +1325,7 @@ def build_synced_lyrics_with_meta(
                     actual_duration_sec=actual_duration_sec,
                 )
                 # Auto-escalate to Concert Piecewise Mode when studio constant-shift fit is weak!
-                if mode == "auto" and confidence < 0.52:
+                if mode == "auto" and confidence < 0.72:
                     print(
                         f"[INFO] Studio sync confidence low ({confidence:.2f}), escalating to Concert Whisper alignment...",
                         file=sys.stderr,

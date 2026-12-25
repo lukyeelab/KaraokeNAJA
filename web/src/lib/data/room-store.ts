@@ -296,6 +296,113 @@ export async function updateRoomSettings(
   };
 }
 
+export const GUEST_PRIORITY_JUMP_TAG = '::pjump';
+
+export function isPriorityJumpDeviceId(raw?: string | null): boolean {
+  return Boolean(raw && raw.endsWith(GUEST_PRIORITY_JUMP_TAG));
+}
+
+export function stripPriorityJumpTag(raw?: string | null): string | null {
+  if (!raw) return null;
+  const stripped = raw.endsWith(GUEST_PRIORITY_JUMP_TAG)
+    ? raw.slice(0, -GUEST_PRIORITY_JUMP_TAG.length)
+    : raw;
+  return stripped.trim() || null;
+}
+
+export function encodePriorityJumpDeviceId(
+  deviceId?: string | null,
+  requestedBy?: string | null
+): string {
+  const baseDev = stripPriorityJumpTag(deviceId);
+  const base =
+    baseDev || `name:${(requestedBy || 'guest').trim().toLowerCase().slice(0, 32) || 'guest'}`;
+  return `${base}${GUEST_PRIORITY_JUMP_TAG}`;
+}
+
+export type PriorityJumpQuotaResult =
+  | { allowed: true }
+  | {
+      allowed: false;
+      blockingSongTitle: string;
+      blockingStatus: 'queued' | 'playing';
+      reason: string;
+    };
+
+export async function checkGuestPriorityJumpQuota(
+  roomCode: string,
+  identity: { requestedDeviceId?: string | null; requestedBy?: string | null }
+): Promise<PriorityJumpQuotaResult> {
+  const room = await getRoomByCode(roomCode);
+  if (!room) return { allowed: true };
+
+  const targetDev = stripPriorityJumpTag(identity.requestedDeviceId);
+  const targetName = (identity.requestedBy || '').trim().toLowerCase();
+  if (!targetDev && !targetName) return { allowed: true };
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data: rows } = await sb
+      .from('queue_items')
+      .select('id, status, requested_by, requested_device_id, song:songs_cache(title)')
+      .eq('room_id', room.id)
+      .in('status', ['playing', 'queued']);
+
+    for (const row of rows || []) {
+      const rawDev = (row.requested_device_id as string | null) ?? null;
+      if (!isPriorityJumpDeviceId(rawDev)) continue;
+      const rowDev = stripPriorityJumpTag(rawDev);
+      const rowName = String(row.requested_by || '').trim().toLowerCase();
+      const matched =
+        (Boolean(targetDev) && Boolean(rowDev) && rowDev === targetDev) ||
+        (Boolean(targetName) && Boolean(rowName) && rowName === targetName);
+      if (matched) {
+        const songObj = Array.isArray(row.song) ? row.song[0] : row.song;
+        const songTitle = String((songObj as { title?: string } | null)?.title || 'เพลงก่อนหน้า');
+        const st = row.status === 'playing' ? 'playing' : 'queued';
+        return {
+          allowed: false,
+          blockingSongTitle: songTitle,
+          blockingStatus: st,
+          reason:
+            st === 'playing'
+              ? `เพลงที่คุณลัดคิว ("${songTitle}") กำลังเล่นอยู่ รอให้เล่นจบก่อนจึงจะลัดคิวเพลงใหม่ได้`
+              : `คุณใช้สิทธิ์ลัดคิวครบ 1 คิวแล้ว (เพลง "${songTitle}") รอให้เพลงนี้เล่นจบก่อนจึงจะลัดคิวใหม่ได้`,
+        };
+      }
+    }
+    return { allowed: true };
+  }
+
+  const state = getDevState();
+  const list = state.queue.get(room.id) || [];
+  for (const item of list) {
+    if (item.status !== 'playing' && item.status !== 'queued') continue;
+    const rawDev = item.requestedDeviceId;
+    if (!isPriorityJumpDeviceId(rawDev)) continue;
+    const rowDev = stripPriorityJumpTag(rawDev);
+    const rowName = (item.requestedBy || '').trim().toLowerCase();
+    const matched =
+      (Boolean(targetDev) && Boolean(rowDev) && rowDev === targetDev) ||
+      (Boolean(targetName) && Boolean(rowName) && rowName === targetName);
+    if (matched) {
+      const latestSong = state.songs.get(item.songId) || item.song;
+      const songTitle = latestSong?.title || 'เพลงก่อนหน้า';
+      const st = item.status === 'playing' ? 'playing' : 'queued';
+      return {
+        allowed: false,
+        blockingSongTitle: songTitle,
+        blockingStatus: st,
+        reason:
+          st === 'playing'
+            ? `เพลงที่คุณลัดคิว ("${songTitle}") กำลังเล่นอยู่ รอให้เล่นจบก่อนจึงจะลัดคิวเพลงใหม่ได้`
+            : `คุณใช้สิทธิ์ลัดคิวครบ 1 คิวแล้ว (เพลง "${songTitle}") รอให้เพลงนี้เล่นจบก่อนจึงจะลัดคิวใหม่ได้`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 export interface AddSongInput {
   sourceInput: string;
   title?: string;
@@ -307,6 +414,7 @@ export interface AddSongInput {
   audioFormatOverride?: AudioFormat;
   replaceExisting?: boolean;
   playNext?: boolean;
+  isGuestPriorityJump?: boolean;
 }
 
 export interface AddSongResult {
@@ -332,6 +440,21 @@ export async function addSongToQueue(
   const mode: QueueMode = input.modeOverride ?? (autoKaraoke ? 'karaoke_direct' : 'stem_ai');
   const desiredFormat: AudioFormat = input.audioFormatOverride ?? room.settings.audioFormat ?? 'flac';
   const replaceExisting = input.replaceExisting ?? room.settings.replaceExistingFormat;
+
+  if (input.playNext && input.isGuestPriorityJump) {
+    const quota = await checkGuestPriorityJumpQuota(roomCode, {
+      requestedDeviceId: input.requestedDeviceId,
+      requestedBy: input.requestedBy,
+    });
+    if (!quota.allowed) {
+      throw new Error(quota.reason);
+    }
+  }
+
+  const storedDeviceId =
+    input.playNext && input.isGuestPriorityJump
+      ? encodePriorityJumpDeviceId(input.requestedDeviceId, input.requestedBy)
+      : stripPriorityJumpTag(input.requestedDeviceId);
 
   const sb = getSupabaseServerClient();
   if (sb) {
@@ -420,7 +543,7 @@ export async function addSongToQueue(
         song_id: song.id,
         position: nextPos,
         requested_by: (input.requestedBy || 'Guest').slice(0, 40),
-        requested_device_id: input.requestedDeviceId ?? null,
+        requested_device_id: storedDeviceId,
         mode,
         status: 'queued',
       })
@@ -456,7 +579,8 @@ export async function addSongToQueue(
         songId: insertedItem.song_id,
         position: Number(insertedItem.position),
         requestedBy: insertedItem.requested_by,
-        requestedDeviceId: insertedItem.requested_device_id,
+        requestedDeviceId: stripPriorityJumpTag(insertedItem.requested_device_id),
+        isPriorityJump: isPriorityJumpDeviceId(insertedItem.requested_device_id),
         mode: insertedItem.mode as QueueMode,
         status: insertedItem.status,
         createdAt: insertedItem.created_at,
@@ -540,7 +664,8 @@ export async function addSongToQueue(
     songId: song.id,
     position,
     requestedBy: (input.requestedBy || 'Guest').slice(0, 40),
-    requestedDeviceId: input.requestedDeviceId ?? null,
+    requestedDeviceId: storedDeviceId,
+    isPriorityJump: isPriorityJumpDeviceId(storedDeviceId),
     mode,
     status: 'queued',
     createdAt: now,
@@ -569,7 +694,16 @@ export async function addSongToQueue(
     });
   }
 
-  return { queueItem, song, deduplicatedCacheHit, enqueuedLane };
+  return {
+    queueItem: {
+      ...queueItem,
+      requestedDeviceId: stripPriorityJumpTag(storedDeviceId),
+      isPriorityJump: isPriorityJumpDeviceId(storedDeviceId),
+    },
+    song,
+    deduplicatedCacheHit,
+    enqueuedLane,
+  };
 }
 
 export async function getRoomQueue(
@@ -603,7 +737,8 @@ export async function getRoomQueue(
         songId: r.song_id,
         position: Number(r.position),
         requestedBy: r.requested_by,
-        requestedDeviceId: r.requested_device_id,
+        requestedDeviceId: stripPriorityJumpTag(r.requested_device_id),
+        isPriorityJump: isPriorityJumpDeviceId(r.requested_device_id),
         mode: r.mode as QueueMode,
         status: r.status,
         createdAt: r.created_at,
@@ -631,6 +766,8 @@ export async function getRoomQueue(
       const latestSong = state.songs.get(item.songId) || (item.song as SongRecord);
       return {
         ...item,
+        requestedDeviceId: stripPriorityJumpTag(item.requestedDeviceId),
+        isPriorityJump: isPriorityJumpDeviceId(item.requestedDeviceId),
         song: role === 'host' ? latestSong : toSlimSong(latestSong),
       };
     })
@@ -660,10 +797,26 @@ export async function mutateQueueItem(
     | 'remove'
     | 'reprocess_format',
   queueItemId?: string,
-  options?: { audioFormat?: AudioFormat; replaceExisting?: boolean }
+  options?: {
+    audioFormat?: AudioFormat;
+    replaceExisting?: boolean;
+    markGuestPriorityJump?: boolean;
+    guestDeviceId?: string | null;
+    guestRequestedBy?: string | null;
+  }
 ): Promise<{ ok: boolean; promotedToLane1SongId?: string | null }> {
   const room = await getRoomByCode(roomCode);
   if (!room) throw new Error('Room not found');
+
+  if (action === 'play_next' && options?.markGuestPriorityJump) {
+    const quota = await checkGuestPriorityJumpQuota(roomCode, {
+      requestedDeviceId: options.guestDeviceId,
+      requestedBy: options.guestRequestedBy,
+    });
+    if (!quota.allowed) {
+      throw new Error(quota.reason);
+    }
+  }
 
   const sb = getSupabaseServerClient();
   if (sb) {
@@ -701,7 +854,14 @@ export async function mutateQueueItem(
 
     if (action === 'play_next' && queued.length > 0) {
       const minPos = Number(queued[0].position);
-      await sb.from('queue_items').update({ position: minPos - 10 }).eq('id', target.id);
+      const patch: Record<string, unknown> = { position: minPos - 10 };
+      if (options?.markGuestPriorityJump) {
+        patch.requested_device_id = encodePriorityJumpDeviceId(
+          options.guestDeviceId,
+          options.guestRequestedBy
+        );
+      }
+      await sb.from('queue_items').update(patch).eq('id', target.id);
       if (target.mode === 'stem_ai') {
         await sb
           .from('background_jobs')
@@ -795,6 +955,12 @@ export async function mutateQueueItem(
 
   if (action === 'play_next' && queued.length > 0) {
     target.position = queued[0].position - 10;
+    if (options?.markGuestPriorityJump) {
+      target.requestedDeviceId = encodePriorityJumpDeviceId(
+        options.guestDeviceId,
+        options.guestRequestedBy
+      );
+    }
     const job = state.jobs.get(target.songId);
     if (job && job.status === 'pending') {
       job.lane = 1;

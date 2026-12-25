@@ -13,6 +13,7 @@ import {
   Music2,
   Pause,
   Play,
+  Search,
   SkipForward,
   SlidersHorizontal,
   Sparkles,
@@ -42,6 +43,8 @@ export interface PlayerControlBarProps {
   syncSavedToCloud?: boolean;
   embeddedInFullscreen?: boolean;
   hiddenInFullscreen?: boolean;
+  searchOpen?: boolean;
+  onToggleSearch?: () => void;
   upNextCount?: number;
   upNextOpen?: boolean;
   onToggleUpNext?: () => void;
@@ -50,6 +53,7 @@ export interface PlayerControlBarProps {
   onPointerEnterBar?: () => void;
   onPointerLeaveBar?: () => void;
   onSyncPopoverToggle?: (open: boolean) => void;
+  onTrackClick?: () => void;
   onPlayPause: () => void;
   onSeek: (sec: number) => void;
   onSkipNext: () => void;
@@ -91,6 +95,8 @@ export function PlayerControlBar({
   syncSavedToCloud = false,
   embeddedInFullscreen = false,
   hiddenInFullscreen = false,
+  searchOpen = false,
+  onToggleSearch,
   upNextCount = 0,
   upNextOpen = false,
   onToggleUpNext,
@@ -99,6 +105,7 @@ export function PlayerControlBar({
   onPointerEnterBar,
   onPointerLeaveBar,
   onSyncPopoverToggle,
+  onTrackClick,
   onPlayPause,
   onSeek,
   onSkipNext,
@@ -208,9 +215,27 @@ export function PlayerControlBar({
           </span>
         </div>
 
-        {/* Center: Now Playing Thumbnail + Title & Artist (Replaces video top-left collision!) */}
+        {/* Center: Now Playing Thumbnail + Title & Artist (Clicking returns to Stage if browsing search!) */}
         <div className="flex min-w-0 flex-1 items-center justify-center gap-3">
-          <div className="flex min-w-0 max-w-md items-center gap-3">
+          <div
+            onClick={onTrackClick}
+            role={onTrackClick ? 'button' : undefined}
+            tabIndex={onTrackClick ? 0 : undefined}
+            onKeyDown={
+              onTrackClick
+                ? (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onTrackClick();
+                    }
+                  }
+                : undefined
+            }
+            title={onTrackClick ? 'กลับไปหน้าเวที' : undefined}
+            className={`flex min-w-0 max-w-md items-center gap-3 ${
+              onTrackClick ? 'cursor-pointer rounded-xl px-2 py-1 transition hover:bg-white/8' : ''
+            }`}
+          >
             <div className="relative h-10 w-14 shrink-0 overflow-hidden rounded-md bg-white/8">
               {thumbnailUrl ? (
                 /* eslint-disable-next-line @next/next/no-img-element */
@@ -237,8 +262,25 @@ export function PlayerControlBar({
           </div>
         </div>
 
-        {/* Right: Fullscreen Queue/Mixer, 1-Click CC Lyrics Toggle, Sync Popover, Volume, Fullscreen */}
+        {/* Right: Fullscreen Search/Queue/Mixer, 1-Click CC Lyrics Toggle, Sync Popover, Volume, Fullscreen */}
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+          {embeddedInFullscreen && onToggleSearch && (
+            <button
+              type="button"
+              aria-pressed={searchOpen}
+              onClick={onToggleSearch}
+              title="ค้นหาและเพิ่มเพลงในโหมดเต็มจอ (คีย์ลัด S)"
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+                searchOpen
+                  ? 'bg-[#ff5a1f]/25 text-[#ffb085] ring-1 ring-[#ff5a1f]/50'
+                  : 'text-slate-200 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <Search className="h-4 w-4" />
+              <span className="hidden md:inline">ค้นหา</span>
+            </button>
+          )}
+
           {embeddedInFullscreen && onToggleUpNext && (
             <button
               type="button"

@@ -172,7 +172,11 @@ export class StemMixerEngine {
     return this.getState();
   }
 
-  async loadBlobs(blobs: Record<StemName, Blob>): Promise<MixerEngineState> {
+  /**
+   * Decodes 4 stem blobs into Web Audio AudioBuffers using the active AudioContext
+   * WITHOUT touching currently playing nodes or buffers (safe for background RAM pre-decode!).
+   */
+  async decodeBlobsToBuffers(blobs: Record<StemName, Blob>): Promise<Record<StemName, AudioBuffer>> {
     const ctx = this.getAudioContext();
     const decodedEntries = await Promise.all(
       STEM_NAMES.map(async (stem) => {
@@ -181,7 +185,11 @@ export class StemMixerEngine {
         return [stem, decoded] as const;
       })
     );
-    const map = Object.fromEntries(decodedEntries) as Record<StemName, AudioBuffer>;
+    return Object.fromEntries(decodedEntries) as Record<StemName, AudioBuffer>;
+  }
+
+  async loadBlobs(blobs: Record<StemName, Blob>): Promise<MixerEngineState> {
+    const map = await this.decodeBlobsToBuffers(blobs);
     return this.loadBuffers(map);
   }
 
@@ -398,6 +406,15 @@ export class StemMixerEngine {
     this.anchorCtxTime = startAt;
     this.isPlaying = true;
 
+    // Ensure masterGain is cleanly restored (prevents leftover fade-in automation sticking low)
+    if (this.masterGain) {
+      const targetGain = Math.max(0, Math.min(1, this.masterVolume / 100));
+      const now = ctx.currentTime;
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
+      this.masterGain.gain.linearRampToValueAtTime(targetGain, startAt + 0.02);
+    }
+
     if (this.backend === 'signalsmith-stretch') {
       await Promise.all(
         MIXER_CHANNELS.map((ch) => {
@@ -419,6 +436,69 @@ export class StemMixerEngine {
 
     this.startEndedWatcher();
     return true;
+  }
+
+  /**
+   * Starts 4-stem playback at the EXACT fresh live timestamp (sampled AFTER AudioContext unlock
+   * and FLAC decoding) with a zero-click smooth linear fade-in so mid-song handoffs from YouTube
+   * audio never jump backwards or pop.
+   */
+  async playSmoothHandoff(
+    getFreshTimeSec: () => number,
+    fadeInMs = 180
+  ): Promise<{ started: boolean; handoffSec: number }> {
+    if (this.backend === 'idle') return { started: false, handoffSec: 0 };
+    const unlocked = await this.unlockAudio();
+    const ctx = this.getAudioContext();
+    if (!unlocked || ctx.state !== 'running') {
+      return { started: false, handoffSec: Math.max(0, getFreshTimeSec()) };
+    }
+
+    if (this.isPlaying) {
+      return { started: true, handoffSec: this.getCurrentTime() };
+    }
+
+    const leadSec = 0.045;
+    const liveSec = Math.max(0, getFreshTimeSec());
+    const maxStart = Math.max(0, this.durationSec - 0.1);
+    const handoffSec = Math.max(0, Math.min(maxStart, liveSec > 0.05 ? liveSec + leadSec : 0));
+
+    const startAt = ctx.currentTime + leadSec;
+    this.anchorInputSec = handoffSec;
+    this.anchorCtxTime = startAt;
+    this.isPlaying = true;
+
+    const targetGain = Math.max(0.0001, Math.min(1, this.masterVolume / 100));
+    if (this.masterGain) {
+      const now = ctx.currentTime;
+      const fadeSec = Math.max(0.02, fadeInMs / 1000);
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setValueAtTime(0.0001, now);
+      this.masterGain.gain.setValueAtTime(0.0001, startAt);
+      this.masterGain.gain.linearRampToValueAtTime(targetGain, startAt + fadeSec);
+    }
+
+    if (this.backend === 'signalsmith-stretch') {
+      await Promise.all(
+        MIXER_CHANNELS.map((ch) => {
+          const node = this.stretchNodes[ch];
+          if (!node) return Promise.resolve();
+          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+          return node.schedule({
+            output: startAt,
+            active: true,
+            input: handoffSec,
+            rate: this.tempoRate,
+            semitones: semi,
+          });
+        })
+      );
+    } else {
+      this.startFallbackSources(startAt, handoffSec);
+    }
+
+    this.startEndedWatcher();
+    return { started: true, handoffSec };
   }
 
   async pause(): Promise<void> {

@@ -205,6 +205,7 @@ export interface QueueItem {
   position: number;
   requestedBy: string;
   requestedDeviceId: string | null;
+  isPriorityJump?: boolean;
   mode: QueueMode;
   status: 'queued' | 'playing' | 'played' | 'removed_to_wishlist';
   createdAt: string;

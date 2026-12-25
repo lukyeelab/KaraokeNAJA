@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   addSongToQueue,
+  checkGuestPriorityJumpQuota,
   getRoomByCode,
   getRoomQueue,
   getSongById,
@@ -89,9 +90,21 @@ export async function POST(
       return NextResponse.json({ error: 'Room not found' }, { status: 404 });
     }
 
-    let allowPlayNext = Boolean(body.playNext);
-    if (allowPlayNext && !room.settings.allowGuestReorder) {
-      allowPlayNext = await verifyHostToken(code, body.hostToken);
+    const isHost = await verifyHostToken(code, body.hostToken);
+    const wantsPlayNext = Boolean(body.playNext);
+    const isGuestJump = wantsPlayNext && !isHost;
+
+    if (isGuestJump) {
+      const quota = await checkGuestPriorityJumpQuota(code, {
+        requestedDeviceId: body.requestedDeviceId,
+        requestedBy: body.requestedBy,
+      });
+      if (!quota.allowed) {
+        return NextResponse.json(
+          { error: quota.reason, code: 'PRIORITY_JUMP_LIMIT' },
+          { status: 409 }
+        );
+      }
     }
 
     const result = await addSongToQueue(code, {
@@ -104,7 +117,8 @@ export async function POST(
       modeOverride: body.modeOverride,
       audioFormatOverride: body.audioFormatOverride,
       replaceExisting: body.replaceExisting,
-      playNext: allowPlayNext,
+      playNext: wantsPlayNext,
+      isGuestPriorityJump: isGuestJump,
     });
 
     // Fire-and-forget Lane 1 dispatch ONLY when urgent and not cached
@@ -147,6 +161,8 @@ export async function PATCH(
         | 'reprocess_format';
       queueItemId?: string;
       hostToken?: string;
+      requestedDeviceId?: string;
+      requestedBy?: string;
       audioFormat?: AudioFormat;
       replaceExisting?: boolean;
     };
@@ -162,13 +178,29 @@ export async function PATCH(
     if (hostOnlyActions.has(body.action) && !isHost) {
       return NextResponse.json({ error: 'Host authorization required' }, { status: 403 });
     }
-    if (!room.settings.allowGuestReorder && !isHost) {
+
+    const isGuestJump = body.action === 'play_next' && !isHost;
+    if (isGuestJump) {
+      const quota = await checkGuestPriorityJumpQuota(code, {
+        requestedDeviceId: body.requestedDeviceId,
+        requestedBy: body.requestedBy,
+      });
+      if (!quota.allowed) {
+        return NextResponse.json(
+          { error: quota.reason, code: 'PRIORITY_JUMP_LIMIT' },
+          { status: 409 }
+        );
+      }
+    } else if (!room.settings.allowGuestReorder && !isHost) {
       return NextResponse.json({ error: 'Host disabled guest queue reorder' }, { status: 403 });
     }
 
     const result = await mutateQueueItem(code, body.action, body.queueItemId, {
       audioFormat: body.audioFormat,
       replaceExisting: body.replaceExisting,
+      markGuestPriorityJump: isGuestJump,
+      guestDeviceId: body.requestedDeviceId,
+      guestRequestedBy: body.requestedBy,
     });
 
     if (result.promotedToLane1SongId) {

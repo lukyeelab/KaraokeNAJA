@@ -5,7 +5,15 @@ const PROFILE_KEY = 'current';
 
 export interface GuestProfile {
   name: string;
+  deviceId: string;
   updatedAt: number;
+}
+
+function createDeviceId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `dev_${crypto.randomUUID()}`;
+  }
+  return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function openGuestDb(): Promise<IDBDatabase> {
@@ -29,20 +37,47 @@ function openGuestDb(): Promise<IDBDatabase> {
 export async function getGuestProfile(): Promise<GuestProfile | null> {
   try {
     const db = await openGuestDb();
-    return await new Promise((resolve, reject) => {
+    const raw = await new Promise<Partial<GuestProfile> | null>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(PROFILE_KEY);
-      req.onsuccess = () => resolve((req.result as GuestProfile | undefined) ?? null);
+      req.onsuccess = () => resolve((req.result as Partial<GuestProfile> | undefined) ?? null);
       req.onerror = () => reject(req.error);
     });
+    if (!raw || !raw.name) return null;
+    if (!raw.deviceId) {
+      return await saveGuestProfile(raw.name, createDeviceId());
+    }
+    return {
+      name: raw.name,
+      deviceId: raw.deviceId,
+      updatedAt: raw.updatedAt ?? Date.now(),
+    };
   } catch {
     return null;
   }
 }
 
-export async function saveGuestProfile(name: string): Promise<GuestProfile> {
+export async function saveGuestProfile(
+  name: string,
+  existingDeviceId?: string | null
+): Promise<GuestProfile> {
   const clean = name.trim().slice(0, 32);
-  const profile: GuestProfile = { name: clean, updatedAt: Date.now() };
+  let deviceId = (existingDeviceId || '').trim();
+  if (!deviceId) {
+    try {
+      const db = await openGuestDb();
+      const prev = await new Promise<Partial<GuestProfile> | null>((resolve) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(PROFILE_KEY);
+        req.onsuccess = () => resolve((req.result as Partial<GuestProfile> | undefined) ?? null);
+        req.onerror = () => resolve(null);
+      });
+      deviceId = prev?.deviceId || createDeviceId();
+    } catch {
+      deviceId = createDeviceId();
+    }
+  }
+  const profile: GuestProfile = { name: clean, deviceId, updatedAt: Date.now() };
   try {
     const db = await openGuestDb();
     await new Promise<void>((resolve, reject) => {
