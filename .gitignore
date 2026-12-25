@@ -24,6 +24,7 @@ worker/separated/
 worker/.cache/
 worker/logs/
 worker/applio/
+worker/bin/
 *.log
 
 # OS / Editor

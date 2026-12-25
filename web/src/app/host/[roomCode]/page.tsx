@@ -184,8 +184,12 @@ export default function HostStagePage() {
     void detectTabletWebGpuCapability().then((r) => active && setTabletCapability(r));
     void refreshWorkerStatus();
     void refreshCacheStats();
+    const workerTimer = setInterval(() => {
+      void refreshWorkerStatus();
+    }, 10000);
     return () => {
       active = false;
+      clearInterval(workerTimer);
     };
   }, [roomCode, refreshCacheStats, refreshWorkerStatus]);
 
@@ -790,6 +794,41 @@ export default function HostStagePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {workerStatus && (
+            <button
+              type="button"
+              onClick={() => void refreshWorkerStatus()}
+              title={
+                workerStatus.homePc.online
+                  ? `${workerStatus.homePc.gpu || 'GPU Worker'} • ${
+                      workerStatus.homePc.currentTaskLabel || 'พร้อมรับงาน'
+                    }${workerStatus.homePc.tunnelConnected ? ' (Cloudflare Tunnel ✓)' : ''}`
+                  : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE • เปิดแอป BandBox AI Studio บนคอมเพื่อเริ่มทำงาน (เพลงที่แยกไว้แล้วยังร้องจาก Drive ได้ปกติ)'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                workerStatus.homePc.online
+                  ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
+                    ? 'border-amber-400/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                    : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'border-rose-400/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  workerStatus.homePc.online
+                    ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
+                      ? 'animate-pulse bg-amber-400'
+                      : 'bg-emerald-400'
+                    : 'bg-rose-400'
+                }`}
+              />
+              {workerStatus.homePc.online
+                ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
+                  ? 'AI: กำลังทำงาน'
+                  : 'AI แยกเสียง: ONLINE'
+                : 'AI แยกเสียง: OFFLINE'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setVoiceOpen(true)}
@@ -940,6 +979,8 @@ export default function HostStagePage() {
             isLoadingStems={isLoadingStems}
             isDispatchingAi={isDispatchingAi}
             hasActiveSong={Boolean(playing)}
+            workerOnline={workerStatus ? workerStatus.homePc.online : null}
+            workerCurrentTask={workerStatus?.homePc.currentTaskLabel ?? null}
             disabled={stageMode === 'karaoke_direct'}
             onLevelChange={(stem, val) => {
               engineRef.current?.setStemLevel(stem, val);

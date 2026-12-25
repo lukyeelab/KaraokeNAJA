@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyHostToken } from '@/lib/data/room-store';
 import { AUDIO_FORMAT_META, STEM_NAMES, type AudioFormat, type StemName } from '@/lib/types';
+import { resolveHomePcWorker } from '@/lib/worker-registry';
 
 const SAFE_KEY_RE = /^[a-zA-Z0-9._-]{1,100}$/;
 const SAFE_VOICE_RE = /^[a-z0-9_-]{2,48}$/;
@@ -73,17 +74,17 @@ export async function GET(req: NextRequest) {
 
   const fallbackMime = AUDIO_FORMAT_META[format].mimeType;
 
-  // Priority 1: Fast LAN / Home PC local disk stem cache
-  const homePcUrl = process.env.HOME_PC_WORKER_URL;
-  if (homePcUrl) {
+  // Priority 1: Fast LAN / Home PC local disk stem cache (or live Tunnel when online)
+  const worker = await resolveHomePcWorker();
+  if (worker.online && worker.url) {
     try {
       const headers: Record<string, string> = {};
       if (process.env.WORKER_AUTH_TOKEN) {
         headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
       }
       const workerEndpoint = voiceId
-        ? `${homePcUrl.replace(/\/$/, '')}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/voice/${encodeURIComponent(voiceId)}`
-        : `${homePcUrl.replace(/\/$/, '')}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(stem)}`;
+        ? `${worker.url}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/voice/${encodeURIComponent(voiceId)}`
+        : `${worker.url}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(stem)}`;
       const workerRes = await fetch(workerEndpoint, {
         method: 'GET',
         headers,

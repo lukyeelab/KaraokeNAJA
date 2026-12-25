@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/data/supabase-client';
+import { resolveHomePcWorker } from '@/lib/worker-registry';
 
 interface DispatchBody {
   song_id: string;
@@ -12,17 +13,6 @@ interface DispatchBody {
   lane?: 1 | 2;
 }
 
-async function isHomePcAlive(baseUrl: string): Promise<boolean> {
-  try {
-    const res = await fetch(`${baseUrl.replace(/\/$/, '')}/health`, {
-      signal: AbortSignal.timeout(1500),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
 export async function POST(req: NextRequest) {
   const body = (await req.json()) as DispatchBody;
   const lane = body.lane ?? 1;
@@ -31,11 +21,11 @@ export async function POST(req: NextRequest) {
     headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
   }
 
-  // Tier 2: Try Home PC (GTX 1060 6GB / Future 12GB via Cloudflare Tunnel) FIRST
-  const homePcUrl = process.env.HOME_PC_WORKER_URL;
-  if (homePcUrl && (await isHomePcAlive(homePcUrl))) {
+  // Tier 2: Try Home PC (GTX 1060 6GB via local LAN or auto-discovered Cloudflare Tunnel) FIRST
+  const homePc = await resolveHomePcWorker();
+  if (homePc.online && homePc.url) {
     try {
-      const res = await fetch(`${homePcUrl.replace(/\/$/, '')}/process`, {
+      const res = await fetch(`${homePc.url}/process`, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -46,7 +36,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true, tier: 'home_pc', lane, worker: workerData });
       }
     } catch {
-      // Fall through to Tier 3 if Lane 1
+      // Fall through to Tier 3 / Supabase queue
     }
   }
 
@@ -111,7 +101,10 @@ export async function POST(req: NextRequest) {
             ok: true,
             tier: 'supabase_queue',
             lane: 1,
-            note: 'ส่งเข้าคิวกลาง Supabase แล้ว — คอมที่บ้าน (GTX 1060) จะดึงไปแยก 4 แทร็กให้อัตโนมัติใน ~4 วินาที (~40 วิเสร็จ)',
+            workerOffline: !homePc.online,
+            note: homePc.online
+              ? 'ส่งเข้าคิวกลาง Supabase แล้ว — คอมที่บ้าน (GTX 1060) จะดึงไปแยก 4 แทร็กให้อัตโนมัติใน ~4 วินาที (~40 วิเสร็จ)'
+              : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE — บันทึกเพลงลงคิวแล้ว จะแยกเสียงทันทีที่เปิดแอป BandBox AI Studio บนคอมครับ',
           },
           { status: 202 }
         );

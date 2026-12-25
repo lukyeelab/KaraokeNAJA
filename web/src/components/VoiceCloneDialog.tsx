@@ -234,6 +234,76 @@ export function VoiceCloneDialog({
     };
   }, [stopMeter]);
 
+  const postVoiceFormData = async (
+    mode: 'import' | 'train',
+    fd: FormData
+  ): Promise<{ ok?: boolean; detail?: string; error?: string }> => {
+    // Request short-lived HMAC ticket to upload large clips/.pth directly to Cloudflare Tunnel
+    // (bypasses Vercel's 4.5 MB Serverless Function payload limit!)
+    try {
+      const ticketRes = await fetch('/api/voices/upload-ticket', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(hostToken ? { 'x-host-token': hostToken } : {}),
+        },
+        body: JSON.stringify({ roomCode, hostToken }),
+      });
+      const ticketData = (await ticketRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        directUpload?: boolean;
+        uploadBaseUrl?: string;
+        ticket?: string | null;
+        error?: string;
+      };
+      if (!ticketRes.ok && ticketData.error) {
+        throw new Error(ticketData.error);
+      }
+      if (ticketData.directUpload && ticketData.uploadBaseUrl) {
+        const directRes = await fetch(
+          `${ticketData.uploadBaseUrl.replace(/\/$/, '')}/voices/${mode}`,
+          {
+            method: 'POST',
+            headers: ticketData.ticket ? { 'X-Upload-Ticket': ticketData.ticket } : undefined,
+            body: fd,
+          }
+        );
+        const directJson = (await directRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          detail?: string;
+          error?: string;
+        };
+        if (!directRes.ok || !directJson.ok) {
+          throw new Error(directJson.detail || directJson.error || 'ส่งไฟล์ไปยัง GPU Worker ไม่สำเร็จ');
+        }
+        return directJson;
+      }
+    } catch (directErr) {
+      // If worker explicitly reported offline/auth error, surface it immediately
+      if (directErr instanceof Error && /OFFLINE|authorization/i.test(directErr.message)) {
+        throw directErr;
+      }
+    }
+
+    const res = await fetch(
+      `/api/voices?mode=${mode}&roomCode=${encodeURIComponent(roomCode)}`,
+      {
+        method: 'POST',
+        headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+        body: fd,
+      }
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      detail?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      throw new Error(data.detail || data.error || 'ส่งข้อมูลไม่สำเร็จ');
+    }
+    return data;
+  };
+
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pthFile) {
@@ -248,18 +318,7 @@ export function VoiceCloneDialog({
       fd.append('pth_file', pthFile);
       if (indexFile) fd.append('index_file', indexFile);
 
-      const res = await fetch(
-        `/api/voices?mode=import&roomCode=${encodeURIComponent(roomCode)}`,
-        {
-          method: 'POST',
-          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
-          body: fd,
-        }
-      );
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
-      if (!res.ok || !data.ok) {
-        throw new Error(data.detail || data.error || 'นำเข้าโมเดลไม่สำเร็จ');
-      }
+      await postVoiceFormData('import', fd);
       setImportName('');
       setPthFile(null);
       setIndexFile(null);
@@ -391,18 +450,7 @@ export function VoiceCloneDialog({
         fd.append('files', item.file);
       }
 
-      const res = await fetch(
-        `/api/voices?mode=train&roomCode=${encodeURIComponent(roomCode)}`,
-        {
-          method: 'POST',
-          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
-          body: fd,
-        }
-      );
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
-      if (!res.ok || !data.ok) {
-        throw new Error(data.detail || data.error || 'เริ่มเทรนโมเดลไม่สำเร็จ');
-      }
+      await postVoiceFormData('train', fd);
       clearTrainClips();
       onToast('ส่งไฟล์เข้าคิวเทรน RVC v2 บนการ์ดจอ GTX 1060 แล้ว! ดูความคืบหน้าสดได้ด้านล่าง');
       setTab('library');
@@ -598,11 +646,17 @@ export function VoiceCloneDialog({
             className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono-tech font-semibold ${
               statusData?.rvc.ready
                 ? 'bg-emerald-500/20 text-emerald-300'
-                : 'bg-amber-500/20 text-amber-200'
+                : loadingStatus
+                  ? 'bg-amber-500/20 text-amber-200'
+                  : 'bg-rose-500/20 text-rose-200'
             }`}
           >
             <Cpu className="h-3 w-3" />
-            {statusData?.rvc.ready ? 'RVC v2 READY' : loadingStatus ? 'CHECKING...' : 'WORKER OFFLINE'}
+            {statusData?.rvc.ready
+              ? 'RVC v2 READY'
+              : loadingStatus
+                ? 'CHECKING...'
+                : 'AI WORKER: OFFLINE'}
           </span>
         </div>
       </div>

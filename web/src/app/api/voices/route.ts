@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyHostToken } from '@/lib/data/room-store';
+import { resolveHomePcWorker } from '@/lib/worker-registry';
+
+const OFFLINE_MSG =
+  'AI แยกเสียง & RVC บนคอมที่บ้านปิดอยู่ (OFFLINE) — เปิดแอป BandBox AI Studio บนคอมแล้วกดเริ่มทำงานครับ';
 
 function workerHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -17,17 +21,17 @@ async function authorizeHost(req: NextRequest, roomCode: string): Promise<boolea
 }
 
 export async function GET() {
-  const homePcUrl = process.env.HOME_PC_WORKER_URL;
-  if (!homePcUrl) {
+  const worker = await resolveHomePcWorker();
+  if (!worker.online || !worker.url) {
     return NextResponse.json(
-      { ok: false, error: 'HOME_PC_WORKER_URL ยังไม่ได้ตั้งค่า' },
-      { status: 503 }
+      { ok: false, offline: true, error: OFFLINE_MSG },
+      { status: 503, headers: { 'Cache-Control': 'no-store' } }
     );
   }
   try {
-    const res = await fetch(`${homePcUrl.replace(/\/$/, '')}/voices`, {
+    const res = await fetch(`${worker.url}/voices`, {
       headers: workerHeaders(),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(10000),
     });
     const data = await res.json().catch(() => ({ ok: false, error: 'Invalid worker response' }));
     return NextResponse.json(data, {
@@ -38,7 +42,8 @@ export async function GET() {
     return NextResponse.json(
       {
         ok: false,
-        error: err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อคอมที่บ้าน (GPU Worker) ได้',
+        offline: true,
+        error: err instanceof Error ? err.message : OFFLINE_MSG,
       },
       { status: 503 }
     );
@@ -46,12 +51,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const homePcUrl = process.env.HOME_PC_WORKER_URL;
-  if (!homePcUrl) {
-    return NextResponse.json(
-      { ok: false, error: 'HOME_PC_WORKER_URL ยังไม่ได้ตั้งค่า' },
-      { status: 503 }
-    );
+  const worker = await resolveHomePcWorker();
+  if (!worker.online || !worker.url) {
+    return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
   }
 
   const sp = req.nextUrl.searchParams;
@@ -68,7 +70,7 @@ export async function POST(req: NextRequest) {
     }
     const reclean = sp.get('reclean') === 'true';
     try {
-      const target = `${homePcUrl.replace(/\/$/, '')}/voices/${encodeURIComponent(voiceId)}/resume${reclean ? '?reclean=true' : ''}`;
+      const target = `${worker.url}/voices/${encodeURIComponent(voiceId)}/resume${reclean ? '?reclean=true' : ''}`;
       const res = await fetch(target, {
         method: 'POST',
         headers: workerHeaders(),
@@ -90,7 +92,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: 'Missing voiceId' }, { status: 400 });
     }
     try {
-      const target = `${homePcUrl.replace(/\/$/, '')}/voices/${encodeURIComponent(voiceId)}/sync-drive`;
+      const target = `${worker.url}/voices/${encodeURIComponent(voiceId)}/sync-drive`;
       const res = await fetch(target, {
         method: 'POST',
         headers: workerHeaders(),
@@ -110,7 +112,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const formData = await req.formData();
-    const target = `${homePcUrl.replace(/\/$/, '')}/voices/${mode}`;
+    const target = `${worker.url}/voices/${mode}`;
     const res = await fetch(target, {
       method: 'POST',
       headers: workerHeaders(),
@@ -128,12 +130,9 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const homePcUrl = process.env.HOME_PC_WORKER_URL;
-  if (!homePcUrl) {
-    return NextResponse.json(
-      { ok: false, error: 'HOME_PC_WORKER_URL ยังไม่ได้ตั้งค่า' },
-      { status: 503 }
-    );
+  const worker = await resolveHomePcWorker();
+  if (!worker.online || !worker.url) {
+    return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
   }
 
   const sp = req.nextUrl.searchParams;
@@ -147,14 +146,11 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
-    const res = await fetch(
-      `${homePcUrl.replace(/\/$/, '')}/voices/${encodeURIComponent(voiceId)}`,
-      {
-        method: 'DELETE',
-        headers: workerHeaders(),
-        signal: AbortSignal.timeout(15000),
-      }
-    );
+    const res = await fetch(`${worker.url}/voices/${encodeURIComponent(voiceId)}`, {
+      method: 'DELETE',
+      headers: workerHeaders(),
+      signal: AbortSignal.timeout(15000),
+    });
     const data = await res.json().catch(() => ({ ok: false }));
     return NextResponse.json(data, { status: res.status });
   } catch (err) {

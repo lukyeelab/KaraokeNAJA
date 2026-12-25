@@ -204,11 +204,15 @@ export interface WorkerHealthStatus {
   homePc: {
     configured: boolean;
     online: boolean;
+    explicitlyOffline?: boolean;
+    tunnelConnected?: boolean;
     gpu?: string;
     vramGb?: number;
     vramProfile?: string;
     busyLane1?: boolean;
     busyLane2?: boolean;
+    currentTaskLabel?: string | null;
+    lastSeenAt?: string | null;
   };
   modal: {
     configured: boolean;

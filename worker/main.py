@@ -9,9 +9,12 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import re
 import shutil
 import sys
+import time
 import traceback
 import uuid
 from contextlib import asynccontextmanager
@@ -20,7 +23,8 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import requests
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -63,6 +67,7 @@ state = {
     "busy_lane1": False,
     "busy_lane2": False,
     "current_song_id": None,
+    "current_task_label": None,
     "supabase_poller_alive": False,
     "last_poll_ok_at": None,
     "last_poll_error": None,
@@ -117,12 +122,40 @@ class ConvertSongVoiceRequest(BaseModel):
     add_studio_reverb: bool = True
 
 
-def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
+def _is_valid_upload_ticket(ticket: Optional[str]) -> bool:
+    if not ticket or not config.worker_auth_token or "." not in ticket:
+        return False
+    parts = ticket.strip().split(".", 1)
+    if len(parts) != 2:
+        return False
+    exp_str, sig = parts
+    try:
+        exp_ts = int(exp_str)
+    except ValueError:
+        return False
+    if exp_ts < int(time.time()):
+        return False
+    expected_sig = hmac.new(
+        config.worker_auth_token.encode("utf-8"),
+        f"bandbox:{exp_ts}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(sig.lower(), expected_sig.lower())
+
+
+def _verify_token(
+    authorization: Optional[str] = Header(default=None),
+    x_upload_ticket: Optional[str] = Header(default=None),
+    ticket: Optional[str] = Query(default=None),
+) -> None:
     if not config.worker_auth_token:
         return
     expected = f"Bearer {config.worker_auth_token}"
-    if authorization != expected:
-        raise HTTPException(status_code=401, detail="Invalid worker auth token")
+    if authorization == expected:
+        return
+    if _is_valid_upload_ticket(x_upload_ticket) or _is_valid_upload_ticket(ticket):
+        return
+    raise HTTPException(status_code=401, detail="Invalid worker auth token")
 
 
 def _supabase_headers() -> dict[str, str]:
@@ -375,6 +408,7 @@ async def _lane1_worker_loop() -> None:
         async with lane1_lock:
             state["busy_lane1"] = True
             state["current_song_id"] = req.song_id
+            state["current_task_label"] = f"กำลังแยก 4 แทร็ก: {req.title or req.canonical_key}"
             work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
             try:
                 fetched = await asyncio.to_thread(
@@ -407,6 +441,7 @@ async def _lane1_worker_loop() -> None:
                 queued_song_ids.discard(req.song_id)
                 state["busy_lane1"] = False
                 state["current_song_id"] = None
+                state["current_task_label"] = None
                 lane1_queue.task_done()
 
 
@@ -433,6 +468,7 @@ async def _lane2_idle_loop() -> None:
                     else:
                         state["busy_lane2"] = True
                     state["current_song_id"] = job["song_id"]
+                    state["current_task_label"] = f"กำลังแยก 4 แทร็ก: {job.get('title') or job.get('canonical_key') or ''}"
                     work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
                     try:
                         fetched = await asyncio.to_thread(
@@ -475,6 +511,7 @@ async def _lane2_idle_loop() -> None:
                         state["busy_lane1"] = False
                         state["busy_lane2"] = False
                         state["current_song_id"] = None
+                        state["current_task_label"] = None
             except asyncio.CancelledError:
                 raise
             except Exception as loop_exc:
@@ -502,6 +539,18 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="BandBox Karaoke Local GPU Worker", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "https://karaokeforlukyee.vercel.app",
+    ],
+    allow_origin_regex=r"^https://.*\.vercel\.app$",
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/search")
@@ -574,6 +623,10 @@ def health() -> dict:
         "busy_lane1": state["busy_lane1"],
         "busy_lane2": state["busy_lane2"],
         "current_song_id": state["current_song_id"],
+        "current_task_label": state["current_task_label"],
+        "training_voice_id": voice_jobs_state["training_voice_id"],
+        "converting_song_id": voice_jobs_state["converting_song_id"],
+        "converting_stage": voice_jobs_state["converting_stage"],
         "lane2_idle_enabled": config.enable_lane2_idle,
         "poll_interval_sec": config.lane2_poll_interval_sec,
         "supabase_poller_alive": state["supabase_poller_alive"],

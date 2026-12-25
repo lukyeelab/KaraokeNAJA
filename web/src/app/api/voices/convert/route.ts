@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyHostToken } from '@/lib/data/room-store';
+import { resolveHomePcWorker } from '@/lib/worker-registry';
 
 export async function POST(req: NextRequest) {
-  const homePcUrl = process.env.HOME_PC_WORKER_URL;
-  if (!homePcUrl) {
+  const worker = await resolveHomePcWorker();
+  if (!worker.online || !worker.url) {
     return NextResponse.json(
-      { ok: false, error: 'HOME_PC_WORKER_URL ยังไม่ได้ตั้งค่า' },
+      {
+        ok: false,
+        offline: true,
+        error: 'AI แยกเสียง & RVC บนคอมที่บ้านปิดอยู่ (OFFLINE) — เปิดแอป BandBox AI Studio บนคอมแล้วกดเริ่มทำงานครับ',
+      },
       { status: 503 }
     );
   }
@@ -34,7 +39,7 @@ export async function POST(req: NextRequest) {
     void _rc;
     void _ht;
 
-    const res = await fetch(`${homePcUrl.replace(/\/$/, '')}/voices/convert-song`, {
+    const res = await fetch(`${worker.url}/voices/convert-song`, {
       method: 'POST',
       headers,
       body: JSON.stringify(workerPayload),

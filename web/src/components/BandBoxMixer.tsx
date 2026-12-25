@@ -48,6 +48,8 @@ interface BandBoxMixerProps {
   isLoadingStems?: boolean;
   isDispatchingAi?: boolean;
   hasActiveSong?: boolean;
+  workerOnline?: boolean | null;
+  workerCurrentTask?: string | null;
   disabled?: boolean;
   onLevelChange: (stem: StemName, value: number) => void;
   onToggleMute: (stem: StemName) => void;
@@ -107,6 +109,8 @@ export function BandBoxMixer({
   isLoadingStems,
   isDispatchingAi,
   hasActiveSong,
+  workerOnline,
+  workerCurrentTask,
   disabled,
   onLevelChange,
   onToggleMute,
@@ -237,13 +241,30 @@ export function BandBoxMixer({
             </span>
           </div>
         ) : hasActiveSong ? (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs ${
+              workerOnline === false
+                ? 'border-rose-400/35 bg-rose-500/10 text-rose-100'
+                : 'border-amber-400/30 bg-amber-500/10 text-amber-100'
+            }`}
+          >
             <div className="flex min-w-0 flex-1 items-start gap-2">
-              <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              <Cpu
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  workerOnline === false ? 'text-rose-300' : 'text-amber-300'
+                }`}
+              />
               <div className="min-w-0">
                 <p className="font-semibold">
-                  ตอนนี้กำลังเล่นเสียงจาก YouTube ปกติ จึงยังปรับแยกชิ้นไม่ได้ (รอแยก 4 แทร็กก่อน)
+                  {workerOnline === false
+                    ? 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE — เปิดแอป BandBox AI Studio บนคอมเพื่อเริ่มแยก 4 แทร็ก'
+                    : 'ตอนนี้กำลังเล่นเสียงจาก YouTube ปกติ จึงยังปรับแยกชิ้นไม่ได้ (รอแยก 4 แทร็กก่อน)'}
                 </p>
+                {workerOnline === true && workerCurrentTask && (
+                  <p className="mt-0.5 truncate text-[11px] text-amber-200/90">
+                    งานที่คอมบ้านกำลังทำอยู่: {workerCurrentTask}
+                  </p>
+                )}
                 {songErrorMessage && (
                   <p className="mt-0.5 truncate text-[11px] text-rose-300">
                     สาเหตุล่าสุด: {songErrorMessage}
@@ -258,7 +279,9 @@ export function BandBoxMixer({
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#ff5a1f] px-3.5 py-2 text-xs font-bold text-white shadow-lg shadow-[#ff5a1f]/30 transition hover:bg-[#ff6d38]"
               >
                 <Zap className="h-3.5 w-3.5" />
-                แยก 4 แทร็กด้วย GTX 1060 ตอนนี้
+                {workerOnline === false
+                  ? 'ฝากคิวไว้แยกเมื่อเปิดคอม'
+                  : 'แยก 4 แทร็กด้วย GTX 1060 ตอนนี้'}
               </button>
             )}
           </div>

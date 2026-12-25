@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyHostToken } from '@/lib/data/room-store';
+import { createWorkerUploadTicket, resolveHomePcWorker } from '@/lib/worker-registry';
 
 export async function GET(req: NextRequest) {
-  const homePcUrl = process.env.HOME_PC_WORKER_URL;
-  if (!homePcUrl) {
+  const worker = await resolveHomePcWorker();
+  if (!worker.online || !worker.url) {
     return NextResponse.json(
-      { error: 'ต้องเปิดคอมที่บ้าน (GPU Worker) เพื่อรวมไฟล์เพลงเต็ม' },
+      { error: 'AI แยกเสียง & RVC บนคอมที่บ้านปิดอยู่ (OFFLINE) — เปิดแอป BandBox AI Studio บนคอมเพื่อรวมไฟล์เพลงเต็ม' },
       { status: 503 }
     );
   }
@@ -26,12 +27,20 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // On Vercel via Cloudflare Tunnel, redirect directly to the signed HTTPS worker download URL
+  // so large 30-50 MB FLAC/MP3 files download at full speed without serverless payload limits.
+  if (worker.publicUrl && !worker.url.startsWith('http://127.0.0.1') && !worker.url.startsWith('http://localhost')) {
+    const ticket = createWorkerUploadTicket(300);
+    const directUrl = `${worker.publicUrl}/voices/export-full/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(voiceId)}?out_format=${outFormat}${ticket ? `&ticket=${encodeURIComponent(ticket)}` : ''}`;
+    return NextResponse.redirect(directUrl, 302);
+  }
+
   try {
     const headers: Record<string, string> = {};
     if (process.env.WORKER_AUTH_TOKEN) {
       headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
     }
-    const url = `${homePcUrl.replace(/\/$/, '')}/voices/export-full/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(voiceId)}?out_format=${outFormat}`;
+    const url = `${worker.url}/voices/export-full/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(voiceId)}?out_format=${outFormat}`;
     const workerRes = await fetch(url, {
       method: 'GET',
       headers,
@@ -49,10 +58,7 @@ export async function GET(req: NextRequest) {
     const safeBase = rawTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 70) || canonicalKey;
     const downloadName = `${safeBase}_AI_Cover.${outFormat}`;
     const resHeaders = new Headers();
-    resHeaders.set(
-      'Content-Type',
-      outFormat === 'flac' ? 'audio/flac' : 'audio/mpeg'
-    );
+    resHeaders.set('Content-Type', outFormat === 'flac' ? 'audio/flac' : 'audio/mpeg');
     resHeaders.set(
       'Content-Disposition',
       `attachment; filename="ai_cover.${outFormat}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`

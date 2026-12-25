@@ -1,0 +1,690 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BandBox AI Studio — GPU Worker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Prompt:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #171f30;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #ff5a1f;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+      --cyan: #22d3ee;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Prompt', 'Segoe UI', 'Leelawadee UI', sans-serif;
+      background:
+        radial-gradient(640px 320px at 8% -10%, rgba(255, 90, 31, 0.14), transparent 60%),
+        radial-gradient(560px 320px at 95% 0%, rgba(34, 211, 238, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 20px 22px 24px;
+      user-select: none;
+    }
+    .mono { font-family: 'JetBrains Mono', Consolas, monospace; }
+    .shell {
+      max-width: 920px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Top Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+    .logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #ff5a1f, #e11d48);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+      font-weight: 700;
+      font-size: 16px;
+      color: #fff;
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+    .brand p { font-size: 13px; color: var(--muted); }
+    .top-actions { display: flex; gap: 8px; }
+
+    button, a.btn {
+      font-family: inherit;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.05);
+      color: var(--text);
+      border-radius: 11px;
+      padding: 8px 13px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      transition: background 0.15s, border-color 0.15s, transform 0.1s, opacity 0.15s;
+    }
+    button:hover, a.btn:hover { background: rgba(255,255,255,0.10); }
+    button:active { transform: scale(0.98); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-danger-ghost { color: #fda4af; border-color: rgba(244, 63, 94, 0.30); background: rgba(244, 63, 94, 0.08); }
+    .btn-danger-ghost:hover { background: rgba(244, 63, 94, 0.18); }
+
+    /* Hero Control Card */
+    .hero {
+      background: linear-gradient(180deg, rgba(23, 31, 48, 0.92), rgba(18, 24, 38, 0.96));
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    .hero-left { display: flex; align-items: center; gap: 14px; min-width: 260px; flex: 1; }
+    .status-orb {
+      width: 14px; height: 14px; border-radius: 999px; flex-shrink: 0;
+      position: relative;
+    }
+    .status-orb::after {
+      content: ''; position: absolute; inset: -5px; border-radius: 999px;
+      opacity: 0.35; animation: pulse 2s infinite;
+    }
+    @keyframes pulse { 0%, 100% { transform: scale(0.9); opacity: 0.4; } 50% { transform: scale(1.45); opacity: 0; } }
+    .orb-online { background: var(--emerald); } .orb-online::after { background: var(--emerald); }
+    .orb-busy { background: var(--amber); } .orb-busy::after { background: var(--amber); }
+    .orb-starting { background: var(--cyan); } .orb-starting::after { background: var(--cyan); }
+    .orb-offline { background: var(--rose); } .orb-offline::after { animation: none; opacity: 0.18; background: var(--rose); }
+
+    .hero-title { font-size: 18px; font-weight: 700; line-height: 1.3; }
+    .hero-sub { font-size: 14px; color: var(--muted); margin-top: 3px; }
+
+    .hero-controls { display: flex; align-items: center; gap: 8px; }
+    .btn-primary-stop {
+      background: linear-gradient(135deg, #e11d48, #be123c);
+      border-color: rgba(251, 113, 133, 0.45);
+      color: #fff;
+      padding: 11px 18px;
+      font-size: 14px;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+    }
+    .btn-primary-stop:hover { filter: brightness(1.08); background: linear-gradient(135deg, #e11d48, #be123c); }
+    .btn-primary-start {
+      background: linear-gradient(135deg, #10b981, #059669);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #042f2e;
+      padding: 11px 20px;
+      font-size: 14px;
+      font-weight: 700;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+    }
+    .btn-primary-start:hover { filter: brightness(1.08); background: linear-gradient(135deg, #10b981, #059669); }
+
+    /* 2x2 Status Grid */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 680px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-label {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .pill {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+    .pill-ok { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+    .pill-warn { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+    .pill-off { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+    .pill-info { background: rgba(34, 211, 238, 0.14); color: #67e8f9; }
+
+    .card-main { font-size: 15px; font-weight: 600; color: #fff; }
+    .card-meta { font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+
+    .bar-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #ff5a1f, #f59e0b);
+      transition: width 0.35s ease;
+    }
+    .bar-fill-gpu { background: linear-gradient(90deg, #22d3ee, #3b82f6); }
+
+    .stat-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .stat-row strong { color: var(--text); font-weight: 600; }
+
+    .url-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(0, 0, 0, 0.30);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 10px;
+      padding: 7px 10px;
+      user-select: text;
+    }
+    .url-text {
+      flex: 1;
+      font-size: 12px;
+      color: #a5f3fc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .btn-xs { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
+
+    .mini-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .mini-box {
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 11px;
+      padding: 9px 10px;
+      text-align: center;
+    }
+    .mini-num { font-size: 20px; font-weight: 700; color: #fff; }
+    .mini-lbl { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    /* Activity Feed & Collapsible Log */
+    .activity-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .activity-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 13.5px;
+      color: #cbd5e1;
+      padding: 6px 9px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.025);
+    }
+    .activity-time { font-size: 12px; color: var(--muted); flex-shrink: 0; }
+    .dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; }
+    .dot-success { background: var(--emerald); }
+    .dot-warn { background: var(--amber); }
+    .dot-error { background: var(--rose); }
+    .dot-info { background: var(--cyan); }
+
+    .log-panel {
+      display: none;
+      margin-top: 8px;
+      background: #070a10;
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 11px;
+      padding: 10px 12px;
+      max-height: 200px;
+      overflow-y: auto;
+      font-size: 12px;
+      line-height: 1.55;
+      color: #94a3b8;
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: text;
+    }
+    .log-panel.open { display: block; }
+
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%) translateY(16px);
+      background: #1e293b;
+      border: 1px solid rgba(255,255,255,0.14);
+      color: #fff;
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.2s ease;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">AI</div>
+        <div>
+          <h1>BandBox AI Studio</h1>
+          <p>ควบคุมตัวแยกเสียง 4 แทร็ก &amp; โคลนเสียง RVC บนคอมที่บ้าน</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <a id="vercelLink" class="btn" href="https://karaokeforlukyee.vercel.app" target="_blank" rel="noreferrer">
+          เปิดเว็บ Vercel ↗
+        </a>
+        <button id="btnShutdown" class="btn-danger-ghost" type="button" onclick="shutdownApp()">
+          ปิดโปรแกรม
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Hero Status & Start/Stop Control -->
+    <section class="hero">
+      <div class="hero-left">
+        <div id="statusOrb" class="status-orb orb-starting"></div>
+        <div>
+          <div id="heroTitle" class="hero-title">กำลังเชื่อมต่อระบบ AI...</div>
+          <div id="heroSub" class="hero-sub">รอรับสถานะจากการ์ดจอและ Cloudflare Tunnel</div>
+        </div>
+      </div>
+      <div class="hero-controls">
+        <button id="btnToggle" class="btn-primary-stop" type="button" onclick="toggleService()">
+          หยุด AI ชั่วคราว
+        </button>
+        <button id="btnRestart" type="button" onclick="restartService()" title="รีสตาร์ท AI Worker & Tunnel">
+          ↻ รีสตาร์ท
+        </button>
+      </div>
+    </section>
+
+    <!-- 2x2 Clear Status Cards -->
+    <div class="grid">
+      <!-- 1. GPU Card -->
+      <article class="card">
+        <div class="card-head">
+          <span class="card-label">การ์ดจอประมวลผล (GPU)</span>
+          <span id="gpuTempPill" class="pill pill-info mono">--°C</span>
+        </div>
+        <div id="gpuName" class="card-main">NVIDIA GeForce GTX 1060 6GB</div>
+        <div class="bar-track">
+          <div id="vramBar" class="bar-fill bar-fill-gpu" style="width: 10%"></div>
+        </div>
+        <div class="stat-row">
+          <span>VRAM ที่ใช้งาน: <strong id="vramText" class="mono">-- / -- GB</strong></span>
+          <span>โหลด GPU: <strong id="gpuLoadText" class="mono">--%</strong></span>
+        </div>
+      </article>
+
+      <!-- 2. Vercel / Cloudflare Tunnel Card -->
+      <article class="card">
+        <div class="card-head">
+          <span class="card-label">เชื่อมต่อเว็บ Vercel (นอกบ้าน)</span>
+          <span id="tunnelPill" class="pill pill-warn">กำลังเชื่อมต่อ...</span>
+        </div>
+        <div id="tunnelDesc" class="card-main">Cloudflare HTTPS Tunnel</div>
+        <div class="url-box">
+          <span id="tunnelUrl" class="url-text mono">กำลังสร้างลิงก์เชื่อมต่ออัตโนมัติ...</span>
+          <button id="btnCopyUrl" class="btn-xs" type="button" onclick="copyTunnelUrl()" disabled>คัดลอก</button>
+        </div>
+        <div class="stat-row">
+          <span>ซิงก์สถานะขึ้น Vercel: <strong id="syncText">กำลังเช็ก...</strong></span>
+          <span id="hbText" class="mono">--:--:--</span>
+        </div>
+      </article>
+
+      <!-- 3. Active Task Card -->
+      <article class="card">
+        <div class="card-head">
+          <span class="card-label">งานที่กำลังทำตอนนี้</span>
+          <span id="taskPill" class="pill pill-ok">ว่าง</span>
+        </div>
+        <div id="taskTitle" class="card-main">พร้อมรับคำสั่งจากเว็บ Vercel</div>
+        <div id="taskBarWrap" class="bar-track" style="display:none">
+          <div id="taskBar" class="bar-fill" style="width: 0%"></div>
+        </div>
+        <div id="taskMeta" class="card-meta">
+          รองรับทั้งแยก 4 แทร็ก FLAC, เทรนโมเดลเสียง และแปลงเสียง RVC จากข้างนอกบ้าน
+        </div>
+      </article>
+
+      <!-- 4. Queue & Library Summary Card -->
+      <article class="card">
+        <div class="card-head">
+          <span class="card-label">สรุปคิวเพลง &amp; คลังโมเดล</span>
+          <span id="drivePill" class="pill pill-ok">Drive 5TB ✓</span>
+        </div>
+        <div class="mini-stats">
+          <div class="mini-box">
+            <div id="cntPending" class="mini-num mono">0</div>
+            <div class="mini-lbl">รอแยกในคิว</div>
+          </div>
+          <div class="mini-box">
+            <div id="cntReady" class="mini-num mono">0</div>
+            <div class="mini-lbl">แยกเสร็จแล้ว</div>
+          </div>
+          <div class="mini-box">
+            <div id="cntVoices" class="mini-num mono">0</div>
+            <div class="mini-lbl">โมเดลเสียง RVC</div>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <!-- Compact Activity + Optional Collapsible System Log -->
+    <section class="card">
+      <div class="card-head">
+        <span class="card-label">ความเคลื่อนไหวล่าสุด</span>
+        <button id="btnToggleLog" class="btn-xs" type="button" onclick="toggleLogs()">
+          ดู Log ระบบ
+        </button>
+      </div>
+      <ul id="activityList" class="activity-list">
+        <li class="activity-item">
+          <span class="dot dot-info"></span>
+          <span class="activity-time mono">--:--:--</span>
+          <span>กำลังโหลดข้อมูล...</span>
+        </li>
+      </ul>
+      <pre id="logPanel" class="log-panel mono"></pre>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let latestState = null;
+    let actionBusy = false;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function toggleLogs() {
+      const panel = document.getElementById('logPanel');
+      const btn = document.getElementById('btnToggleLog');
+      const isOpen = panel.classList.toggle('open');
+      btn.textContent = isOpen ? 'ซ่อน Log ระบบ' : 'ดู Log ระบบ';
+      if (isOpen) panel.scrollTop = panel.scrollHeight;
+    }
+
+    async function copyTunnelUrl() {
+      const url = latestState?.tunnel?.url;
+      if (!url) return;
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast('คัดลอกลิงก์ Tunnel แล้ว');
+      } catch {
+        showToast('คัดลอกไม่สำเร็จ');
+      }
+    }
+
+    async function toggleService() {
+      if (actionBusy || !latestState) return;
+      const isOff = latestState.status === 'offline' || !latestState.desiredRunning;
+      const endpoint = isOff ? '/api/start' : '/api/stop';
+      actionBusy = true;
+      updateButtons();
+      try {
+        const res = await fetch(endpoint, { method: 'POST' });
+        const data = await res.json();
+        if (data.state) render(data.state);
+        showToast(isOff ? 'กำลังเปิดระบบ AI & เชื่อมต่อ Vercel...' : 'หยุด AI แล้ว — หน้าเว็บ Vercel จะแสดง OFFLINE ทันที');
+      } catch {
+        showToast('ส่งคำสั่งไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
+    async function restartService() {
+      if (actionBusy) return;
+      actionBusy = true;
+      updateButtons();
+      showToast('กำลังรีสตาร์ทระบบ AI...');
+      try {
+        const res = await fetch('/api/restart', { method: 'POST' });
+        const data = await res.json();
+        if (data.state) render(data.state);
+      } catch {
+        showToast('รีสตาร์ทไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
+    async function shutdownApp() {
+      if (actionBusy) return;
+      if (!confirm('ปิดโปรแกรม BandBox AI Studio และตั้งสถานะ AI บน Vercel เป็น OFFLINE ใช่ไหมครับ?')) return;
+      actionBusy = true;
+      updateButtons();
+      try {
+        await fetch('/api/shutdown', { method: 'POST' });
+        document.getElementById('heroTitle').textContent = 'ปิดโปรแกรมเรียบร้อย (OFFLINE)';
+        document.getElementById('heroSub').textContent = 'สามารถปิดหน้าต่างนี้ได้เลยครับ';
+        setTimeout(() => window.close(), 600);
+      } catch {
+        window.close();
+      }
+    }
+
+    function updateButtons() {
+      const btnToggle = document.getElementById('btnToggle');
+      const btnRestart = document.getElementById('btnRestart');
+      const btnShutdown = document.getElementById('btnShutdown');
+      btnToggle.disabled = actionBusy;
+      btnRestart.disabled = actionBusy;
+      btnShutdown.disabled = actionBusy;
+      if (!latestState) return;
+
+      const isOff = latestState.status === 'offline' || !latestState.desiredRunning;
+      if (isOff) {
+        btnToggle.className = 'btn-primary-start';
+        btnToggle.textContent = actionBusy ? 'กำลังเปิด...' : '▶ เปิดระบบ AI & เชื่อม Vercel';
+      } else {
+        btnToggle.className = 'btn-primary-stop';
+        btnToggle.textContent = actionBusy ? 'กำลังหยุด...' : '⏸ หยุด AI (ตั้งเป็น Offline)';
+      }
+    }
+
+    function render(s) {
+      latestState = s;
+      const orb = document.getElementById('statusOrb');
+      const heroTitle = document.getElementById('heroTitle');
+      const heroSub = document.getElementById('heroSub');
+
+      if (s.status === 'online') {
+        orb.className = 'status-orb orb-online';
+        heroTitle.textContent = 'ออนไลน์ • พร้อมรับงานจากเว็บ Vercel';
+        heroSub.textContent = s.tunnel.url
+          ? 'เชื่อมต่อ Vercel สำเร็จ — กดแยก 4 แทร็ก, เทรนเสียง และแปลงเสียง RVC จากนอกบ้านได้ทันที'
+          : 'AI Worker พร้อมใช้งานบนเครื่อง (กำลังเชื่อม Cloudflare Tunnel...)';
+      } else if (s.status === 'busy') {
+        orb.className = 'status-orb orb-busy';
+        heroTitle.textContent = 'กำลังประมวลผลด้วยการ์ดจอ GTX 1060';
+        heroSub.textContent = s.activeTask.label || 'กำลังแยกเสียง / ประมวลผลโมเดล RVC...';
+      } else if (s.status === 'starting') {
+        orb.className = 'status-orb orb-starting';
+        heroTitle.textContent = 'กำลังเปิดระบบ AI Worker...';
+        heroSub.textContent = 'กำลังโหลดโมเดลและเชื่อมต่อ Cloudflare HTTPS Tunnel (รอ ~5 วิ)';
+      } else {
+        orb.className = 'status-orb orb-offline';
+        heroTitle.textContent = 'ออฟไลน์ • หยุดทำงานชั่วคราว';
+        heroSub.textContent = s.lastError
+          ? `หยุดทำงาน: ${s.lastError}`
+          : 'หน้าเว็บ Vercel แสดงสถานะ OFFLINE แล้ว (คืนแรมการ์ดจอ 100%) • กดปุ่มสีเขียวเพื่อเปิดใหม่';
+      }
+
+      updateButtons();
+
+      // GPU
+      const gpu = s.gpu || {};
+      const usedGb = ((gpu.vramUsedMb || 0) / 1024).toFixed(1);
+      const totalGb = ((gpu.vramTotalMb || 6144) / 1024).toFixed(1);
+      const vramPct = Math.min(100, Math.round(((gpu.vramUsedMb || 0) / Math.max(1, gpu.vramTotalMb || 6144)) * 100));
+      document.getElementById('gpuName').textContent = gpu.name || 'NVIDIA GeForce GTX 1060 6GB';
+      document.getElementById('vramBar').style.width = `${Math.max(4, vramPct)}%`;
+      document.getElementById('vramText').textContent = `${usedGb} / ${totalGb} GB`;
+      document.getElementById('gpuLoadText').textContent = `${gpu.utilPct || 0}%`;
+      document.getElementById('gpuTempPill').textContent = `${gpu.tempC || '--'}°C`;
+
+      // Tunnel & Vercel Sync
+      const tPill = document.getElementById('tunnelPill');
+      const tUrlEl = document.getElementById('tunnelUrl');
+      const btnCopy = document.getElementById('btnCopyUrl');
+      if (s.tunnel.status === 'online' && s.tunnel.url) {
+        tPill.className = 'pill pill-ok';
+        tPill.textContent = 'เชื่อมต่อแล้ว ✓';
+        tUrlEl.textContent = s.tunnel.url;
+        btnCopy.disabled = false;
+      } else if (s.tunnel.status === 'connecting') {
+        tPill.className = 'pill pill-warn';
+        tPill.textContent = 'กำลังเชื่อมต่อ...';
+        tUrlEl.textContent = 'กำลังเปิดช่องทาง Cloudflare HTTPS...';
+        btnCopy.disabled = true;
+      } else {
+        tPill.className = 'pill pill-off';
+        tPill.textContent = 'ตัดการเชื่อมต่อ';
+        tUrlEl.textContent = 'ออฟไลน์ — ปิดการเชื่อมต่อภายนอกอยู่';
+        btnCopy.disabled = true;
+      }
+      document.getElementById('syncText').textContent = s.sync.supabaseSynced
+        ? 'ซิงก์อัตโนมัติ ✓'
+        : 'รอซิงก์...';
+      document.getElementById('hbText').textContent = s.sync.lastHeartbeatAt || '--:--:--';
+      if (s.vercelUrl) {
+        document.getElementById('vercelLink').href = s.vercelUrl;
+      }
+
+      // Active Task
+      const taskPill = document.getElementById('taskPill');
+      const taskTitle = document.getElementById('taskTitle');
+      const taskMeta = document.getElementById('taskMeta');
+      const taskBarWrap = document.getElementById('taskBarWrap');
+      const taskBar = document.getElementById('taskBar');
+      if (s.status === 'offline') {
+        taskPill.className = 'pill pill-off';
+        taskPill.textContent = 'หยุดทำงาน';
+        taskTitle.textContent = 'ระบบปิดอยู่ชั่วคราว';
+        taskBarWrap.style.display = 'none';
+        taskMeta.textContent = 'เพลงที่เคยแยกเก็บไว้บน Google Drive 5TB ยังเปิดร้องจาก Vercel ได้ตามปกติ';
+      } else if (s.activeTask.busy && s.activeTask.label) {
+        taskPill.className = 'pill pill-warn';
+        taskPill.textContent = 'กำลังทำงาน';
+        taskTitle.textContent = s.activeTask.label;
+        if (typeof s.activeTask.progressPct === 'number') {
+          taskBarWrap.style.display = 'block';
+          taskBar.style.width = `${Math.max(5, s.activeTask.progressPct)}%`;
+        } else {
+          taskBarWrap.style.display = 'none';
+        }
+        taskMeta.textContent = 'กำลังใช้ GTX 1060 ประมวลผลและอัปโหลดผลลัพธ์ขึ้น Google Drive อัตโนมัติ';
+      } else {
+        taskPill.className = 'pill pill-ok';
+        taskPill.textContent = 'ว่าง';
+        taskTitle.textContent = 'พร้อมรับคำสั่งจากเว็บ Vercel';
+        taskBarWrap.style.display = 'none';
+        taskMeta.textContent = 'เช็กคิวเพลงอัตโนมัติทุก 4 วิ • เปิด RVC Studio จากเว็บ Vercel ได้ทันที';
+      }
+
+      // Counts
+      document.getElementById('cntPending').textContent = String(s.counts.pendingSongs ?? 0);
+      document.getElementById('cntReady').textContent = String(s.counts.readySongs ?? 0);
+      document.getElementById('cntVoices').textContent = String(s.counts.readyVoices ?? 0);
+      const dPill = document.getElementById('drivePill');
+      dPill.className = s.sync.driveConfigured ? 'pill pill-ok' : 'pill pill-warn';
+      dPill.textContent = s.sync.driveConfigured ? 'Drive 5TB ✓' : 'ยังไม่ได้ตั้งค่า Drive';
+
+      // Activity feed (latest 5)
+      const list = document.getElementById('activityList');
+      const items = (s.activity || []).slice(0, 5);
+      if (items.length === 0) {
+        list.innerHTML = '<li class="activity-item"><span class="dot dot-info"></span><span class="activity-time mono">--:--:--</span><span>ยังไม่มีความเคลื่อนไหว</span></li>';
+      } else {
+        list.innerHTML = items.map(it => {
+          const dotClass = it.level === 'success' ? 'dot-success' : it.level === 'error' ? 'dot-error' : it.level === 'warn' ? 'dot-warn' : 'dot-info';
+          const safeMsg = String(it.message || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+          return `<li class="activity-item"><span class="dot ${dotClass}"></span><span class="activity-time mono">${it.time}</span><span>${safeMsg}</span></li>`;
+        }).join('');
+      }
+
+      // Collapsible raw logs
+      const logPanel = document.getElementById('logPanel');
+      if (logPanel.classList.contains('open')) {
+        const atBottom = logPanel.scrollHeight - logPanel.scrollTop - logPanel.clientHeight < 30;
+        logPanel.textContent = (s.logsTail || []).join('\n');
+        if (atBottom) logPanel.scrollTop = logPanel.scrollHeight;
+      } else {
+        logPanel.textContent = (s.logsTail || []).join('\n');
+      }
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) render(await res.json());
+      } catch {
+        // Supervisor closed
+      }
+    }
+
+    poll();
+    setInterval(poll, 2000);
+  </script>
+</body>
+</html>
