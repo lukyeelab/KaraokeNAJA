@@ -1172,6 +1172,23 @@ export default function HostStagePage() {
   );
   const canControlPlayback = engineLoaded || Boolean(stageYoutubeId);
 
+  const exitFullscreenThen = useCallback((action: () => void) => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    if (document.fullscreenElement || doc.webkitFullscreenElement) {
+      const p = document.exitFullscreen
+        ? document.exitFullscreen()
+        : Promise.resolve(doc.webkitExitFullscreen?.());
+      void Promise.resolve(p)
+        .catch(() => {})
+        .finally(() => action());
+    } else {
+      action();
+    }
+  }, []);
+
   return (
     <div className="mx-auto flex min-h-screen max-w-[1580px] flex-col gap-4 px-3 pb-24 pt-3 sm:px-5 sm:pt-4">
       {/* Slim YouTube Music–Style Top Navigation Bar */}
@@ -1323,6 +1340,56 @@ export default function HostStagePage() {
             onResetSyncOffset={handleResetSyncOffset}
             onSyncFirstLineHere={handleSyncFirstLineHere}
             onAiRealignLyrics={() => void handleAiRealignLyrics()}
+            upcomingQueue={queued.slice(0, 6)}
+            cachedKeys={cachedKeys}
+            onPlayQueueItem={(id) => void handleQueueAction('set_playing', id)}
+            onExitAndOpenAddSong={() => exitFullscreenThen(() => setAddOpen(true))}
+            onExitAndOpenVoiceStudio={() => exitFullscreenThen(() => setVoiceOpen(true))}
+            onExitAndOpenQr={() => exitFullscreenThen(() => setQrOpen(true))}
+            mixerProps={{
+              levels,
+              muted,
+              solo,
+              pitchSemitones,
+              lockDrumsPitch,
+              hasAiVocalLoaded,
+              songStatus: playing ? (playing.song as SongRecord).status : null,
+              isDispatchingAi,
+              voiceCovers: sortedVoiceCovers,
+              activeVoiceId,
+              isSwappingVoice,
+              onLevelChange: (stem, val) => {
+                engineRef.current?.setStemLevel(stem, val);
+                setLevels((prev) => ({ ...prev, [stem]: val }));
+              },
+              onToggleMute: (stem) => {
+                engineRef.current?.toggleMute(stem);
+                syncEngineSnapshot();
+              },
+              onToggleSolo: (stem) => {
+                engineRef.current?.toggleSolo(stem);
+                syncEngineSnapshot();
+              },
+              onPitchChange: (semi) => {
+                setPitchSemitones(semi);
+                void engineRef.current?.setPitch(semi);
+              },
+              onTempoChange: (rate) => {
+                setTempoRate(rate);
+                void engineRef.current?.setTempo(rate);
+              },
+              onToggleLockDrumsPitch: () => {
+                const next = !lockDrumsPitch;
+                setLockDrumsPitch(next);
+                void engineRef.current?.setLockDrumsPitch(next);
+              },
+              onResetAll: () => {
+                void engineRef.current?.resetAll().then(syncEngineSnapshot);
+              },
+              onSelectVoice: (vid) => void handleSelectVoice(vid),
+              onApplyVocalBlend: handleApplyVocalBlend,
+              onTriggerAiSeparation: () => void handleTriggerAiSeparation(),
+            }}
           />
 
           <BandBoxMixer

@@ -10,7 +10,12 @@ import {
 } from 'react';
 import { Music2, Play } from 'lucide-react';
 import { findActiveLyric } from '@/lib/lrc-parser';
-import type { LyricsAlignmentMode, QueueMode, SyncedLine } from '@/lib/types';
+import type { LyricsAlignmentMode, QueueItem, QueueMode, SyncedLine } from '@/lib/types';
+import {
+  FullscreenMixerDrawer,
+  FullscreenUpNextShelf,
+  type FullscreenMixerControlProps,
+} from './FullscreenOverlays';
 import { PlayerControlBar } from './PlayerControlBar';
 
 export interface StagePlayerHandle {
@@ -60,6 +65,13 @@ interface StagePlayerProps {
     isPlaying: boolean;
   }) => void;
   onYoutubeEnded?: () => void;
+  upcomingQueue?: QueueItem[];
+  cachedKeys?: Set<string>;
+  onPlayQueueItem?: (queueItemId: string) => void;
+  onExitAndOpenAddSong?: () => void;
+  onExitAndOpenVoiceStudio?: () => void;
+  onExitAndOpenQr?: () => void;
+  mixerProps?: FullscreenMixerControlProps;
 }
 
 declare global {
@@ -73,6 +85,7 @@ declare global {
           events?: {
             onReady?: (e: { target: YTPlayerInstance }) => void;
             onStateChange?: (e: { data: number }) => void;
+            onApiChange?: (e: { target: YTPlayerInstance }) => void;
           };
         }
       ) => YTPlayerInstance;
@@ -94,7 +107,21 @@ interface YTPlayerInstance {
   unMute: () => void;
   setVolume?: (volume: number) => void;
   setPlaybackRate: (rate: number) => void;
+  unloadModule?: (moduleName: string) => void;
+  setOption?: (moduleName: string, option: string, value: unknown) => void;
   destroy: () => void;
+}
+
+function disableYouTubeCaptions(player: YTPlayerInstance | null): void {
+  if (!player) return;
+  try {
+    player.setOption?.('captions', 'track', {});
+    player.setOption?.('cc', 'track', {});
+    player.unloadModule?.('captions');
+    player.unloadModule?.('cc');
+  } catch {
+    // Captions module may not be loaded yet
+  }
 }
 
 function formatClock(sec: number): string {
@@ -140,6 +167,13 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     onFullscreenChange,
     onYoutubeClockTick,
     onYoutubeEnded,
+    upcomingQueue = [],
+    cachedKeys,
+    onPlayQueueItem,
+    onExitAndOpenAddSong,
+    onExitAndOpenVoiceStudio,
+    onExitAndOpenQr,
+    mixerProps,
   },
   ref
 ) {
@@ -154,9 +188,25 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   const stemAudioMasterRef = useRef(hasAudioLoaded && mode === 'stem_ai');
   const isPlayingPropRef = useRef(isPlaying);
   const currentTimeSecRef = useRef(currentTimeSec);
+  const durationSecRef = useRef(durationSec);
+  const masterVolumeRef = useRef(masterVolume);
+  const prevNonZeroVolRef = useRef(90);
   const lastDriftSeekAtRef = useRef(0);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fsControlsVisible, setFsControlsVisible] = useState(true);
+  const [fsUpNextOpen, setFsUpNextOpen] = useState(false);
+  const [fsUpNextPinned, setFsUpNextPinned] = useState(false);
+  const [fsUpNextDismissedForPause, setFsUpNextDismissedForPause] = useState(false);
+  const [fsMixerOpen, setFsMixerOpen] = useState(false);
+  const [fsSyncPopoverOpen, setFsSyncPopoverOpen] = useState(false);
+
+  const isFullscreenRef = useRef(isFullscreen);
+  const fsUpNextOpenRef = useRef(fsUpNextOpen);
+  const fsMixerOpenRef = useRef(fsMixerOpen);
+  const fsSyncPopoverOpenRef = useRef(fsSyncPopoverOpen);
+  const fsHoveringUiRef = useRef(false);
+  const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   onClockTickRef.current = onYoutubeClockTick;
   onEndedRef.current = onYoutubeEnded;
@@ -164,6 +214,191 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   stemAudioMasterRef.current = hasAudioLoaded && mode === 'stem_ai';
   isPlayingPropRef.current = isPlaying;
   currentTimeSecRef.current = currentTimeSec;
+  durationSecRef.current = durationSec;
+  masterVolumeRef.current = masterVolume;
+  if (masterVolume > 0) prevNonZeroVolRef.current = masterVolume;
+  isFullscreenRef.current = isFullscreen;
+  fsUpNextOpenRef.current = fsUpNextOpen;
+  fsMixerOpenRef.current = fsMixerOpen;
+  fsSyncPopoverOpenRef.current = fsSyncPopoverOpen;
+
+  const scheduleFsAutoHide = useCallback(() => {
+    if (fsHideTimerRef.current) {
+      clearTimeout(fsHideTimerRef.current);
+      fsHideTimerRef.current = null;
+    }
+    if (!isFullscreenRef.current) return;
+    if (
+      !isPlayingPropRef.current ||
+      fsUpNextOpenRef.current ||
+      fsMixerOpenRef.current ||
+      fsSyncPopoverOpenRef.current ||
+      fsHoveringUiRef.current
+    ) {
+      return;
+    }
+    fsHideTimerRef.current = setTimeout(() => {
+      if (
+        isFullscreenRef.current &&
+        isPlayingPropRef.current &&
+        !fsUpNextOpenRef.current &&
+        !fsMixerOpenRef.current &&
+        !fsSyncPopoverOpenRef.current &&
+        !fsHoveringUiRef.current
+      ) {
+        setFsControlsVisible(false);
+      }
+    }, 3000);
+  }, []);
+
+  const wakeFsControls = useCallback(() => {
+    setFsControlsVisible(true);
+    scheduleFsAutoHide();
+  }, [scheduleFsAutoHide]);
+
+  // Synchronize Fullscreen auto-hide & paused Up Next shelf behavior
+  useEffect(() => {
+    if (!isFullscreen) {
+      if (fsHideTimerRef.current) {
+        clearTimeout(fsHideTimerRef.current);
+        fsHideTimerRef.current = null;
+      }
+      fsHoveringUiRef.current = false;
+      setFsControlsVisible(true);
+      setFsUpNextOpen(false);
+      setFsUpNextPinned(false);
+      setFsUpNextDismissedForPause(false);
+      setFsMixerOpen(false);
+      setFsSyncPopoverOpen(false);
+      return;
+    }
+
+    if (!isPlaying) {
+      setFsControlsVisible(true);
+      if (fsHideTimerRef.current) {
+        clearTimeout(fsHideTimerRef.current);
+        fsHideTimerRef.current = null;
+      }
+      if (upcomingQueue.length > 0 && !fsUpNextDismissedForPause) {
+        setFsUpNextOpen(true);
+      }
+      return;
+    }
+
+    // Playing in fullscreen
+    setFsUpNextDismissedForPause(false);
+    if (!fsUpNextPinned) {
+      setFsUpNextOpen(false);
+    }
+    scheduleFsAutoHide();
+  }, [
+    isFullscreen,
+    isPlaying,
+    upcomingQueue.length,
+    fsUpNextPinned,
+    fsUpNextDismissedForPause,
+    scheduleFsAutoHide,
+  ]);
+
+  useEffect(() => {
+    if (!isFullscreen) return;
+    if (fsUpNextOpen || fsMixerOpen || fsSyncPopoverOpen) {
+      setFsControlsVisible(true);
+      if (fsHideTimerRef.current) {
+        clearTimeout(fsHideTimerRef.current);
+        fsHideTimerRef.current = null;
+      }
+    } else {
+      scheduleFsAutoHide();
+    }
+  }, [isFullscreen, fsUpNextOpen, fsMixerOpen, fsSyncPopoverOpen, scheduleFsAutoHide]);
+
+  useEffect(() => {
+    return () => {
+      if (fsHideTimerRef.current) clearTimeout(fsHideTimerRef.current);
+    };
+  }, []);
+
+  const handleToggleFsUpNext = useCallback(() => {
+    setFsUpNextOpen((prev) => {
+      const next = !prev;
+      setFsUpNextPinned(next && isPlayingPropRef.current);
+      if (!next && !isPlayingPropRef.current) {
+        setFsUpNextDismissedForPause(true);
+      }
+      return next;
+    });
+    wakeFsControls();
+  }, [wakeFsControls]);
+
+  const handleHideFsUpNext = useCallback(() => {
+    setFsUpNextOpen(false);
+    setFsUpNextPinned(false);
+    if (!isPlayingPropRef.current) {
+      setFsUpNextDismissedForPause(true);
+    }
+    wakeFsControls();
+  }, [wakeFsControls]);
+
+  const handleToggleFsMixer = useCallback(() => {
+    setFsMixerOpen((prev) => !prev);
+    wakeFsControls();
+  }, [wakeFsControls]);
+
+  // YouTube-style Keyboard Shortcuts in Fullscreen
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.code === 'Space' || e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        onPlayPause();
+        wakeFsControls();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        onSeek(Math.max(0, currentTimeSecRef.current - 5));
+        wakeFsControls();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const maxDur = durationSecRef.current > 0 ? durationSecRef.current : 9999;
+        onSeek(Math.min(maxDur, currentTimeSecRef.current + 5));
+        wakeFsControls();
+      } else if (e.key === 'c' || e.key === 'C') {
+        onToggleLyricsOverlay();
+        wakeFsControls();
+      } else if (e.key === 'q' || e.key === 'Q') {
+        handleToggleFsUpNext();
+      } else if (e.key === 'x' || e.key === 'X') {
+        handleToggleFsMixer();
+      } else if (e.key === 'm' || e.key === 'M') {
+        const nextVol = masterVolumeRef.current > 0 ? 0 : prevNonZeroVolRef.current || 90;
+        onMasterVolumeChange(nextVol);
+        wakeFsControls();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isFullscreen,
+    onPlayPause,
+    onSeek,
+    onToggleLyricsOverlay,
+    onMasterVolumeChange,
+    handleToggleFsUpNext,
+    handleToggleFsMixer,
+    wakeFsControls,
+  ]);
 
   const toggleFullscreen = useCallback(async () => {
     const el = stageRootRef.current as
@@ -300,6 +535,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
           } else {
             ytPlayerRef.current.loadVideoById(youtubeId, 0);
           }
+          disableYouTubeCaptions(ytPlayerRef.current);
         }
         return;
       }
@@ -326,6 +562,8 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         playerVars: {
           autoplay: 0,
           controls: 0, // Unified bottom control bar + click-to-play overlay = 100% synced, zero competing bars!
+          cc_load_policy: 0,
+          enablejsapi: 1,
           disablekb: 1,
           fs: 0,
           iv_load_policy: 3,
@@ -337,6 +575,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
           onReady: (ev) => {
             ytReadyRef.current = true;
             applyAudioRouting(ev.target);
+            disableYouTubeCaptions(ev.target);
             if (stemAudioMasterRef.current) {
               if (isPlayingPropRef.current) {
                 ev.target.seekTo(currentTimeSecRef.current, true);
@@ -354,7 +593,12 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
               });
             }
           },
+          onApiChange: (ev) => {
+            // YouTube attaches the captions/cc module asynchronously after onReady; strip it immediately
+            disableYouTubeCaptions(ev.target);
+          },
           onStateChange: (ev) => {
+            disableYouTubeCaptions(ytPlayerRef.current);
             // Enforce strict lockstep when 4-stem Web Audio is master clock:
             // never let YouTube silently play ahead while Web Audio is paused!
             if (stemAudioMasterRef.current && ytPlayerRef.current) {
@@ -397,6 +641,12 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       mountOrSwitch();
     };
   }, [youtubeId]);
+
+  // Re-sweep and suppress YouTube's built-in captions whenever playback starts or CC overlay toggles
+  useEffect(() => {
+    if (!ytReadyRef.current || !ytPlayerRef.current) return;
+    disableYouTubeCaptions(ytPlayerRef.current);
+  }, [showLyricsOverlay, isPlaying, youtubeId]);
 
   // Poll YouTube clock every 120ms when YouTube is driving playback (before 4 Stems finish or Karaoke Direct)
   useEffect(() => {
@@ -484,21 +734,31 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   const activeLyric = findActiveLyric(lyrics, currentTimeSec, syncOffsetMs);
   const canControlPlayback = hasAudioLoaded || Boolean(youtubeId);
   const shouldRenderLyrics = showLyricsOverlay && mode === 'stem_ai';
+  const fsCursorHidden = isFullscreen && isPlaying && !fsControlsVisible;
+  const lyricsBottomClass = !isFullscreen
+    ? 'bottom-3'
+    : fsUpNextOpen
+      ? 'bottom-[260px] sm:bottom-[238px]'
+      : fsControlsVisible
+        ? 'bottom-24'
+        : 'bottom-8';
 
   return (
     <section
       ref={stageRootRef}
       aria-label="Karaoke Stage Viewport"
+      onMouseMove={isFullscreen ? wakeFsControls : undefined}
+      onTouchStart={isFullscreen ? wakeFsControls : undefined}
       className={`overflow-hidden bg-black ${
         isFullscreen
-          ? 'flex h-screen w-screen flex-col rounded-none border-0'
+          ? `relative h-screen w-screen rounded-none border-0 ${fsCursorHidden ? 'cursor-none' : ''}`
           : 'rounded-2xl border border-white/10'
       }`}
     >
-      {/* Pure, Unobstructed 16:9 MV Canvas (ZERO colliding top badges or double seek bars!) */}
+      {/* Pure, Unobstructed 16:9 MV Canvas (Full edge-to-edge cinema in Fullscreen!) */}
       <div
         className={`relative w-full overflow-hidden bg-black ${
-          isFullscreen ? 'min-h-0 flex-1' : 'aspect-video max-h-[520px]'
+          isFullscreen ? 'h-full' : 'aspect-video max-h-[520px]'
         }`}
       >
         {youtubeId ? (
@@ -508,11 +768,16 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             {/* Unified Click-to-Play / Double-Click-to-Fullscreen Surface (100% synced with bottom bar!) */}
             <button
               type="button"
-              onClick={onPlayPause}
+              onClick={() => {
+                onPlayPause();
+                if (isFullscreen) wakeFsControls();
+              }}
               onDoubleClick={() => void toggleFullscreen()}
               disabled={!canControlPlayback}
               aria-label={isPlaying ? 'หยุดวิดีโอชั่วคราว' : 'เล่นวิดีโอ'}
-              className="group absolute inset-0 z-10 flex cursor-pointer items-center justify-center bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-4px] focus-visible:outline-[#ff5a1f]"
+              className={`group absolute inset-0 z-10 flex items-center justify-center bg-transparent focus-visible:outline-2 focus-visible:outline-offset-[-4px] focus-visible:outline-[#ff5a1f] ${
+                fsCursorHidden ? 'cursor-none' : 'cursor-pointer'
+              }`}
             >
               {!isPlaying && canControlPlayback && (
                 <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/65 text-white ring-1 ring-white/25 backdrop-blur-sm transition group-hover:scale-105 group-hover:bg-[#ff5a1f]">
@@ -523,7 +788,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
 
             {/* Bottom legibility strip ONLY when our CC karaoke overlay is enabled and has lyrics */}
             {shouldRenderLyrics && lyrics.length > 0 && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-32 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-36 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
             )}
           </div>
         ) : (
@@ -542,6 +807,31 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
           </div>
         )}
 
+        {/* Auto-Hiding Fullscreen Top Header (fades out after 3s idle like YouTube) */}
+        {isFullscreen && (
+          <div
+            className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between gap-4 bg-gradient-to-b from-black/80 via-black/35 to-transparent px-6 pb-8 pt-5 transition-all duration-300 ${
+              fsControlsVisible ? 'translate-y-0 opacity-100' : '-translate-y-2 opacity-0'
+            }`}
+          >
+            <div className="min-w-0">
+              <p className="truncate text-lg font-bold text-white drop-shadow">
+                {title || 'BandBox Karaoke Stage'}
+              </p>
+              <p className="truncate text-xs text-slate-300">{artist}</p>
+            </div>
+            <div className="hidden shrink-0 items-center gap-2 rounded-full border border-white/12 bg-black/50 px-3 py-1 font-mono-tech text-[11px] text-slate-300 backdrop-blur-sm md:flex">
+              <span>Space เล่น/หยุด</span>
+              <span>•</span>
+              <span>Q คิวถัดไป</span>
+              <span>•</span>
+              <span>X มิกเซอร์</span>
+              <span>•</span>
+              <span>C ซับ</span>
+            </div>
+          </div>
+        )}
+
         {/* Transient Status Toast (only appears briefly on actions) */}
         {statusBanner && (
           <div className="pointer-events-none absolute left-1/2 top-4 z-20 -translate-x-1/2 rounded-full border border-white/15 bg-[#12141c]/90 px-4 py-1.5 text-xs font-medium text-slate-100 shadow-lg backdrop-blur-md">
@@ -551,7 +841,9 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
 
         {/* Synced Karaoke Lyrics Overlay (Controlled 1-to-1 by the CC button!) */}
         {shouldRenderLyrics && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex flex-col items-center justify-end px-4 pb-1 text-center">
+          <div
+            className={`pointer-events-none absolute inset-x-0 z-20 flex flex-col items-center justify-end px-4 pb-1 text-center transition-all duration-300 ${lyricsBottomClass}`}
+          >
             {mvIntroEndSec > 3 && currentTimeSec < mvIntroEndSec - 0.5 ? (
               <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-xl border border-amber-400/35 bg-black/80 px-4 py-2 backdrop-blur-md">
                 <span className="text-xs font-medium text-amber-200">
@@ -675,10 +967,76 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         )}
       </div>
 
-      {/* Unified Control Bar inside Fullscreen Mode */}
+      {/* Fullscreen Up Next 4–6 Preview Cards Shelf (Toggleable & Hideable) */}
+      {isFullscreen && fsUpNextOpen && onPlayQueueItem && (
+        <FullscreenUpNextShelf
+          items={upcomingQueue}
+          cachedKeys={cachedKeys}
+          onPlayItem={(id) => {
+            onPlayQueueItem(id);
+            setFsUpNextOpen(false);
+            setFsUpNextPinned(false);
+          }}
+          onHide={handleHideFsUpNext}
+          onAddSong={onExitAndOpenAddSong}
+          onPointerEnter={() => {
+            fsHoveringUiRef.current = true;
+            wakeFsControls();
+          }}
+          onPointerLeave={() => {
+            fsHoveringUiRef.current = false;
+            scheduleFsAutoHide();
+          }}
+        />
+      )}
+
+      {/* Fullscreen Floating Studio Mixer & Pitch/Tempo/AI Voice Drawer */}
+      {isFullscreen && fsMixerOpen && mixerProps && (
+        <FullscreenMixerDrawer
+          {...mixerProps}
+          tempoRate={tempoRate}
+          engineLoaded={hasAudioLoaded}
+          disabled={mode === 'karaoke_direct'}
+          onOpenAddSong={onExitAndOpenAddSong}
+          onOpenVoiceStudio={onExitAndOpenVoiceStudio}
+          onOpenQr={onExitAndOpenQr}
+          onClose={() => {
+            setFsMixerOpen(false);
+            wakeFsControls();
+          }}
+          onPointerEnter={() => {
+            fsHoveringUiRef.current = true;
+            wakeFsControls();
+          }}
+          onPointerLeave={() => {
+            fsHoveringUiRef.current = false;
+            scheduleFsAutoHide();
+          }}
+        />
+      )}
+
+      {/* Auto-Hiding Unified Control Bar inside Fullscreen Mode */}
       {isFullscreen && (
         <PlayerControlBar
           embeddedInFullscreen
+          hiddenInFullscreen={!fsControlsVisible}
+          upNextCount={upcomingQueue.length}
+          upNextOpen={fsUpNextOpen}
+          onToggleUpNext={handleToggleFsUpNext}
+          mixerOpen={fsMixerOpen}
+          onToggleMixer={mixerProps ? handleToggleFsMixer : undefined}
+          onPointerEnterBar={() => {
+            fsHoveringUiRef.current = true;
+            wakeFsControls();
+          }}
+          onPointerLeaveBar={() => {
+            fsHoveringUiRef.current = false;
+            scheduleFsAutoHide();
+          }}
+          onSyncPopoverToggle={(open) => {
+            setFsSyncPopoverOpen(open);
+            if (open) wakeFsControls();
+          }}
           title={title}
           artist={artist}
           thumbnailUrl={thumbnailUrl}

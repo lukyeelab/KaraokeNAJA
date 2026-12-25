@@ -2,9 +2,11 @@
 
 import { useId, useRef, type CSSProperties } from 'react';
 import {
+  AudioLines,
   Captions,
   CaptionsOff,
   Cloud,
+  ListVideo,
   Loader2,
   Maximize2,
   Minimize2,
@@ -39,6 +41,15 @@ export interface PlayerControlBarProps {
   canRealignLyrics?: boolean;
   syncSavedToCloud?: boolean;
   embeddedInFullscreen?: boolean;
+  hiddenInFullscreen?: boolean;
+  upNextCount?: number;
+  upNextOpen?: boolean;
+  onToggleUpNext?: () => void;
+  mixerOpen?: boolean;
+  onToggleMixer?: () => void;
+  onPointerEnterBar?: () => void;
+  onPointerLeaveBar?: () => void;
+  onSyncPopoverToggle?: (open: boolean) => void;
   onPlayPause: () => void;
   onSeek: (sec: number) => void;
   onSkipNext: () => void;
@@ -79,6 +90,15 @@ export function PlayerControlBar({
   canRealignLyrics = false,
   syncSavedToCloud = false,
   embeddedInFullscreen = false,
+  hiddenInFullscreen = false,
+  upNextCount = 0,
+  upNextOpen = false,
+  onToggleUpNext,
+  mixerOpen = false,
+  onToggleMixer,
+  onPointerEnterBar,
+  onPointerLeaveBar,
+  onSyncPopoverToggle,
   onPlayPause,
   onSeek,
   onSkipNext,
@@ -120,9 +140,15 @@ export function PlayerControlBar({
 
   return (
     <div
+      onPointerEnter={embeddedInFullscreen ? onPointerEnterBar : undefined}
+      onPointerLeave={embeddedInFullscreen ? onPointerLeaveBar : undefined}
       className={
         embeddedInFullscreen
-          ? 'w-full shrink-0 border-t border-white/10 bg-[#0d0f15]/95 backdrop-blur-md'
+          ? `absolute inset-x-0 bottom-0 z-30 border-t border-white/10 bg-gradient-to-t from-black/95 via-[#0d0f15]/92 to-[#0d0f15]/82 backdrop-blur-md transition-all duration-300 ${
+              hiddenInFullscreen
+                ? 'pointer-events-none translate-y-3 opacity-0'
+                : 'translate-y-0 opacity-100'
+            }`
           : 'fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[#0f1118]/95 backdrop-blur-md'
       }
       aria-label="Playback Control Bar"
@@ -211,8 +237,47 @@ export function PlayerControlBar({
           </div>
         </div>
 
-        {/* Right: 1-Click CC Lyrics Toggle, Sync Popover, Volume, Fullscreen */}
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        {/* Right: Fullscreen Queue/Mixer, 1-Click CC Lyrics Toggle, Sync Popover, Volume, Fullscreen */}
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+          {embeddedInFullscreen && onToggleUpNext && (
+            <button
+              type="button"
+              aria-pressed={upNextOpen}
+              onClick={onToggleUpNext}
+              title="เปิด/ซ่อนพรีวิวเพลงถัดไป (คีย์ลัด Q)"
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+                upNextOpen
+                  ? 'bg-[#ff5a1f]/25 text-[#ffb085] ring-1 ring-[#ff5a1f]/50'
+                  : 'text-slate-200 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <ListVideo className="h-4 w-4" />
+              <span className="hidden md:inline">คิวถัดไป</span>
+              {upNextCount > 0 && (
+                <span className="rounded-full bg-white/12 px-1.5 py-0.5 font-mono-tech text-[10px] font-bold text-white">
+                  {upNextCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          {embeddedInFullscreen && onToggleMixer && (
+            <button
+              type="button"
+              aria-pressed={mixerOpen}
+              onClick={onToggleMixer}
+              title="เปิด/ปิดมิกเซอร์ 4+1 แทร็ก, คีย์ และความเร็ว (คีย์ลัด X)"
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+                mixerOpen
+                  ? 'bg-fuchsia-500/25 text-fuchsia-200 ring-1 ring-fuchsia-400/50'
+                  : 'text-slate-200 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <AudioLines className="h-4 w-4" />
+              <span className="hidden md:inline">มิกเซอร์</span>
+            </button>
+          )}
+
           {/* 1-Click CC Toggle (Hides/Shows our Karaoke Lyrics Overlay!) */}
           <button
             type="button"
@@ -272,6 +337,13 @@ export function PlayerControlBar({
               <div
                 id={syncPopoverId}
                 popover="auto"
+                onToggle={(e) => {
+                  const ne = e.nativeEvent as Event & { newState?: string };
+                  const isOpen = ne.newState
+                    ? ne.newState === 'open'
+                    : e.currentTarget.matches(':popover-open');
+                  onSyncPopoverToggle?.(isOpen);
+                }}
                 className="sync-popover"
               >
                 <div className="space-y-3 p-4">

@@ -4,6 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BandBox AI Studio — GPU Worker</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Prompt:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -54,17 +56,14 @@
       align-items: center;
       gap: 11px;
     }
-    .logo {
-      width: 38px;
-      height: 38px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #ff5a1f, #e11d48);
-      display: grid;
-      place-items: center;
-      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
-      font-weight: 700;
-      font-size: 16px;
-      color: #fff;
+    .logo-img {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      object-fit: cover;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.42);
+      display: block;
+      flex-shrink: 0;
     }
     .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
     .brand p { font-size: 13px; color: var(--muted); }
@@ -312,7 +311,7 @@
     <!-- Top Header -->
     <header class="topbar">
       <div class="brand">
-        <div class="logo">AI</div>
+        <img src="/icon.png" alt="BandBox AI Studio" class="logo-img" />
         <div>
           <h1>BandBox AI Studio</h1>
           <p>ควบคุมตัวแยกเสียง 4 แทร็ก &amp; โคลนเสียง RVC บนคอมที่บ้าน</p>

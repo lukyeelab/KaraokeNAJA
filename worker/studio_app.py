@@ -33,6 +33,9 @@ LOGS_DIR = WORKER_DIR / "logs"
 CACHE_DIR = WORKER_DIR / ".cache"
 BIN_DIR = WORKER_DIR / "bin"
 UI_HTML_PATH = WORKER_DIR / "studio_ui.html"
+ASSETS_DIR = WORKER_DIR / "assets"
+ICON_ICO_PATH = ASSETS_DIR / "bandbox-studio.ico"
+ICON_PNG_PATH = ASSETS_DIR / "bandbox-studio.png"
 REGISTRY_CODE = "__WORKER_REGISTRY__"
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 SUPERVISOR_PORT = 8788
@@ -646,6 +649,19 @@ def _make_handler(supervisor: StudioSupervisor, server_ref: list[ThreadingHTTPSe
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_file(self, path: Path, content_type: str) -> None:
+            if not path.exists():
+                self.send_response(404)
+                self.end_headers()
+                return
+            raw = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self) -> None:
             if self.path == "/" or self.path.startswith("/?"):
                 html = UI_HTML_PATH.read_text(encoding="utf-8").encode("utf-8")
@@ -655,6 +671,12 @@ def _make_handler(supervisor: StudioSupervisor, server_ref: list[ThreadingHTTPSe
                 self.send_header("Content-Length", str(len(html)))
                 self.end_headers()
                 self.wfile.write(html)
+                return
+            if self.path == "/favicon.ico" or self.path.startswith("/favicon.ico?"):
+                self._send_file(ICON_ICO_PATH, "image/x-icon")
+                return
+            if self.path == "/icon.png" or self.path.startswith("/icon.png?"):
+                self._send_file(ICON_PNG_PATH, "image/png")
                 return
             if self.path.startswith("/api/state"):
                 self._send_json(supervisor.get_state())
