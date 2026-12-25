@@ -349,6 +349,48 @@ def upload_voice_model_to_drive(
     }
 
 
+def upload_subtitles_to_drive(
+    config: WorkerConfig,
+    canonical_key: str,
+    lrc_path: Path,
+    json_path: Path,
+    song_folder_label: str = "",
+) -> dict[str, Any]:
+    """Uploads `lyrics.lrc` and `lyrics_synced.json` into the song's dedicated Drive 5TB folder."""
+    lrc_id = ""
+    json_id = ""
+
+    if lrc_path.exists() and lrc_path.stat().st_size > 0:
+        lrc_session = init_resumable_session(
+            config=config,
+            canonical_key=canonical_key,
+            stem_name="lyrics_lrc",
+            file_path=lrc_path,
+            mime_type="text/plain; charset=utf-8",
+            song_folder_label=song_folder_label,
+        )
+        lrc_res = upload_file_in_chunks(lrc_path, lrc_session, "text/plain; charset=utf-8")
+        lrc_id = str(lrc_res.get("fileId") or "")
+
+    if json_path.exists() and json_path.stat().st_size > 0:
+        json_session = init_resumable_session(
+            config=config,
+            canonical_key=canonical_key,
+            stem_name="lyrics_json",
+            file_path=json_path,
+            mime_type="application/json; charset=utf-8",
+            song_folder_label=song_folder_label,
+        )
+        json_res = upload_file_in_chunks(json_path, json_session, "application/json; charset=utf-8")
+        json_id = str(json_res.get("fileId") or "")
+
+    return {
+        "lrcFileId": lrc_id,
+        "jsonFileId": json_id,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def upload_voice_cover_to_drive(
     config: WorkerConfig,
     voice_id: str,
@@ -356,6 +398,7 @@ def upload_voice_cover_to_drive(
     cover_path: Path,
     song_title: str,
     song_artist: str = "",
+    version_tag: str = "",
 ) -> dict[str, Any]:
     """Uploads a full mixed cover MP3/FLAC into `เพลง/_VoiceCovers/<voice_name> [<voice_id>]/`."""
     if not cover_path.exists():
@@ -370,8 +413,10 @@ def upload_voice_cover_to_drive(
     )
 
     raw_label = f"{song_title} - {song_artist}".strip(" -") if song_artist else song_title
+    if version_tag.strip():
+        raw_label = f"{raw_label} ({version_tag.strip()})"
     ext = cover_path.suffix.lower() or ".mp3"
-    upload_name = f"{_clean_drive_label(raw_label, cover_path.stem, 100)}{ext}"
+    upload_name = f"{_clean_drive_label(raw_label, cover_path.stem, 110)}{ext}"
     mime_type = "audio/flac" if ext == ".flac" else "audio/mpeg"
 
     res = _upload_file_to_folder(token, voice_folder_id, cover_path, upload_name, mime_type)

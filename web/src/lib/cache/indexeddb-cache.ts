@@ -12,6 +12,7 @@ export interface CachedSongEntry {
   durationSec: number;
   stems: Record<StemName, Blob>;
   lyricsSynced: SyncedLine[];
+  lyricsUpdatedAt?: string;
   totalBytes: number;
   cachedAt: number;
   lastAccessedAt: number;
@@ -106,6 +107,34 @@ export class KaraokeIndexedDbCache {
     });
 
     await this.evictToQuota(quotaMb * 1024 * 1024, entry.canonicalKey);
+  }
+
+  async updateLyrics(
+    canonicalKey: string,
+    lyricsSynced: SyncedLine[],
+    lyricsUpdatedAt?: string
+  ): Promise<void> {
+    try {
+      const db = await openDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.get(canonicalKey);
+        req.onsuccess = () => {
+          const entry = req.result as CachedSongEntry | undefined;
+          if (entry) {
+            entry.lyricsSynced = lyricsSynced;
+            if (lyricsUpdatedAt) entry.lyricsUpdatedAt = lyricsUpdatedAt;
+            entry.lastAccessedAt = Date.now();
+            store.put(entry);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // ignore IndexedDB update failures
+    }
   }
 
   async delete(canonicalKey: string): Promise<void> {

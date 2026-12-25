@@ -13,9 +13,12 @@ import {
   createRoom,
   getDevJobsForTests,
   getRoomQueue,
+  listReadySongsLibrary,
   mutateQueueItem,
+  patchSongDriveFiles,
   resetDevStateForTests,
 } from '../data/room-store';
+import { getVoiceCoverKey, getVoiceCoverLabel } from '../types';
 
 describe('karaoke-detect', () => {
   it('extracts YouTube video IDs from watch, short, embed, and music URLs', () => {
@@ -188,5 +191,68 @@ describe('room-store 2-lane queue, deduplication, play-next, and format replacem
     expect(thirdJob?.audioFormat).toBe('opus');
     expect(thirdJob?.replaceExisting).toBe(true);
     expect(thirdJob?.lane).toBe(1);
+  });
+
+  it('lists ready songs upfront, persists per-song sync offset, and supports multi-version cover deletion', async () => {
+    await createRoom('Library Room', 'LIB001');
+    const directReady = await addSongToQueue('LIB001', {
+      sourceInput: 'https://youtu.be/ddddddddddd',
+      title: 'Three Man Down - ข้างกัน (คาราโอเกะ)',
+    });
+    // Pending stem song should NOT appear in ready library
+    await addSongToQueue('LIB001', {
+      sourceInput: 'https://youtu.be/eeeeeeeeeee',
+      title: 'Three Man Down - ถ้าเธอรักฉันจริง',
+    });
+
+    const patched = await patchSongDriveFiles(directReady.song.id, (cur) => ({
+      ...cur,
+      lyricsOffsetMs: -2400,
+      subtitles: { mode: 'concert', lineCount: 38, updatedAt: '2026-12-26T00:00:00Z' },
+      voiceCovers: {
+        voice_me__v1: {
+          coverId: 'voice_me__v1',
+          version: 1,
+          voiceId: 'voice_me',
+          voiceName: 'เสียงฉัน',
+          pitchShift: 0,
+          fileId: 'f1',
+          name: 'vocals_voice_voice_me__v1.flac',
+          bytes: 1000,
+          mimeType: 'audio/flac',
+        },
+        voice_me__v2: {
+          coverId: 'voice_me__v2',
+          version: 2,
+          voiceId: 'voice_me',
+          voiceName: 'เสียงฉัน',
+          pitchShift: -2,
+          fileId: 'f2',
+          name: 'vocals_voice_voice_me__v2.flac',
+          bytes: 1000,
+          mimeType: 'audio/flac',
+        },
+      },
+    }));
+    expect(patched?.lyricsOffsetMs).toBe(-2400);
+    expect(Object.keys(patched?.voiceCovers || {})).toHaveLength(2);
+
+    const lib = await listReadySongsLibrary({ limit: 12, offset: 0 });
+    expect(lib.total).toBe(1);
+    expect(lib.songs[0].id).toBe(directReady.song.id);
+    expect(lib.songs[0].voiceCoverCount).toBe(2);
+    expect(lib.songs[0].lyricsMode).toBe('concert');
+
+    const v2 = patched!.voiceCovers!.voice_me__v2;
+    expect(getVoiceCoverKey(v2)).toBe('voice_me__v2');
+    expect(getVoiceCoverLabel(v2)).toBe('เสียงฉัน v2 (-2st)');
+
+    // Delete v1 while preserving v2
+    const afterDelete = await patchSongDriveFiles(directReady.song.id, (cur) => {
+      const next = { ...(cur.voiceCovers || {}) };
+      delete next.voice_me__v1;
+      return { ...cur, voiceCovers: next };
+    });
+    expect(Object.keys(afterDelete?.voiceCovers || {})).toEqual(['voice_me__v2']);
   });
 });

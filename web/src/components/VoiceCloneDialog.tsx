@@ -18,7 +18,13 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { SongRecord, VoiceCoverFile, VoiceModelRecord, VoiceWorkerStatus } from '@/lib/types';
+import {
+  getVoiceCoverKey,
+  type SongRecord,
+  type VoiceCoverFile,
+  type VoiceModelRecord,
+  type VoiceWorkerStatus,
+} from '@/lib/types';
 
 interface VoiceCloneDialogProps {
   open: boolean;
@@ -28,6 +34,7 @@ interface VoiceCloneDialogProps {
   activeVoiceId: string | null;
   onSelectVoice: (voiceId: string | null) => void;
   onExportFullCover: (voiceId: string, outFormat: 'mp3' | 'flac') => void;
+  onDeleteVoiceCover?: (coverKey: string) => Promise<void> | void;
   onRefreshRoom: () => void;
   onToast: (msg: string) => void;
   localhostUpgradeUrl?: string | null;
@@ -44,6 +51,7 @@ export function VoiceCloneDialog({
   activeVoiceId,
   onSelectVoice,
   onExportFullCover,
+  onDeleteVoiceCover,
   onRefreshRoom,
   onToast,
   localhostUpgradeUrl,
@@ -70,6 +78,8 @@ export function VoiceCloneDialog({
   const [indexRate, setIndexRate] = useState<number>(0.55);
   const [addStudioReverb, setAddStudioReverb] = useState<boolean>(true);
   const [submittingConvert, setSubmittingConvert] = useState(false);
+  const [confirmDeleteCoverKey, setConfirmDeleteCoverKey] = useState<string | null>(null);
+  const [deletingCoverKey, setDeletingCoverKey] = useState<string | null>(null);
 
   // Import form state
   const [importName, setImportName] = useState('');
@@ -557,12 +567,18 @@ export function VoiceCloneDialog({
           add_studio_reverb: addStudioReverb,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        version?: number;
+        detail?: string;
+        error?: string;
+      };
       if (!res.ok || !data.ok) {
         throw new Error(data.detail || data.error || 'ส่งคำสั่งแปลงเสียงไม่สำเร็จ');
       }
       prevConvertingRef.current = playingSong.id;
-      onToast('กำลังแปลงเสียงร้องทั้งเพลงเป็นเสียงคุณด้วย GTX 1060 (~40–75 วินาที)...');
+      const vLabel = data.version ? ` (เวอร์ชัน v${data.version})` : '';
+      onToast(`กำลังแปลงเสียงร้องทั้งเพลง${vLabel} ด้วย GTX 1060 (~40–75 วินาที)...`);
       await fetchVoices();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'แปลงเสียงไม่สำเร็จ');
@@ -571,11 +587,36 @@ export function VoiceCloneDialog({
     }
   };
 
+  const handleDeleteCover = async (coverKey: string) => {
+    if (!onDeleteVoiceCover) return;
+    setDeletingCoverKey(coverKey);
+    setErrorMsg(null);
+    try {
+      await onDeleteVoiceCover(coverKey);
+      setConfirmDeleteCoverKey(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'ลบเวอร์ชันเสียงไม่สำเร็จ');
+    } finally {
+      setDeletingCoverKey(null);
+    }
+  };
+
   const voices = statusData?.voices || [];
   const readyVoices = voices.filter((v) => v.status === 'ready');
   const existingCovers: VoiceCoverFile[] = playingSong?.driveFiles?.voiceCovers
-    ? Object.values(playingSong.driveFiles.voiceCovers)
+    ? Object.entries(playingSong.driveFiles.voiceCovers)
+        .map(([k, v]) => ({ ...v, coverId: v.coverId || k, version: v.version ?? 1 }))
+        .sort((a, b) => {
+          const nameCmp = (a.voiceName || '').localeCompare(b.voiceName || '');
+          if (nameCmp !== 0) return nameCmp;
+          return (a.version ?? 1) - (b.version ?? 1);
+        })
     : [];
+  const nextVersionForSelectedVoice = selectedVoiceId
+    ? existingCovers
+        .filter((c) => c.voiceId === selectedVoiceId)
+        .reduce((maxV, c) => Math.max(maxV, c.version ?? 1), 0) + 1
+    : 1;
   const isConvertingThisSong = Boolean(
     playingSong && statusData?.active?.converting_song_id === playingSong.id
   );
@@ -750,7 +791,7 @@ export function VoiceCloneDialog({
                             key={preset.v}
                             type="button"
                             onClick={() => setPitchShift(preset.v)}
-                            className={`flex-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition ${
+                            className={`flex-1 rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
                               pitchShift === preset.v
                                 ? 'bg-fuchsia-500 text-white'
                                 : 'bg-white/8 text-slate-300 hover:bg-white/15'
@@ -759,6 +800,20 @@ export function VoiceCloneDialog({
                             {preset.label}
                           </button>
                         ))}
+                      </div>
+                      <div className="mt-2 flex items-center gap-2">
+                        <span className="font-mono-tech text-xs text-slate-400">-12</span>
+                        <input
+                          type="range"
+                          min={-12}
+                          max={12}
+                          step={1}
+                          value={pitchShift}
+                          onChange={(e) => setPitchShift(Number(e.target.value))}
+                          aria-label="Pitch Shift semitones"
+                          className="w-full accent-fuchsia-400"
+                        />
+                        <span className="font-mono-tech text-xs text-slate-400">+12</span>
                       </div>
                     </div>
                   </div>
@@ -795,82 +850,140 @@ export function VoiceCloneDialog({
                       type="button"
                       disabled={!canConvertPlayingSong || submittingConvert}
                       onClick={() => void handleConvertCurrentSong()}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-fuchsia-500 to-[#ff5a1f] px-4 py-2 text-xs font-bold text-white shadow-lg transition hover:brightness-110 disabled:opacity-40"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-fuchsia-500 to-[#ff5a1f] px-4 py-2 text-xs font-bold text-white shadow transition hover:brightness-110 disabled:opacity-40"
                     >
                       {submittingConvert || isConvertingThisSong ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
                       ) : (
                         <Wand2 className="h-4 w-4" />
                       )}
-                      สร้างเวอร์ชันเสียงนี้ทั้งเพลง
+                      {nextVersionForSelectedVoice > 1
+                        ? `สร้างเวอร์ชันใหม่ (v${nextVersionForSelectedVoice})`
+                        : 'สร้างเวอร์ชัน v1 ทั้งเพลง'}
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* Already generated voice covers for the playing song */}
+              {/* Already generated voice covers for the playing song (multi-version v1, v2, v3...) */}
               {existingCovers.length > 0 && (
-                <div className="mt-3 space-y-1.5 border-t border-white/10 pt-3">
-                  <p className="text-[11px] font-semibold text-fuchsia-200">
-                    เวอร์ชัน AI Voice ที่สร้างเสร็จแล้วสำหรับเพลงนี้:
+                <div className="mt-3 space-y-2 border-t border-white/10 pt-3">
+                  <p className="text-xs font-semibold text-fuchsia-200">
+                    เวอร์ชัน AI Voice ของเพลงนี้ ({existingCovers.length} เวอร์ชัน — แปลงซ้ำหรือปรับคีย์เพื่อเพิ่ม v2, v3 และสลับเทียบหรือลบได้เลย):
                   </p>
                   {existingCovers.map((cov) => {
-                    const isActive = activeVoiceId === cov.voiceId;
+                    const coverKey = getVoiceCoverKey(cov);
+                    const ver = cov.version ?? 1;
+                    const isActive = activeVoiceId === coverKey;
+                    const isConfirmingDel = confirmDeleteCoverKey === coverKey;
+                    const isDeleting = deletingCoverKey === coverKey;
+                    const createdClock = cov.createdAt
+                      ? new Date(cov.createdAt).toLocaleTimeString('th-TH', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : null;
+
                     return (
                       <div
-                        key={cov.voiceId}
+                        key={coverKey}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#131722] px-3 py-2 text-xs"
                       >
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                           <span className="font-bold text-white">{cov.voiceName}</span>
-                          <span className="font-mono-tech text-[10px] text-slate-400">
-                            pitch {cov.pitchShift >= 0 ? `+${cov.pitchShift}` : cov.pitchShift}
+                          <span className="rounded-md bg-fuchsia-500/25 px-1.5 py-0.5 font-mono-tech text-xs font-bold text-fuchsia-200">
+                            v{ver}
                           </span>
+                          <span className="font-mono-tech text-xs text-slate-300">
+                            pitch {cov.pitchShift >= 0 ? `+${cov.pitchShift}` : cov.pitchShift} st
+                          </span>
+                          {typeof cov.indexRate === 'number' && (
+                            <span className="font-mono-tech text-xs text-slate-400">
+                              idx {cov.indexRate.toFixed(2)}
+                            </span>
+                          )}
+                          {createdClock && (
+                            <span className="font-mono-tech text-xs text-slate-500">
+                              {createdClock}
+                            </span>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
-                              onSelectVoice(isActive ? null : cov.voiceId);
+                              onSelectVoice(isActive ? null : coverKey);
                               dialogRef.current?.close();
                             }}
-                            className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                            className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${
                               isActive
                                 ? 'bg-emerald-500 text-slate-950'
                                 : 'bg-fuchsia-500/20 text-fuchsia-200 hover:bg-fuchsia-500/35'
                             }`}
                           >
-                            {isActive ? 'กำลังใช้อยู่ (คลิกกลับต้นฉบับ)' : 'สลับมาใช้เสียงนี้เลย'}
+                            {isActive ? 'กำลังใช้อยู่ (กลับต้นฉบับ)' : 'สลับมาใช้เสียงนี้'}
                           </button>
                           <button
                             type="button"
-                            onClick={() => onExportFullCover(cov.voiceId, 'mp3')}
-                            className="inline-flex items-center gap-1 rounded-lg bg-white/8 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-white/15"
+                            onClick={() => onExportFullCover(coverKey, 'mp3')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-white/8 px-2.5 py-1 text-xs font-semibold text-slate-200 hover:bg-white/15"
                           >
                             <Download className="h-3 w-3" />
-                            โหลด MP3
+                            MP3
                           </button>
                           <button
                             type="button"
-                            onClick={() => onExportFullCover(cov.voiceId, 'flac')}
-                            className="inline-flex items-center gap-1 rounded-lg bg-white/8 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-white/15"
+                            onClick={() => onExportFullCover(coverKey, 'flac')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-white/8 px-2.5 py-1 text-xs font-semibold text-amber-200 hover:bg-white/15"
                           >
                             <Download className="h-3 w-3" />
-                            โหลด FLAC
+                            FLAC
                           </button>
                           {cov.fullCoverUrl && (
                             <a
                               href={cov.fullCoverUrl}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30"
                               title={cov.fullCoverName || 'เปิดไฟล์เพลงเต็มบน Google Drive'}
                             >
                               <ExternalLink className="h-3 w-3" />
-                              เปิดบน Drive
+                              Drive
                             </a>
                           )}
+                          {onDeleteVoiceCover &&
+                            (isConfirmingDel ? (
+                              <div className="inline-flex items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-500/15 px-2 py-0.5">
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => void handleDeleteCover(coverKey)}
+                                  className="text-xs font-bold text-rose-200 hover:text-white disabled:opacity-50"
+                                >
+                                  {isDeleting ? 'กำลังลบ...' : 'ยืนยันลบ'}
+                                </button>
+                                <span className="text-slate-500">/</span>
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => setConfirmDeleteCoverKey(null)}
+                                  className="text-xs text-slate-300 hover:text-white"
+                                >
+                                  ยกเลิก
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCoverKey(coverKey)}
+                                className="rounded-lg bg-rose-500/15 p-1.5 text-rose-300 transition hover:bg-rose-500/30"
+                                title={`ลบเวอร์ชัน v${ver} (ลบทั้งใน Supabase และ Google Drive)`}
+                                aria-label={`ลบเวอร์ชัน v${ver}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            ))}
                         </div>
                       </div>
                     );

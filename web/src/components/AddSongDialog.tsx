@@ -43,6 +43,22 @@ interface SearchApiResponse {
   youtubeResults: YouTubeSearchItem[];
 }
 
+interface LibraryApiResponse {
+  songs: SlimQueueSong[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+function formatDurationClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  const total = Math.floor(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
 export function AddSongDialog({
   open,
   defaultAudioFormat,
@@ -77,6 +93,45 @@ export function AddSongDialog({
   const [youtubeResults, setYoutubeResults] = useState<YouTubeSearchItem[]>([]);
   const [selectedInfo, setSelectedInfo] = useState<YouTubeSearchItem | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Ready Songs Library shown upfront immediately when modal opens
+  const [readyLibrary, setReadyLibrary] = useState<SlimQueueSong[]>([]);
+  const [readyTotal, setReadyTotal] = useState(0);
+  const [readyHasMore, setReadyHasMore] = useState(false);
+  const [loadingLibrary, setLoadingLibrary] = useState(false);
+  const [loadingMoreLibrary, setLoadingMoreLibrary] = useState(false);
+
+  const loadReadyLibrary = useCallback(async (offset = 0, append = false) => {
+    if (append) setLoadingMoreLibrary(true);
+    else setLoadingLibrary(true);
+    try {
+      const res = await fetch(`/api/songs/library?limit=12&offset=${offset}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as LibraryApiResponse;
+      setReadyLibrary((prev) => {
+        if (!append) return data.songs || [];
+        const seen = new Set(prev.map((s) => s.id));
+        const merged = [...prev];
+        for (const item of data.songs || []) {
+          if (!seen.has(item.id)) merged.push(item);
+        }
+        return merged;
+      });
+      setReadyTotal(data.total || 0);
+      setReadyHasMore(Boolean(data.hasMore));
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setLoadingLibrary(false);
+      setLoadingMoreLibrary(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      void loadReadyLibrary(0, false);
+    }
+  }, [open, loadReadyLibrary]);
 
   useEffect(() => {
     setAudioFormat(defaultAudioFormat);
@@ -377,7 +432,136 @@ export function AddSongDialog({
           </div>
         </div>
 
-        {/* Section 1: Cached Songs in Database FIRST (no inner scrollbar) */}
+        {/* Section 0: Ready Songs Library Upfront (when search box is empty) */}
+        {query.trim().length < 2 && (
+          <div className="space-y-3 rounded-2xl border border-emerald-400/30 bg-emerald-500/8 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-300" />
+                <p className="text-xs font-bold text-emerald-200 sm:text-sm">
+                  คลังเพลงที่แยก 4 แทร็กพร้อมร้องทันที ({readyTotal} เพลง)
+                </p>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-white/15 bg-black/35 px-2.5 py-1 text-xs text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={playNext}
+                  onChange={(e) => setPlayNext(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#ff5a1f]"
+                />
+                ลัดคิว (Play Next)
+              </label>
+            </div>
+
+            {loadingLibrary && readyLibrary.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-300">
+                <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
+                กำลังโหลดคลังเพลงที่แยกแทร็กไว้แล้ว...
+              </div>
+            ) : readyLibrary.length === 0 ? (
+              <p className="py-4 text-center text-xs text-slate-400">
+                ยังไม่มีเพลงที่แยกแทร็กไว้ในคลัง — พิมพ์ชื่อเพลงด้านบนเพื่อค้นหาจาก YouTube ได้เลย
+              </p>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {readyLibrary.map((s) => {
+                    const durText = formatDurationClock(s.durationSec);
+                    const coverCount = s.voiceCoverCount ?? 0;
+                    return (
+                      <article
+                        key={s.id}
+                        className="flex flex-col overflow-hidden rounded-xl border border-white/10 bg-[#131722] transition hover:border-emerald-400/50"
+                      >
+                        <div className="relative aspect-video w-full overflow-hidden bg-black">
+                          {s.thumbnailUrl ? (
+                            /* eslint-disable-next-line @next/next/no-img-element */
+                            <img
+                              src={s.thumbnailUrl}
+                              alt={s.title}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center bg-[#0e121b] text-xs text-slate-500">
+                              BandBox 4-Stem
+                            </div>
+                          )}
+                          <span className="absolute left-2 top-2 rounded-md bg-emerald-500/95 px-2 py-0.5 font-mono-tech text-xs font-bold text-slate-950">
+                            {s.audioFormat.toUpperCase()} พร้อมร้อง
+                          </span>
+                          {durText && (
+                            <span className="absolute bottom-2 right-2 rounded-md bg-black/85 px-2 py-0.5 font-mono-tech text-xs font-bold text-white">
+                              {durText}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-1 flex-col justify-between gap-2.5 p-3">
+                          <div>
+                            <h3 className="line-clamp-2 text-sm font-bold leading-snug text-white">
+                              {s.title}
+                            </h3>
+                            <p className="mt-0.5 truncate text-xs text-slate-400">
+                              {s.artist || 'ไม่ระบุศิลปิน'}
+                            </p>
+                            {(coverCount > 0 || s.lyricsMode === 'concert') && (
+                              <div className="mt-2 flex flex-wrap gap-1.5">
+                                {coverCount > 0 && (
+                                  <span className="rounded-md bg-fuchsia-500/20 px-2 py-0.5 text-xs font-semibold text-fuchsia-200">
+                                    AI Voice ×{coverCount}
+                                  </span>
+                                )}
+                                {s.lyricsMode === 'concert' && (
+                                  <span className="rounded-md bg-cyan-500/20 px-2 py-0.5 text-xs font-semibold text-cyan-200">
+                                    Concert Sync
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={quickAddingId === s.id}
+                            onClick={() => void handleQuickAddCached(s)}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-500 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                          >
+                            {quickAddingId === s.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Plus className="h-3.5 w-3.5" />
+                            )}
+                            {playNext ? 'ลัดคิวร้องทันที' : 'เพิ่มเข้าคิวทันที'}
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+
+                {readyHasMore && (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      disabled={loadingMoreLibrary}
+                      onClick={() => void loadReadyLibrary(readyLibrary.length, true)}
+                      className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/35 bg-black/30 px-5 py-2 text-xs font-bold text-emerald-200 transition hover:bg-emerald-500/15 disabled:opacity-50"
+                    >
+                      {loadingMoreLibrary ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4" />
+                      )}
+                      {loadingMoreLibrary ? 'กำลังโหลดเพลงเพิ่ม...' : 'ดูเพลงในคลังเพิ่ม'}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Section 1: Cached Songs in Database FIRST when searching (no inner scrollbar) */}
         {cachedResults.length > 0 && (
           <div className="space-y-2.5 rounded-2xl border border-emerald-400/30 bg-emerald-500/8 p-3.5">
             <p className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300">
@@ -401,11 +585,13 @@ export function AddSongDialog({
                     )}
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-bold text-white">{s.title}</p>
-                      <p className="truncate text-[11px] text-slate-400">
+                      <p className="truncate text-xs text-slate-400">
                         {s.artist || 'ไม่ระบุศิลปิน'} •{' '}
                         <span className="font-mono-tech text-emerald-300">
                           {s.audioFormat.toUpperCase()}
                         </span>
+                        {s.status === 'ready' ? ' • พร้อมร้อง' : ''}
+                        {(s.voiceCoverCount ?? 0) > 0 ? ` • AI Voice ×${s.voiceCoverCount}` : ''}
                       </p>
                     </div>
                   </div>

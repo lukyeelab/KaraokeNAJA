@@ -3,6 +3,7 @@ import {
   DEFAULT_ROOM_SETTINGS,
   type AudioFormat,
   type BackgroundJobRecord,
+  type DriveFilesMap,
   type QueueItem,
   type QueueMode,
   type RoomRecord,
@@ -63,7 +64,19 @@ function generateRoomCode(): string {
   return code;
 }
 
+const SLIM_SONG_COLUMNS =
+  'id, canonical_key, source_url, source_type, title, artist, duration_sec, thumbnail_url, is_karaoke_direct, audio_format, status, processing_tier, created_at, updated_at';
+
+const HOST_QUEUE_SONG_COLUMNS = `${SLIM_SONG_COLUMNS}, drive_files, lyrics_source, error_message`;
+
+function sanitizePostgrestIlike(raw: string): string {
+  return raw.replace(/[,()%*\\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 function toSlimSong(song: SongRecord): SlimQueueSong {
+  const voiceCoverCount = song.driveFiles?.voiceCovers
+    ? Object.keys(song.driveFiles.voiceCovers).length
+    : 0;
   return {
     id: song.id,
     canonicalKey: song.canonicalKey,
@@ -76,6 +89,8 @@ function toSlimSong(song: SongRecord): SlimQueueSong {
     audioFormat: song.audioFormat,
     status: song.status,
     processingTier: song.processingTier,
+    voiceCoverCount,
+    lyricsMode: song.driveFiles?.subtitles?.mode ?? null,
   };
 }
 
@@ -572,9 +587,10 @@ export async function getRoomQueue(
 
   const sb = getSupabaseServerClient();
   if (sb) {
+    const songSelect = role === 'host' ? HOST_QUEUE_SONG_COLUMNS : SLIM_SONG_COLUMNS;
     const { data: rows } = await sb
       .from('queue_items')
-      .select('*, song:songs_cache(*)')
+      .select(`*, song:songs_cache(${songSelect})`)
       .eq('room_id', room.id)
       .in('status', ['playing', 'queued', 'removed_to_wishlist'])
       .order('position', { ascending: true });
@@ -867,18 +883,22 @@ export async function getSongById(songId: string): Promise<SongRecord | null> {
 
 export async function searchCachedSongs(query: string): Promise<SlimQueueSong[]> {
   const q = query.trim().toLowerCase();
+  const safeQ = sanitizePostgrestIlike(q);
   const sb = getSupabaseServerClient();
   if (sb) {
     let req = sb
       .from('songs_cache')
-      .select('*')
+      .select(`${SLIM_SONG_COLUMNS}, drive_files`)
       .order('updated_at', { ascending: false })
       .limit(20);
-    if (q) {
-      req = req.or(`title.ilike.%${q}%,artist.ilike.%${q}%`);
+    if (safeQ) {
+      req = req.or(`title.ilike.%${safeQ}%,artist.ilike.%${safeQ}%`);
     }
     const { data } = await req;
-    return (data || []).map((row) => toSlimSong(mapSupabaseSong(row as Record<string, unknown>)));
+    const mapped = (data || []).map((row) =>
+      toSlimSong(mapSupabaseSong(row as Record<string, unknown>))
+    );
+    return mapped.sort((a, b) => (a.status === 'ready' ? 0 : 1) - (b.status === 'ready' ? 0 : 1));
   }
 
   const all = Array.from(getDevState().songs.values());
@@ -887,7 +907,93 @@ export async function searchCachedSongs(query: string): Promise<SlimQueueSong[]>
         (s) => s.title.toLowerCase().includes(q) || s.artist.toLowerCase().includes(q)
       )
     : all;
-  return filtered.slice(0, 20).map(toSlimSong);
+  return filtered
+    .sort((a, b) => (a.status === 'ready' ? 0 : 1) - (b.status === 'ready' ? 0 : 1))
+    .slice(0, 20)
+    .map(toSlimSong);
+}
+
+export async function listReadySongsLibrary(options?: {
+  query?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ songs: SlimQueueSong[]; total: number; hasMore: boolean }> {
+  const rawQuery = (options?.query || '').trim();
+  const safeQ = sanitizePostgrestIlike(rawQuery);
+  const limit = Math.max(1, Math.min(40, Math.floor(options?.limit ?? 12)));
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    let req = sb
+      .from('songs_cache')
+      .select(`${SLIM_SONG_COLUMNS}, drive_files`, { count: 'exact' })
+      .eq('status', 'ready')
+      .order('updated_at', { ascending: false })
+      .range(offset, offset + limit - 1);
+    if (safeQ) {
+      req = req.or(`title.ilike.%${safeQ}%,artist.ilike.%${safeQ}%`);
+    }
+    const { data, count } = await req;
+    const songs = (data || []).map((row) =>
+      toSlimSong(mapSupabaseSong(row as Record<string, unknown>))
+    );
+    const total = typeof count === 'number' ? count : offset + songs.length;
+    return {
+      songs,
+      total,
+      hasMore: offset + songs.length < total,
+    };
+  }
+
+  const qLower = rawQuery.toLowerCase();
+  const allReady = Array.from(getDevState().songs.values())
+    .filter((s) => s.status === 'ready')
+    .filter((s) =>
+      qLower
+        ? s.title.toLowerCase().includes(qLower) || s.artist.toLowerCase().includes(qLower)
+        : true
+    )
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  const slice = allReady.slice(offset, offset + limit).map(toSlimSong);
+  return {
+    songs: slice,
+    total: allReady.length,
+    hasMore: offset + slice.length < allReady.length,
+  };
+}
+
+export async function patchSongDriveFiles(
+  songId: string,
+  mutator: (current: DriveFilesMap) => DriveFilesMap
+): Promise<DriveFilesMap | null> {
+  const sb = getSupabaseServerClient();
+  if (sb) {
+    const { data: row } = await sb
+      .from('songs_cache')
+      .select('drive_files')
+      .eq('id', songId)
+      .maybeSingle();
+    if (!row) return null;
+    const current = ((row.drive_files as DriveFilesMap | null) || {}) as DriveFilesMap;
+    const next = mutator({ ...current });
+    const { error } = await sb
+      .from('songs_cache')
+      .update({ drive_files: next })
+      .eq('id', songId);
+    if (error) {
+      throw new Error(error.message || 'Failed to update song drive_files');
+    }
+    return next;
+  }
+
+  const song = getDevState().songs.get(songId);
+  if (!song) return null;
+  const next = mutator({ ...(song.driveFiles || {}) });
+  song.driveFiles = next;
+  song.updatedAt = new Date().toISOString();
+  return next;
 }
 
 export async function findCachedSongsByCanonicalKeys(
@@ -900,7 +1006,7 @@ export async function findCachedSongsByCanonicalKeys(
   if (sb) {
     const { data } = await sb
       .from('songs_cache')
-      .select('*')
+      .select(`${SLIM_SONG_COLUMNS}, drive_files`)
       .in('canonical_key', unique);
     const out: Record<string, SlimQueueSong> = {};
     for (const row of data || []) {

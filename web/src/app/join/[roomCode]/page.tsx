@@ -58,9 +58,45 @@ export default function GuestJoinPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [cachedMatches, setCachedMatches] = useState<SlimQueueSong[]>([]);
   const [youtubeResults, setYoutubeResults] = useState<YouTubeSearchItem[]>([]);
+  const [readyLibrary, setReadyLibrary] = useState<SlimQueueSong[]>([]);
+  const [readyTotal, setReadyTotal] = useState(0);
+  const [readyHasMore, setReadyHasMore] = useState(false);
+  const [loadingMoreLibrary, setLoadingMoreLibrary] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const loadReadyLibrary = useCallback(async (offset = 0, append = false) => {
+    if (append) setLoadingMoreLibrary(true);
+    try {
+      const res = await fetch(`/api/songs/library?limit=8&offset=${offset}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        songs?: SlimQueueSong[];
+        total?: number;
+        hasMore?: boolean;
+      };
+      setReadyLibrary((prev) => {
+        if (!append) return data.songs || [];
+        const seen = new Set(prev.map((s) => s.id));
+        const merged = [...prev];
+        for (const item of data.songs || []) {
+          if (!seen.has(item.id)) merged.push(item);
+        }
+        return merged;
+      });
+      setReadyTotal(data.total || 0);
+      setReadyHasMore(Boolean(data.hasMore));
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingMoreLibrary(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadReadyLibrary(0, false);
+  }, [loadReadyLibrary]);
 
   // Load saved Guest name from IndexedDB on first mount
   useEffect(() => {
@@ -379,6 +415,74 @@ export default function GuestJoinPage() {
             />
           </div>
         </div>
+
+        {/* Ready Songs Library Upfront when search box is empty */}
+        {sourceInput.trim().length < 2 && readyLibrary.length > 0 && (
+          <div className="space-y-2.5 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-3">
+            <p className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-200">
+              <CheckCircle2 className="h-4 w-4 text-emerald-300" />
+              เพลงที่แยก 4 แทร็กพร้อมร้องทันที ({readyTotal} เพลง):
+            </p>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {readyLibrary.map((s) => (
+                <div
+                  key={s.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#131722] p-2"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    {s.thumbnailUrl && (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img
+                        src={s.thumbnailUrl}
+                        alt={s.title}
+                        className="h-11 w-16 shrink-0 rounded-lg object-cover"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-bold text-white">{s.title}</p>
+                      <p className="truncate text-xs text-slate-400">
+                        {s.artist || 'ไม่ระบุศิลปิน'} • {s.audioFormat.toUpperCase()}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() =>
+                      void submitSongPayload({
+                        sourceUrl: s.youtubeId
+                          ? `https://www.youtube.com/watch?v=${s.youtubeId}`
+                          : s.title,
+                        songTitle: s.title,
+                        songArtist: s.artist,
+                        durationSec: s.durationSec,
+                        songMode: s.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
+                      })
+                    }
+                    className="shrink-0 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    + เพิ่มเลย
+                  </button>
+                </div>
+              ))}
+            </div>
+            {readyHasMore && (
+              <button
+                type="button"
+                disabled={loadingMoreLibrary}
+                onClick={() => void loadReadyLibrary(readyLibrary.length, true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-400/30 bg-black/25 py-2 text-xs font-bold text-emerald-200 hover:bg-emerald-500/15 disabled:opacity-50"
+              >
+                {loadingMoreLibrary ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+                ดูเพลงในคลังเพิ่ม
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Cached Library Hits First */}
         {cachedMatches.length > 0 && (

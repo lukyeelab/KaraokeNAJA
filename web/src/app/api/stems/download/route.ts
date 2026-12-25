@@ -1,46 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyHostToken } from '@/lib/data/room-store';
+import { getServerDriveAccessToken } from '@/lib/drive/server-drive';
 import { AUDIO_FORMAT_META, STEM_NAMES, type AudioFormat, type StemName } from '@/lib/types';
 import { resolveHomePcWorker } from '@/lib/worker-registry';
 
 const SAFE_KEY_RE = /^[a-zA-Z0-9._-]{1,100}$/;
-const SAFE_VOICE_RE = /^[a-z0-9_-]{2,48}$/;
+const SAFE_VOICE_RE = /^[a-z0-9_-]{2,64}$/;
 const VALID_FORMATS = new Set<AudioFormat>(['flac', 'opus', 'wav']);
 const VALID_STEMS = new Set<StemName>(STEM_NAMES);
-
-let cachedGasToken: { token: string; expiresAt: number } | null = null;
-
-async function getServerDriveAccessToken(): Promise<string | null> {
-  if (cachedGasToken && Date.now() < cachedGasToken.expiresAt) {
-    return cachedGasToken.token;
-  }
-  const gasUrl = process.env.GAS_WEBAPP_URL;
-  const gasSecret = process.env.GAS_SHARED_SECRET;
-  if (!gasUrl || !gasSecret) return null;
-
-  const res = await fetch(gasUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ secret: gasSecret, action: 'getHostToken' }),
-    redirect: 'follow',
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) return null;
-
-  const data = (await res.json()) as {
-    ok?: boolean;
-    accessToken?: string;
-    expiresInSec?: number;
-  };
-  if (!data.ok || !data.accessToken) return null;
-
-  const ttlSec = Math.max(60, Math.min(2400, (data.expiresInSec ?? 3000) - 300));
-  cachedGasToken = {
-    token: data.accessToken,
-    expiresAt: Date.now() + ttlSec * 1000,
-  };
-  return data.accessToken;
-}
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;

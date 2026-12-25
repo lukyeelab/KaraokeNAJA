@@ -9,16 +9,19 @@ import {
   type CSSProperties,
 } from 'react';
 import {
+  Cloud,
   FastForward,
+  Loader2,
   Maximize2,
   Minimize2,
   Music2,
   Pause,
   Play,
+  Sparkles,
   Tv,
 } from 'lucide-react';
 import { findActiveLyric } from '@/lib/lrc-parser';
-import type { QueueMode, SyncedLine } from '@/lib/types';
+import type { LyricsAlignmentMode, QueueMode, SyncedLine } from '@/lib/types';
 
 export interface StagePlayerHandle {
   ytPlay: () => void;
@@ -40,6 +43,10 @@ interface StagePlayerProps {
   tempoRate: number;
   lyrics: SyncedLine[];
   syncOffsetMs: number;
+  lyricsMode?: LyricsAlignmentMode | null;
+  isRealigningLyrics?: boolean;
+  canRealignLyrics?: boolean;
+  syncSavedToCloud?: boolean;
   mvIntroEndSec?: number;
   statusBanner?: string | null;
   onPlayPause: () => void;
@@ -48,6 +55,7 @@ interface StagePlayerProps {
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
   onSyncFirstLineHere?: () => void;
+  onAiRealignLyrics?: () => void;
   onSkipMvIntro?: () => void;
   onYoutubeClockTick?: (tick: {
     currentTimeSec: number;
@@ -113,6 +121,10 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     tempoRate,
     lyrics,
     syncOffsetMs,
+    lyricsMode = null,
+    isRealigningLyrics = false,
+    canRealignLyrics = false,
+    syncSavedToCloud = false,
     mvIntroEndSec = 0,
     statusBanner,
     onPlayPause,
@@ -121,6 +133,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     onAdjustSyncOffset,
     onResetSyncOffset,
     onSyncFirstLineHere,
+    onAiRealignLyrics,
     onSkipMvIntro,
     onYoutubeClockTick,
     onYoutubeEnded,
@@ -786,11 +799,41 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
               <button
                 type="button"
                 onClick={onSyncFirstLineHere}
-                className="ml-1 rounded-lg bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-bold text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
-                title="กดปุ่มนี้ทันทีเมื่อนักร้องเริ่มร้องประโยคแรกของเพลง (ซิงค์ให้ตรงเป๊ะและจำไว้ให้เพลงนี้!)"
+                className="ml-1 rounded-lg bg-amber-500/20 px-2.5 py-0.5 text-xs font-bold text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
+                title="กดปุ่มนี้ทันทีเมื่อนักร้องเริ่มร้องประโยคแรกของเพลง (ซิงค์ให้ตรงเป๊ะและจำไว้บนคลาวด์ให้เพลงนี้!)"
               >
                 ท่อนแรกเริ่มตรงนี้
               </button>
+            )}
+            {onAiRealignLyrics && (
+              <button
+                type="button"
+                disabled={!canRealignLyrics || isRealigningLyrics}
+                onClick={onAiRealignLyrics}
+                className="ml-1 inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 px-2.5 py-0.5 text-xs font-bold text-cyan-200 ring-1 ring-cyan-400/40 transition hover:bg-cyan-500/30 disabled:opacity-40"
+                title="ใช้ AI Whisper จับคลื่นเสียงร้องใหม่แบบท่อนต่อท่อน เหมาะกับคลิปคอนเสิร์ต/แสดงสดที่มีช่วงศิลปินพูดคุยกับแฟนๆ (บันทึกซับขึ้น Drive 5TB + จำค่าไว้บน Supabase)"
+              >
+                {isRealigningLyrics ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {isRealigningLyrics ? 'AI กำลังจับซับ...' : 'AI จับซับคอนเสิร์ต'}
+              </button>
+            )}
+            {lyricsMode === 'concert' && (
+              <span
+                className="ml-1 rounded-md bg-emerald-500/20 px-2 py-0.5 text-xs font-semibold text-emerald-200"
+                title="ซับเพลงนี้ผ่านการซิงค์ด้วย AI โหมดคอนเสิร์ตและบันทึกไว้บน Drive 5TB แล้ว"
+              >
+                AI คอนเสิร์ต ✓
+              </span>
+            )}
+            {syncSavedToCloud && (
+              <span className="ml-1 inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
+                <Cloud className="h-3.5 w-3.5" />
+                จำค่าแล้ว
+              </span>
             )}
           </div>
         </div>

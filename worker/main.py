@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import re
 import shutil
 import sys
@@ -34,9 +35,10 @@ from drive_uploader import (
     init_resumable_session,
     upload_file_in_chunks,
     upload_stems_to_drive,
+    upload_subtitles_to_drive,
     upload_voice_cover_to_drive,
 )
-from lyrics_engine import build_synced_lyrics
+from lyrics_engine import build_synced_lyrics_with_meta, format_synced_lyrics_to_lrc
 from rvc_engine import (
     convert_song_vocals_sync,
     delete_voice_model,
@@ -51,6 +53,7 @@ from rvc_engine import (
     sync_voice_model_to_drive,
     train_voice_model_sync,
     update_voice_meta,
+    validate_cover_id,
     validate_voice_id,
     write_voice_meta,
 )
@@ -99,6 +102,7 @@ class RealignLyricsRequest(BaseModel):
     artist: str = ""
     audio_format: AudioFormat = "flac"
     youtube_id: Optional[str] = None
+    mode: Literal["auto", "studio", "concert"] = "concert"
 
 
 class SyncDriveRequest(BaseModel):
@@ -279,6 +283,49 @@ def _persist_local_stems(
     return saved
 
 
+def _persist_local_subtitles(
+    canonical_key: str,
+    lyrics_synced: list[dict],
+) -> tuple[Path, Path]:
+    safe_key = re.sub(r"[^a-zA-Z0-9._-]", "_", canonical_key)[:100]
+    target_dir = config.stems_cache_dir / safe_key
+    target_dir.mkdir(parents=True, exist_ok=True)
+    json_path = target_dir / "lyrics_synced.json"
+    lrc_path = target_dir / "lyrics.lrc"
+    json_path.write_text(json.dumps(lyrics_synced, ensure_ascii=False), encoding="utf-8")
+    lrc_path.write_text(format_synced_lyrics_to_lrc(lyrics_synced), encoding="utf-8")
+    return json_path, lrc_path
+
+
+def _compute_next_voice_cover_version(
+    existing_covers: dict,
+    voice_id: str,
+) -> tuple[int, str]:
+    """Computes the next version number (1, 2, 3...) and coverId for `(song, voice_id)`."""
+    vid = validate_voice_id(voice_id)
+    found_versions: list[int] = []
+    ver_suffix_re = re.compile(r"__v(\d+)$")
+
+    for key, val in (existing_covers or {}).items():
+        if not isinstance(val, dict):
+            continue
+        entry_vid = str(val.get("voiceId") or "").strip().lower()
+        key_str = str(key).strip().lower()
+        if entry_vid == vid or key_str == vid or key_str.startswith(f"{vid}__v"):
+            v_num = 1
+            raw_v = val.get("version")
+            if isinstance(raw_v, (int, float)) and int(raw_v) >= 1:
+                v_num = int(raw_v)
+            else:
+                m = ver_suffix_re.search(key_str)
+                if m:
+                    v_num = max(1, int(m.group(1)))
+            found_versions.append(v_num)
+
+    next_v = (max(found_versions) + 1) if found_versions else 1
+    return next_v, f"{vid}__v{next_v}"
+
+
 def _run_pipeline_sync(
     song_id: str,
     canonical_key: str,
@@ -311,7 +358,7 @@ def _run_pipeline_sync(
             str(local_stems[s]) for s in ("guitar", "drums", "others") if s in local_stems
         ]
         try:
-            lyrics_synced, lyrics_source = build_synced_lyrics(
+            lyrics_synced, lyrics_source, alignment_mode = build_synced_lyrics_with_meta(
                 title,
                 artist,
                 str(vocals_wav),
@@ -319,6 +366,7 @@ def _run_pipeline_sync(
                 youtube_id=yt_id,
                 actual_duration_sec=duration_sec,
                 inst_paths=inst_paths,
+                mode="auto",
             )
         except Exception as lyrics_exc:
             print(
@@ -326,8 +374,43 @@ def _run_pipeline_sync(
                 file=sys.stderr,
                 flush=True,
             )
-            lyrics_synced, lyrics_source = [], "none"
+            lyrics_synced, lyrics_source, alignment_mode = [], "none", "studio"
+
         folder_label = f"{title} - {artist}".strip(" -") if artist else title
+        subtitles_meta: dict | None = None
+        if lyrics_synced:
+            try:
+                json_sub_path, lrc_sub_path = _persist_local_subtitles(canonical_key, lyrics_synced)
+                subtitles_meta = {
+                    "jsonFileId": "",
+                    "lrcFileId": "",
+                    "mode": alignment_mode,
+                    "lineCount": len(lyrics_synced),
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                }
+                if config.gas_webapp_url and config.gas_shared_secret:
+                    try:
+                        drive_sub = upload_subtitles_to_drive(
+                            config=config,
+                            canonical_key=canonical_key,
+                            lrc_path=lrc_sub_path,
+                            json_path=json_sub_path,
+                            song_folder_label=folder_label,
+                        )
+                        subtitles_meta.update(drive_sub)
+                    except Exception as sub_drive_exc:
+                        print(
+                            f"[WARN] Subtitles Drive upload failed for {canonical_key}: {sub_drive_exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            except Exception as sub_local_exc:
+                print(
+                    f"[WARN] Local subtitles save failed for {canonical_key}: {sub_local_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         drive_upload_error: str | None = None
         try:
             uploaded = upload_stems_to_drive(
@@ -355,13 +438,22 @@ def _run_pipeline_sync(
                     "localOnly": True,
                 }
 
-        # Preserve all previously generated formats inside drive_files["formats"]
+        # Preserve previously generated formats, voiceCovers, and manual lyricsOffsetMs
         existing_drive_files = _get_existing_drive_files(song_id)
         formats_map = dict(existing_drive_files.get("formats") or {})
         formats_map[audio_format] = uploaded
-        drive_files: dict = {**uploaded, "formats": formats_map, "localCached": True}
+        drive_files: dict = {
+            **existing_drive_files,
+            **uploaded,
+            "formats": formats_map,
+            "localCached": True,
+        }
+        if subtitles_meta is not None:
+            drive_files["subtitles"] = subtitles_meta
         if drive_upload_error:
             drive_files["driveUploadError"] = drive_upload_error
+        else:
+            drive_files.pop("driveUploadError", None)
 
         result = {
             "song_id": song_id,
@@ -644,9 +736,22 @@ def serve_cached_stem(canonical_key: str, audio_format: AudioFormat, stem: str) 
     return FileResponse(path=path, media_type=mime, filename=path.name)
 
 
+@app.get("/subtitles/{canonical_key}/{kind}", dependencies=[Depends(_verify_token)])
+def serve_cached_subtitles(
+    canonical_key: str, kind: Literal["json", "lrc"]
+) -> FileResponse:
+    safe_key = _safe_key(canonical_key)
+    filename = "lyrics_synced.json" if kind == "json" else "lyrics.lrc"
+    mime = "application/json; charset=utf-8" if kind == "json" else "text/plain; charset=utf-8"
+    path = config.stems_cache_dir / safe_key / filename
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Cached subtitles not found")
+    return FileResponse(path=path, media_type=mime, filename=filename)
+
+
 @app.post("/realign-lyrics", dependencies=[Depends(_verify_token)])
 async def realign_lyrics(req: RealignLyricsRequest) -> dict:
-    """Re-aligns synced lyrics directly to already-cached 4-stem waveforms (< 2s, skips Demucs)."""
+    """Re-aligns synced lyrics directly to already-cached 4-stem waveforms (supports Concert AI Mode)."""
     vocals_path = _local_stem_path(req.canonical_key, req.audio_format, "vocals")
     if not vocals_path.exists():
         raise HTTPException(status_code=404, detail="Cached vocals stem not found for realign")
@@ -661,27 +766,77 @@ async def realign_lyrics(req: RealignLyricsRequest) -> dict:
         req.canonical_key[3:] if req.canonical_key.startswith("yt_") else None
     )
 
-    def _run_realign() -> tuple[list[dict], str]:
-        return build_synced_lyrics(
+    def _run_realign() -> tuple[list[dict], str, str]:
+        return build_synced_lyrics_with_meta(
             req.title,
             req.artist,
             str(vocals_path),
             config,
             youtube_id=yt_id,
             inst_paths=inst_paths,
+            mode=req.mode,
         )
 
-    lyrics_synced, lyrics_source = await asyncio.to_thread(_run_realign)
+    async with lane1_lock:
+        state["current_task_label"] = f"กำลัง AI จับซับคอนเสิร์ต: {req.title or req.canonical_key}"
+        try:
+            lyrics_synced, lyrics_source, alignment_mode = await asyncio.to_thread(_run_realign)
+        finally:
+            state["current_task_label"] = None
+
+    subtitles_meta: dict | None = None
+    if lyrics_synced:
+        json_sub_path, lrc_sub_path = await asyncio.to_thread(
+            _persist_local_subtitles, req.canonical_key, lyrics_synced
+        )
+        subtitles_meta = {
+            "jsonFileId": "",
+            "lrcFileId": "",
+            "mode": alignment_mode,
+            "lineCount": len(lyrics_synced),
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        if config.gas_webapp_url and config.gas_shared_secret:
+            folder_label = f"{req.title} - {req.artist}".strip(" -") if req.artist else req.title
+            try:
+                drive_sub = await asyncio.to_thread(
+                    upload_subtitles_to_drive,
+                    config,
+                    req.canonical_key,
+                    lrc_sub_path,
+                    json_sub_path,
+                    folder_label,
+                )
+                subtitles_meta.update(drive_sub)
+            except Exception as sub_exc:
+                print(
+                    f"[WARN] Subtitles Drive upload failed during realign: {sub_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
+    updated_df = {**existing_df, "lyricsOffsetMs": 0}
+    if subtitles_meta is not None:
+        updated_df["subtitles"] = subtitles_meta
+
     await asyncio.to_thread(
         _update_supabase_song,
         req.song_id,
-        {"lyrics_synced": lyrics_synced, "lyrics_source": lyrics_source},
+        {
+            "lyrics_synced": lyrics_synced,
+            "lyrics_source": lyrics_source,
+            "drive_files": updated_df,
+        },
     )
     return {
         "ok": True,
         "song_id": req.song_id,
         "lines": len(lyrics_synced),
         "lyrics_source": lyrics_source,
+        "mode": alignment_mode,
+        "subtitles": subtitles_meta,
+        "lyrics_synced": lyrics_synced,
         "first_line": lyrics_synced[0] if lyrics_synced else None,
     }
 
@@ -712,7 +867,13 @@ async def sync_cached_stems_to_drive(req: SyncDriveRequest) -> dict:
     existing_drive_files = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
     formats_map = dict(existing_drive_files.get("formats") or {})
     formats_map[req.audio_format] = uploaded
-    drive_files: dict = {**uploaded, "formats": formats_map, "localCached": True}
+    drive_files: dict = {
+        **existing_drive_files,
+        **uploaded,
+        "formats": formats_map,
+        "localCached": True,
+    }
+    drive_files.pop("driveUploadError", None)
 
     await asyncio.to_thread(
         _update_supabase_song,
@@ -729,13 +890,13 @@ async def sync_cached_stems_to_drive(req: SyncDriveRequest) -> dict:
     }
 
 
-def _local_voice_vocal_path(canonical_key: str, audio_format: AudioFormat, voice_id: str) -> Path:
+def _local_voice_vocal_path(canonical_key: str, audio_format: AudioFormat, cover_id: str) -> Path:
     safe_key = _safe_key(canonical_key)
-    vid = validate_voice_id(voice_id)
+    cid = validate_cover_id(cover_id)
     if audio_format not in FORMAT_SPEC:
         raise HTTPException(status_code=400, detail="Invalid audio_format")
     ext = FORMAT_SPEC[audio_format]["ext"]
-    return config.stems_cache_dir / safe_key / audio_format / f"vocals_voice_{vid}.{ext}"
+    return config.stems_cache_dir / safe_key / audio_format / f"vocals_voice_{cid}.{ext}"
 
 
 @app.get("/voices", dependencies=[Depends(_verify_token)])
@@ -990,7 +1151,12 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
             detail="ยังไม่มีไฟล์เสียงร้องแยกแทร็ก (vocals) ของเพลงนี้ในเครื่อง กรุณาแยก 4 แทร็กก่อนครับ",
         )
 
-    out_path = _local_voice_vocal_path(req.canonical_key, req.audio_format, vid)
+    pre_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
+    version_num, cover_id = _compute_next_voice_cover_version(
+        pre_df.get("voiceCovers") or {}, vid
+    )
+    created_at_iso = datetime.now(timezone.utc).isoformat()
+    out_path = _local_voice_vocal_path(req.canonical_key, req.audio_format, cover_id)
 
     async def _upload_voice_cover_drive_bg(
         converted_path: Path,
@@ -1012,7 +1178,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                 init_resumable_session,
                 config,
                 req.canonical_key,
-                f"vocals_voice_{vid}",
+                f"vocals_voice_{cover_id}",
                 converted_path,
                 mime_type,
                 folder_label,
@@ -1036,7 +1202,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
             if guitar_p.exists() and drums_p.exists() and others_p.exists():
                 safe_key = _safe_key(req.canonical_key)
                 exports_dir = config.stems_cache_dir / safe_key / "exports"
-                mp3_file = exports_dir / f"{safe_key}_{vid}_cover.mp3"
+                mp3_file = exports_dir / f"{safe_key}_{cover_id}_cover.mp3"
                 await asyncio.to_thread(
                     mix_full_cover_sync,
                     converted_path,
@@ -1046,6 +1212,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     mp3_file,
                     "mp3",
                 )
+                version_tag = f"v{version_num}, pitch {int(req.pitch_shift):+d}"
                 full_cover_drive = await asyncio.to_thread(
                     upload_voice_cover_to_drive,
                     config,
@@ -1054,6 +1221,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     mp3_file,
                     req.title or req.canonical_key,
                     req.artist or "",
+                    version_tag,
                 )
         except Exception as cover_exc:
             print(
@@ -1065,12 +1233,20 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
         try:
             existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
             voice_covers = dict(existing_df.get("voiceCovers") or {})
-            cur_entry = dict(voice_covers.get(vid) or {})
+            # Do not resurrect this cover if the user deleted it while Drive upload was running
+            if cover_id not in voice_covers:
+                return
+            cur_entry = dict(voice_covers.get(cover_id) or {})
             cur_entry.update(
                 {
+                    "coverId": cover_id,
+                    "version": version_num,
                     "voiceId": vid,
                     "voiceName": voice_name,
                     "pitchShift": int(req.pitch_shift),
+                    "indexRate": float(req.index_rate),
+                    "addStudioReverb": bool(req.add_studio_reverb),
+                    "createdAt": cur_entry.get("createdAt") or created_at_iso,
                     "fileId": file_id or cur_entry.get("fileId", ""),
                     "name": converted_path.name,
                     "bytes": converted_path.stat().st_size,
@@ -1089,7 +1265,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                         "fullCoverFolderUrl": full_cover_drive.get("folderUrl", ""),
                     }
                 )
-            voice_covers[vid] = cur_entry
+            voice_covers[cover_id] = cur_entry
             await asyncio.to_thread(
                 _update_supabase_song,
                 req.song_id,
@@ -1100,15 +1276,15 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
 
     async def _run_convert_bg() -> None:
         voice_jobs_state["converting_song_id"] = req.song_id
-        voice_jobs_state["converting_voice_id"] = vid
-        voice_jobs_state["converting_stage"] = "อยู่ในคิวรอการ์ดจอ GTX 1060..."
+        voice_jobs_state["converting_voice_id"] = cover_id
+        voice_jobs_state["converting_stage"] = f"อยู่ในคิวรอการ์ดจอ GTX 1060 (v{version_num})..."
         voice_jobs_state["last_error"] = None
         converted_ok = False
         mime_type = FORMAT_SPEC[req.audio_format]["mime"]
         voice_name = str(voice_meta.get("name") or vid)
 
         def _on_progress(stage_msg: str) -> None:
-            voice_jobs_state["converting_stage"] = stage_msg
+            voice_jobs_state["converting_stage"] = f"[v{version_num}] {stage_msg}"
 
         async with lane1_lock:
             try:
@@ -1130,10 +1306,15 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                 # Unlock Host playback immediately using local cache (Drive upload runs async below)
                 existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
                 voice_covers = dict(existing_df.get("voiceCovers") or {})
-                voice_covers[vid] = {
+                voice_covers[cover_id] = {
+                    "coverId": cover_id,
+                    "version": version_num,
                     "voiceId": vid,
                     "voiceName": voice_name,
                     "pitchShift": int(req.pitch_shift),
+                    "indexRate": float(req.index_rate),
+                    "addStudioReverb": bool(req.add_studio_reverb),
+                    "createdAt": created_at_iso,
                     "fileId": "",
                     "name": out_path.name,
                     "bytes": out_path.stat().st_size,
@@ -1165,8 +1346,41 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
         "accepted": True,
         "song_id": req.song_id,
         "voice_id": vid,
+        "cover_id": cover_id,
+        "version": version_num,
         "voice_name": voice_meta.get("name", vid),
     }
+
+
+@app.delete(
+    "/voices/covers/{canonical_key}/{audio_format}/{cover_id}",
+    dependencies=[Depends(_verify_token)],
+)
+def delete_cached_voice_cover(
+    canonical_key: str, audio_format: AudioFormat, cover_id: str
+) -> dict:
+    try:
+        stem_path = _local_voice_vocal_path(canonical_key, audio_format, cover_id)
+        cid = validate_cover_id(cover_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    safe_key = _safe_key(canonical_key)
+    exports_dir = config.stems_cache_dir / safe_key / "exports"
+    candidates = [
+        stem_path,
+        exports_dir / f"{safe_key}_{cid}_cover.mp3",
+        exports_dir / f"{safe_key}_{cid}_cover.flac",
+    ]
+    deleted_local: list[str] = []
+    for p in candidates:
+        if p.exists():
+            try:
+                p.unlink()
+                deleted_local.append(p.name)
+            except OSError:
+                pass
+    return {"ok": True, "cover_id": cid, "deletedLocal": deleted_local}
 
 
 @app.get(
@@ -1210,9 +1424,9 @@ async def export_full_voice_cover(
             raise HTTPException(status_code=404, detail=f"Missing stem for full export: {label}")
 
     safe_key = _safe_key(canonical_key)
-    vid = validate_voice_id(voice_id)
+    cid = validate_cover_id(voice_id)
     exports_dir = config.stems_cache_dir / safe_key / "exports"
-    out_file = exports_dir / f"{safe_key}_{vid}_cover.{out_format}"
+    out_file = exports_dir / f"{safe_key}_{cid}_cover.{out_format}"
 
     # Rebuild if missing or older than the converted vocals track
     if not out_file.exists() or out_file.stat().st_mtime < vocals_voice.stat().st_mtime:

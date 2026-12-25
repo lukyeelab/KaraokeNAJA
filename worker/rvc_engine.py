@@ -28,6 +28,7 @@ from drive_uploader import upload_voice_model_to_drive
 from stem_separator import FORMAT_SPEC, release_gpu_memory
 
 VOICE_ID_RE = re.compile(r"^[a-z0-9_-]{2,48}$")
+COVER_ID_RE = re.compile(r"^[a-z0-9_-]{2,64}$")
 EPOCH_RE = re.compile(r"Epoch\s*[:=]?\s*(\d+)", re.IGNORECASE)
 _META_LOCK = threading.RLock()
 
@@ -87,6 +88,13 @@ def validate_voice_id(voice_id: str) -> str:
     cleaned = voice_id.strip().lower()
     if not VOICE_ID_RE.match(cleaned) or ".." in cleaned:
         raise ValueError("Invalid voice_id")
+    return cleaned
+
+
+def validate_cover_id(cover_id: str) -> str:
+    cleaned = cover_id.strip().lower()
+    if not COVER_ID_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError("Invalid cover_id")
     return cleaned
 
 

@@ -71,9 +71,14 @@ export interface VoiceModelRecord {
 }
 
 export interface VoiceCoverFile {
+  coverId?: string;
+  version?: number;
   voiceId: string;
   voiceName: string;
   pitchShift: number;
+  indexRate?: number;
+  addStudioReverb?: boolean;
+  createdAt?: string;
   fileId: string;
   name: string;
   bytes: number;
@@ -85,6 +90,16 @@ export interface VoiceCoverFile {
   fullCoverUrl?: string;
   fullCoverName?: string;
   fullCoverFolderUrl?: string;
+}
+
+export type LyricsAlignmentMode = 'studio' | 'concert' | 'whisper';
+
+export interface SubtitlesDriveManifest {
+  jsonFileId?: string;
+  lrcFileId?: string;
+  mode?: LyricsAlignmentMode;
+  lineCount?: number;
+  updatedAt?: string;
 }
 
 export interface VoiceWorkerStatus {
@@ -111,6 +126,8 @@ export interface VoiceWorkerStatus {
 export type DriveFilesMap = Partial<Record<StemName, DriveStemFile>> & {
   formats?: Partial<Record<AudioFormat, Partial<Record<StemName, DriveStemFile>>>>;
   voiceCovers?: Record<string, VoiceCoverFile>;
+  lyricsOffsetMs?: number;
+  subtitles?: SubtitlesDriveManifest;
   localCached?: boolean;
   driveUploadError?: string | null;
 };
@@ -149,6 +166,20 @@ export interface SlimQueueSong {
   audioFormat: AudioFormat;
   status: SongStatus;
   processingTier: ProcessingTier;
+  voiceCoverCount?: number;
+  lyricsMode?: LyricsAlignmentMode | null;
+}
+
+export function getVoiceCoverKey(cov: VoiceCoverFile): string {
+  return cov.coverId || cov.voiceId;
+}
+
+export function getVoiceCoverLabel(cov: VoiceCoverFile): string {
+  const ver = cov.version ?? 1;
+  const pitchTag = cov.pitchShift
+    ? ` (${cov.pitchShift > 0 ? `+${cov.pitchShift}` : cov.pitchShift}st)`
+    : '';
+  return `${cov.voiceName} v${ver}${pitchTag}`;
 }
 
 export interface QueueItem {

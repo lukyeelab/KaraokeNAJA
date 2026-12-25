@@ -20,6 +20,8 @@ import {
 import {
   AUDIO_FORMAT_META,
   STEM_NAMES,
+  getVoiceCoverKey,
+  getVoiceCoverLabel,
   type AudioFormat,
   type SongStatus,
   type StemFlags,
@@ -455,24 +457,30 @@ export function BandBoxMixer({
                     >
                       ต้นฉบับ
                     </button>
-                    {voiceCovers.map((cov) => (
-                      <button
-                        key={cov.voiceId}
-                        type="button"
-                        disabled={isSwappingVoice}
-                        onClick={() => onSelectVoice?.(cov.voiceId)}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
-                          activeVoiceId === cov.voiceId
-                            ? 'bg-fuchsia-500 text-white'
-                            : 'bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/30'
-                        }`}
-                      >
-                        {isSwappingVoice && activeVoiceId === cov.voiceId && (
-                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                        )}
-                        {cov.voiceName}
-                      </button>
-                    ))}
+                    {voiceCovers.map((cov) => {
+                      const coverKey = getVoiceCoverKey(cov);
+                      const label = getVoiceCoverLabel(cov);
+                      const isActive = activeVoiceId === coverKey;
+                      return (
+                        <button
+                          key={coverKey}
+                          type="button"
+                          disabled={isSwappingVoice}
+                          onClick={() => onSelectVoice?.(coverKey)}
+                          title={`${label}${typeof cov.indexRate === 'number' ? ` • Index ${cov.indexRate.toFixed(2)}` : ''}`}
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-bold transition ${
+                            isActive
+                              ? 'bg-fuchsia-500 text-white'
+                              : 'bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/30'
+                          }`}
+                        >
+                          {isSwappingVoice && isActive && (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          )}
+                          {label}
+                        </button>
+                      );
+                    })}
                     {activeVoiceId && onExportFullCover && (
                       <button
                         type="button"

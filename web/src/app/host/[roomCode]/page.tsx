@@ -20,6 +20,7 @@ import {
   DEFAULT_ROOM_SETTINGS,
   STEM_NAMES,
   type AudioFormat,
+  type LyricsAlignmentMode,
   type QueueItem,
   type QueueMode,
   type RoomRecord,
@@ -27,6 +28,7 @@ import {
   type SongRecord,
   type StemName,
   type SyncedLine,
+  type VoiceCoverFile,
   type WorkerHealthStatus,
 } from '@/lib/types';
 
@@ -48,6 +50,8 @@ export default function HostStagePage() {
   const activeQueueItemIdRef = useRef<string | null>(null);
   const loadedStemsKeyRef = useRef<string | null>(null);
   const appliedWorkerLyricsRef = useRef<string | null>(null);
+  const fetchedSubtitlesKeyRef = useRef<string | null>(null);
+  const syncSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoDispatchedSongIdsRef = useRef<Set<string>>(new Set());
   const originalVocalsBlobRef = useRef<Blob | null>(null);
   const voiceVocalBlobsRef = useRef<Map<string, Blob>>(new Map());
@@ -71,6 +75,9 @@ export default function HostStagePage() {
   const [mvIntroEndSec, setMvIntroEndSec] = useState(0);
   const [activeCanonicalKey, setActiveCanonicalKey] = useState<string | null>(null);
   const [lyricsAlignedByWorker, setLyricsAlignedByWorker] = useState(false);
+  const [lyricsMode, setLyricsMode] = useState<LyricsAlignmentMode | null>(null);
+  const [isRealigningLyrics, setIsRealigningLyrics] = useState(false);
+  const [syncSavedToCloud, setSyncSavedToCloud] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [isLoadingStems, setIsLoadingStems] = useState(false);
   const [isDispatchingAi, setIsDispatchingAi] = useState(false);
@@ -299,6 +306,118 @@ export default function HostStagePage() {
     };
   }, [roomCode, fetchHostQueue, pollIntervalMs]);
 
+  const fetchSubtitlesForSong = useCallback(
+    async (song: SongRecord): Promise<{ lines: SyncedLine[]; mode: LyricsAlignmentMode | null; updatedAt: string | null }> => {
+      try {
+        const res = await fetch(
+          `/api/songs/${encodeURIComponent(song.id)}/subtitles?roomCode=${encodeURIComponent(roomCode)}`,
+          {
+            headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+          }
+        );
+        if (!res.ok) return { lines: [], mode: null, updatedAt: null };
+        const data = (await res.json()) as {
+          ok?: boolean;
+          lines?: SyncedLine[];
+          mode?: LyricsAlignmentMode | null;
+          updatedAt?: string | null;
+        };
+        return {
+          lines: Array.isArray(data.lines) ? data.lines : [],
+          mode: data.mode ?? song.driveFiles?.subtitles?.mode ?? null,
+          updatedAt: data.updatedAt ?? song.driveFiles?.subtitles?.updatedAt ?? null,
+        };
+      } catch {
+        return { lines: [], mode: null, updatedAt: null };
+      }
+    },
+    [roomCode, hostToken]
+  );
+
+  const persistSyncOffsetToCloud = useCallback(
+    (songId: string, offsetMs: number) => {
+      if (syncSaveTimerRef.current) clearTimeout(syncSaveTimerRef.current);
+      setSyncSavedToCloud(false);
+      syncSaveTimerRef.current = setTimeout(() => {
+        void fetch(`/api/songs/${encodeURIComponent(songId)}/sync`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(hostToken ? { 'x-host-token': hostToken } : {}),
+          },
+          body: JSON.stringify({
+            roomCode,
+            hostToken,
+            lyricsOffsetMs: offsetMs,
+          }),
+        })
+          .then((r) => {
+            if (r.ok) {
+              setSyncSavedToCloud(true);
+              setTimeout(() => setSyncSavedToCloud(false), 3000);
+            }
+          })
+          .catch(() => {});
+      }, 550);
+    },
+    [roomCode, hostToken]
+  );
+
+  const handleAiRealignLyrics = useCallback(async () => {
+    const song = playing ? (playing.song as SongRecord) : null;
+    if (!song || song.status !== 'ready') return;
+    setIsRealigningLyrics(true);
+    showToast('AI กำลังจับคลื่นเสียงร้องโหมดคอนเสิร์ต (~10–25 วินาที)...');
+    try {
+      const res = await fetch(`/api/songs/${encodeURIComponent(song.id)}/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(hostToken ? { 'x-host-token': hostToken } : {}),
+        },
+        body: JSON.stringify({
+          roomCode,
+          hostToken,
+          mode: 'concert',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        lines?: number;
+        mode?: LyricsAlignmentMode;
+        subtitles?: { updatedAt?: string };
+        lyrics_synced?: SyncedLine[];
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok || !data.ok) {
+        showToast(data.error || data.detail || 'สั่ง AI จับซับคอนเสิร์ตไม่สำเร็จ');
+        return;
+      }
+      const nextLines = Array.isArray(data.lyrics_synced) ? data.lyrics_synced : [];
+      if (nextLines.length > 0) {
+        setStageLyrics(nextLines);
+        setLyricsAlignedByWorker(true);
+        setLyricsMode(data.mode || 'concert');
+        setSyncOffsetMs(0);
+        localStorage.removeItem(`bandbox_lyrics_offset_${song.canonicalKey}_aligned`);
+        await karaokeCache.updateLyrics(
+          song.canonicalKey,
+          nextLines,
+          data.subtitles?.updatedAt
+        );
+      }
+      await fetchHostQueue();
+      showToast(
+        `AI จับซับคอนเสิร์ตตรงกับเสียงร้องแล้ว (${data.lines ?? nextLines.length} ท่อน) และบันทึกขึ้น Drive + Supabase เรียบร้อย!`
+      );
+    } catch {
+      showToast('เชื่อมต่อ AI Worker เพื่อจับซับไม่สำเร็จ');
+    } finally {
+      setIsRealigningLyrics(false);
+    }
+  }, [playing, roomCode, hostToken, fetchHostQueue, showToast]);
+
   // Silent Background Preloader: downloads Top 3 ready songs via authenticated proxy into IndexedDB
   useEffect(() => {
     if (!room) return;
@@ -338,6 +457,7 @@ export default function HostStagePage() {
               hostToken
             );
           }
+          const sub = await fetchSubtitlesForSong(song);
           await karaokeCache.put(
             {
               canonicalKey: song.canonicalKey,
@@ -346,7 +466,8 @@ export default function HostStagePage() {
               audioFormat: song.audioFormat,
               durationSec: song.durationSec,
               stems: blobs,
-              lyricsSynced: song.lyricsSynced || [],
+              lyricsSynced: sub.lines.length > 0 ? sub.lines : song.lyricsSynced || [],
+              lyricsUpdatedAt: sub.updatedAt ?? undefined,
             },
             room.settings.indexedDbQuotaMb
           );
@@ -359,7 +480,7 @@ export default function HostStagePage() {
         }
       })();
     }
-  }, [queued, hostToken, room, roomCode, cachedKeys, refreshCacheStats, showToast]);
+  }, [queued, hostToken, room, roomCode, cachedKeys, fetchSubtitlesForSong, refreshCacheStats, showToast]);
 
   const handleTriggerAiSeparation = useCallback(
     async (targetSong?: SongRecord) => {
@@ -414,19 +535,27 @@ export default function HostStagePage() {
     activeQueueItemIdRef.current = playing.id;
     loadedStemsKeyRef.current = null;
     appliedWorkerLyricsRef.current = null;
+    fetchedSubtitlesKeyRef.current = null;
     originalVocalsBlobRef.current = null;
     voiceVocalBlobsRef.current.clear();
     setActiveVoiceId(null);
 
     const song = playing.song as SongRecord;
-    const hasWorkerLyrics = Boolean(song.lyricsSynced && song.lyricsSynced.length > 0);
+    const hasInlineLyrics = Boolean(song.lyricsSynced && song.lyricsSynced.length > 0);
+    const hasServerSubtitles = Boolean(
+      hasInlineLyrics ||
+        song.driveFiles?.subtitles?.updatedAt ||
+        (song.status === 'ready' && song.lyricsSource && song.lyricsSource !== 'none')
+    );
 
     setStageTitle(song.title);
     setStageArtist(song.artist);
     setStageYoutubeId(song.youtubeId);
     setStageMode(playing.mode);
-    setStageLyrics(hasWorkerLyrics ? song.lyricsSynced : []);
-    setLyricsAlignedByWorker(hasWorkerLyrics);
+    setStageLyrics(hasInlineLyrics ? song.lyricsSynced : []);
+    setLyricsAlignedByWorker(hasServerSubtitles);
+    setLyricsMode(song.driveFiles?.subtitles?.mode ?? null);
+    setSyncSavedToCloud(false);
     setActiveCanonicalKey(song.canonicalKey);
     setMvIntroEndSec(0);
     setCurrentTimeSec(0);
@@ -436,11 +565,23 @@ export default function HostStagePage() {
     setAudioUnlockNeeded(false);
     void engineRef.current?.unload().then(syncEngineSnapshot);
 
-    const offsetStorageKey = `bandbox_lyrics_offset_${song.canonicalKey}_${hasWorkerLyrics ? 'aligned' : 'raw'}`;
+    const cloudOffset =
+      typeof song.driveFiles?.lyricsOffsetMs === 'number' &&
+      Number.isFinite(song.driveFiles.lyricsOffsetMs)
+        ? song.driveFiles.lyricsOffsetMs
+        : null;
+    const offsetStorageKey = `bandbox_lyrics_offset_${song.canonicalKey}_${hasServerSubtitles ? 'aligned' : 'raw'}`;
     const savedOffsetRaw =
       typeof window !== 'undefined' ? localStorage.getItem(offsetStorageKey) : null;
-    const hasSavedOffset = savedOffsetRaw !== null && Number.isFinite(Number(savedOffsetRaw));
-    setSyncOffsetMs(hasSavedOffset ? Number(savedOffsetRaw) : 0);
+    const hasSavedOffset =
+      cloudOffset !== null || (savedOffsetRaw !== null && Number.isFinite(Number(savedOffsetRaw)));
+    setSyncOffsetMs(
+      cloudOffset !== null
+        ? cloudOffset
+        : savedOffsetRaw !== null && Number.isFinite(Number(savedOffsetRaw))
+          ? Number(savedOffsetRaw)
+          : 0
+    );
 
     if (playing.mode === 'karaoke_direct') {
       showToast(`โหมด Direct Karaoke: "${song.title}" (ข้าม Stem AI)`);
@@ -464,7 +605,7 @@ export default function HostStagePage() {
           if (data.mvIntroEndSec && data.mvIntroEndSec > 3) {
             setMvIntroEndSec(data.mvIntroEndSec);
           }
-          if (!hasWorkerLyrics) {
+          if (!hasServerSubtitles) {
             if (data.lines && data.lines.length > 0) setStageLyrics(data.lines);
             if (
               data.mvIntroEndSec &&
@@ -485,25 +626,68 @@ export default function HostStagePage() {
       .catch(() => {});
   }, [playing, showToast, syncEngineSnapshot]);
 
-  // 2) Apply worker's MV-aligned lyrics smoothly when they arrive mid-song without double-shifting offset
+  // 2) Load worker-aligned subtitles cleanly (IndexedDB -> Home PC / Google Drive 5TB -> Supabase fallback = 0 Supabase Egress!)
   useEffect(() => {
     if (!playing || playing.mode !== 'stem_ai') return;
     const song = playing.song as SongRecord;
-    if (!song.lyricsSynced || song.lyricsSynced.length === 0) return;
-    const first = song.lyricsSynced[0];
-    const last = song.lyricsSynced[song.lyricsSynced.length - 1];
-    const lyricsKey = `${playing.id}:${song.lyricsSynced.length}:${song.lyricsSource}:${first?.start ?? 0}:${first?.end ?? 0}:${last?.end ?? 0}`;
-    if (appliedWorkerLyricsRef.current === lyricsKey) return;
-    appliedWorkerLyricsRef.current = lyricsKey;
+    const subUpdatedAt = song.driveFiles?.subtitles?.updatedAt || '';
+    const subMode = song.driveFiles?.subtitles?.mode ?? null;
+    const hasInlineLyrics = Boolean(song.lyricsSynced && song.lyricsSynced.length > 0);
+    const shouldFetchRemote =
+      hasInlineLyrics ||
+      Boolean(subUpdatedAt) ||
+      (song.status === 'ready' && song.lyricsSource && song.lyricsSource !== 'none');
 
-    setStageLyrics(song.lyricsSynced);
-    setLyricsAlignedByWorker(true);
-    const savedAligned =
-      typeof window !== 'undefined'
-        ? localStorage.getItem(`bandbox_lyrics_offset_${song.canonicalKey}_aligned`)
-        : null;
-    setSyncOffsetMs(savedAligned !== null && Number.isFinite(Number(savedAligned)) ? Number(savedAligned) : 0);
-  }, [playing]);
+    if (!shouldFetchRemote) return;
+    const subKey = `${playing.id}:${song.id}:${song.status}:${song.lyricsSource}:${subUpdatedAt}:${subMode || ''}:${song.lyricsSynced?.length || 0}`;
+    if (fetchedSubtitlesKeyRef.current === subKey) return;
+    fetchedSubtitlesKeyRef.current = subKey;
+
+    let cancelled = false;
+    void (async () => {
+      // Check IndexedDB first (zero network!)
+      const cached = await karaokeCache.get(song.canonicalKey);
+      if (
+        !cancelled &&
+        cached &&
+        cached.lyricsSynced.length > 0 &&
+        (!subUpdatedAt || cached.lyricsUpdatedAt === subUpdatedAt)
+      ) {
+        setStageLyrics(cached.lyricsSynced);
+        setLyricsAlignedByWorker(true);
+        if (subMode) setLyricsMode(subMode);
+        return;
+      }
+
+      if (hasInlineLyrics) {
+        if (cancelled) return;
+        setStageLyrics(song.lyricsSynced);
+        setLyricsAlignedByWorker(true);
+        if (subMode) setLyricsMode(subMode);
+        return;
+      }
+
+      const sub = await fetchSubtitlesForSong(song);
+      if (cancelled || activeQueueItemIdRef.current !== playing.id) return;
+      if (sub.lines.length > 0) {
+        setStageLyrics(sub.lines);
+        setLyricsAlignedByWorker(true);
+        setLyricsMode(sub.mode);
+        await karaokeCache.updateLyrics(song.canonicalKey, sub.lines, sub.updatedAt ?? undefined);
+        const cloudOffset =
+          typeof song.driveFiles?.lyricsOffsetMs === 'number'
+            ? song.driveFiles.lyricsOffsetMs
+            : null;
+        if (cloudOffset !== null) {
+          setSyncOffsetMs(cloudOffset);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [playing, fetchSubtitlesForSong]);
 
   // 3) Auto-dispatch currently playing pending stem_ai song if Home PC GPU worker is online
   useEffect(() => {
@@ -605,6 +789,7 @@ export default function HostStagePage() {
           if (cancelled) return;
         }
 
+        const sub = await fetchSubtitlesForSong(song);
         await karaokeCache.put(
           {
             canonicalKey: song.canonicalKey,
@@ -613,7 +798,8 @@ export default function HostStagePage() {
             audioFormat: song.audioFormat,
             durationSec: song.durationSec,
             stems: blobs,
-            lyricsSynced: song.lyricsSynced || [],
+            lyricsSynced: sub.lines.length > 0 ? sub.lines : song.lyricsSynced || [],
+            lyricsUpdatedAt: sub.updatedAt ?? undefined,
           },
           room?.settings.indexedDbQuotaMb ?? 5120
         );
@@ -636,6 +822,7 @@ export default function HostStagePage() {
     hostToken,
     roomCode,
     room?.settings.indexedDbQuotaMb,
+    fetchSubtitlesForSong,
     refreshCacheStats,
     showToast,
     syncEngineSnapshot,
@@ -727,7 +914,8 @@ export default function HostStagePage() {
         await eng.replaceStemBlob('vocals', blob);
         setActiveVoiceId(voiceId);
         syncEngineSnapshot();
-        showToast(`สลับเป็นเสียง "${cover?.voiceName || voiceId}" แบบ Real-time แล้ว!`);
+        const verTag = cover?.version ? ` v${cover.version}` : '';
+        showToast(`สลับเป็นเสียง "${cover?.voiceName || voiceId}${verTag}" แบบ Real-time แล้ว!`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'สลับเสียง AI ไม่สำเร็จ');
       } finally {
@@ -737,23 +925,55 @@ export default function HostStagePage() {
     [playing, engineLoaded, roomCode, hostToken, syncEngineSnapshot, showToast]
   );
 
+  const handleDeleteVoiceCover = useCallback(
+    async (coverKey: string) => {
+      const song = playing ? (playing.song as SongRecord) : null;
+      if (!song) return;
+      if (activeVoiceId === coverKey) {
+        await handleSelectVoice(null);
+      }
+      voiceVocalBlobsRef.current.delete(coverKey);
+      const res = await fetch('/api/voices/covers', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(hostToken ? { 'x-host-token': hostToken } : {}),
+        },
+        body: JSON.stringify({
+          roomCode,
+          hostToken,
+          songId: song.id,
+          coverId: coverKey,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'ลบเวอร์ชันเสียงร้องไม่สำเร็จ');
+      }
+      await fetchHostQueue();
+      showToast('ลบเวอร์ชันเสียงร้องเรียบร้อยแล้ว (ลบทั้งใน Supabase และ Google Drive)');
+    },
+    [playing, activeVoiceId, handleSelectVoice, roomCode, hostToken, fetchHostQueue, showToast]
+  );
+
   const handleExportFullCover = useCallback(
     (voiceId: string, outFormat: 'mp3' | 'flac') => {
       const song = playing ? (playing.song as SongRecord) : null;
       if (!song) return;
       const cover = song.driveFiles?.voiceCovers?.[voiceId];
+      const verTag = cover?.version ? `_v${cover.version}` : '';
       const qs = new URLSearchParams({
         roomCode,
         canonicalKey: song.canonicalKey,
         format: cover?.audioFormat || song.audioFormat || 'flac',
         voiceId,
         outFormat,
-        title: `${song.title}_${cover?.voiceName || voiceId}`,
+        title: `${song.title}_${cover?.voiceName || voiceId}${verTag}`,
       });
       if (hostToken) qs.set('hostToken', hostToken);
       const a = document.createElement('a');
       a.href = `/api/voices/export?${qs.toString()}`;
-      a.download = `${song.title}_AI_Cover.${outFormat}`;
+      a.download = `${song.title}_AI_Cover${verTag}.${outFormat}`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -763,6 +983,16 @@ export default function HostStagePage() {
   );
 
   const settings = room?.settings ?? DEFAULT_ROOM_SETTINGS;
+  const playingSongRecord = playing ? (playing.song as SongRecord) : null;
+  const sortedVoiceCovers: VoiceCoverFile[] = playingSongRecord?.driveFiles?.voiceCovers
+    ? Object.entries(playingSongRecord.driveFiles.voiceCovers)
+        .map(([k, v]) => ({ ...v, coverId: v.coverId || k, version: v.version ?? 1 }))
+        .sort((a, b) => {
+          const nameCmp = (a.voiceName || '').localeCompare(b.voiceName || '');
+          if (nameCmp !== 0) return nameCmp;
+          return (a.version ?? 1) - (b.version ?? 1);
+        })
+    : [];
 
   return (
     <div className="mx-auto flex min-h-screen max-w-[1540px] flex-col gap-4 p-3 sm:p-5">
@@ -877,6 +1107,15 @@ export default function HostStagePage() {
             tempoRate={tempoRate}
             lyrics={stageLyrics}
             syncOffsetMs={syncOffsetMs}
+            lyricsMode={lyricsMode}
+            isRealigningLyrics={isRealigningLyrics}
+            canRealignLyrics={Boolean(
+              playingSongRecord &&
+                playingSongRecord.status === 'ready' &&
+                stageMode === 'stem_ai' &&
+                (workerStatus ? workerStatus.homePc.online : true)
+            )}
+            syncSavedToCloud={syncSavedToCloud}
             mvIntroEndSec={mvIntroEndSec}
             statusBanner={statusBanner}
             onPlayPause={() => {
@@ -934,6 +1173,9 @@ export default function HostStagePage() {
                   const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
                   localStorage.setItem(key, String(next));
                 }
+                if (playingSongRecord) {
+                  persistSyncOffsetToCloud(playingSongRecord.id, next);
+                }
                 return next;
               })
             }
@@ -942,6 +1184,9 @@ export default function HostStagePage() {
               if (activeCanonicalKey) {
                 const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
                 localStorage.removeItem(key);
+              }
+              if (playingSongRecord) {
+                persistSyncOffsetToCloud(playingSongRecord.id, 0);
               }
             }}
             onSyncFirstLineHere={() => {
@@ -952,10 +1197,14 @@ export default function HostStagePage() {
                 const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
                 localStorage.setItem(key, String(next));
               }
+              if (playingSongRecord) {
+                persistSyncOffsetToCloud(playingSongRecord.id, next);
+              }
               showToast(
-                `ซิงค์ท่อนแรกตรงนี้แล้ว (${(next / 1000).toFixed(1)}s) และบันทึกไว้ให้เพลงนี้!`
+                `ซิงค์ท่อนแรกตรงนี้แล้ว (${(next / 1000).toFixed(1)}s) และจำค่าไว้บนคลาวด์ให้เพลงนี้!`
               );
             }}
+            onAiRealignLyrics={() => void handleAiRealignLyrics()}
           />
 
           <BandBoxMixer
@@ -1032,11 +1281,7 @@ export default function HostStagePage() {
                 syncEngineSnapshot();
               })();
             }}
-            voiceCovers={
-              playing && (playing.song as SongRecord).driveFiles?.voiceCovers
-                ? Object.values((playing.song as SongRecord).driveFiles.voiceCovers!)
-                : []
-            }
+            voiceCovers={sortedVoiceCovers}
             activeVoiceId={activeVoiceId}
             isSwappingVoice={isSwappingVoice}
             onSelectVoice={(vid) => void handleSelectVoice(vid)}
@@ -1125,10 +1370,11 @@ export default function HostStagePage() {
         open={voiceOpen}
         roomCode={roomCode}
         hostToken={hostToken}
-        playingSong={playing ? (playing.song as SongRecord) : null}
+        playingSong={playingSongRecord}
         activeVoiceId={activeVoiceId}
         onSelectVoice={(vid) => void handleSelectVoice(vid)}
         onExportFullCover={handleExportFullCover}
+        onDeleteVoiceCover={handleDeleteVoiceCover}
         onRefreshRoom={() => void fetchHostQueue()}
         onToast={showToast}
         localhostUpgradeUrl={localhostUpgradeUrl}
