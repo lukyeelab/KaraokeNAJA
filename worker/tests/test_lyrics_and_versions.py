@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+import numpy as np
+import soundfile as sf
 
 WORKER_DIR = Path(__file__).resolve().parents[1]
 if str(WORKER_DIR) not in sys.path:
@@ -16,6 +20,7 @@ from lyrics_engine import (  # noqa: E402
     is_likely_live_or_unofficial,
 )
 from main import _compute_next_voice_cover_version  # noqa: E402
+from vocal_postprocess import match_vocal_loudness_and_mix  # noqa: E402
 
 
 class TestConcertLyricsAndVersions(unittest.TestCase):
@@ -111,6 +116,43 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
         # Different voice model starts cleanly at v1
         other_v1, other_cid = _compute_next_voice_cover_version(with_v2, "friend_abc123")
         self.assertEqual((other_v1, other_cid), (1, "friend_abc123__v1"))
+
+    def test_vocal_loudness_and_dynamic_contour_matcher(self) -> None:
+        sr = 44100
+        t = np.arange(sr * 6, dtype=np.float32) / float(sr)
+        tone = np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+
+        # Reference original singer: 0-2s soft verse (0.06), 2-4s silence, 4-6s loud chorus (0.28)
+        ref = np.zeros_like(t)
+        ref[: sr * 2] = tone[: sr * 2] * 0.06
+        ref[sr * 4 :] = tone[sr * 4 :] * 0.28
+
+        # Uneven RVC output: -8 dB too quiet in verse (~0.024), +5 dB too loud in chorus (~0.50)
+        rvc = np.zeros_like(t)
+        rvc[: sr * 2] = tone[: sr * 2] * 0.024
+        rvc[sr * 4 :] = tone[sr * 4 :] * 0.50
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ref_p = td / "ref.wav"
+            rvc_p = td / "rvc.wav"
+            out_p = td / "out.wav"
+            sf.write(str(ref_p), ref, sr, subtype="PCM_16")
+            sf.write(str(rvc_p), rvc, sr, subtype="PCM_16")
+
+            metrics = match_vocal_loudness_and_mix(ref_p, rvc_p, out_p, match_loudness=True)
+            self.assertLess(abs(metrics["after_delta_db"]), 0.6)
+            self.assertLessEqual(metrics["peak"], 0.97)
+
+            out_data, _ = sf.read(str(out_p), dtype="float32")
+            out_mono = out_data.mean(axis=1)
+            # Silent middle gap must stay silent (zero pumping!)
+            mid_rms = float(np.sqrt(np.mean(out_mono[int(sr * 2.3) : int(sr * 3.7)] ** 2)))
+            self.assertLess(mid_rms, 0.002)
+            # Chorus must remain clearly louder than soft verse
+            verse_rms = float(np.sqrt(np.mean(out_mono[int(sr * 0.3) : int(sr * 1.7)] ** 2)))
+            chorus_rms = float(np.sqrt(np.mean(out_mono[int(sr * 4.3) : int(sr * 5.7)] ** 2)))
+            self.assertGreater(chorus_rms, verse_rms * 2.5)
 
 
 if __name__ == "__main__":

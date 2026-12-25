@@ -2,27 +2,35 @@
 
 :root {
   color-scheme: dark;
-  --bg-chassis: #0b0d12;
-  --bg-panel: #131722;
-  --bg-surface: #1a2030;
-  --border-subtle: rgba(255, 255, 255, 0.09);
+  --bg-chassis: #08090d;
+  --bg-panel: #12141c;
+  --bg-surface: #1a1d27;
+  --border-subtle: rgba(255, 255, 255, 0.08);
   --jbl-orange: #ff5a1f;
   --jbl-amber: #ff8c3a;
   --stem-vocals: #ff7a2f;
   --stem-guitar: #22d3ee;
   --stem-drums: #fb7185;
   --stem-others: #34d399;
-  --scrollbar-track: #111520;
-  --scrollbar-thumb: #39435a;
+  --scrollbar-track: #0d0f15;
+  --scrollbar-thumb: #323746;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+::selection {
+  background: rgba(255, 90, 31, 0.32);
+  color: #ffffff;
+}
+
+input,
+textarea {
+  caret-color: var(--jbl-orange);
 }
 
 body {
   font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
-  background:
-    radial-gradient(circle at 12% 0%, rgba(255, 90, 31, 0.14), transparent 42%),
-    radial-gradient(circle at 90% 10%, rgba(34, 211, 238, 0.09), transparent 40%),
-    var(--bg-chassis);
+  background: var(--bg-chassis);
+  color: #f3f5f8;
 }
 
 .font-display {
@@ -34,16 +42,166 @@ body {
 }
 
 /* ============================================================================
+   Modern Web Guidance: Accessible Tabs (border indicator without layout shift)
+   ============================================================================ */
+.ytm-tab {
+  position: relative;
+  transition: color 160ms ease;
+}
+
+.ytm-tab[aria-selected="true"] {
+  color: #ffffff;
+}
+
+.ytm-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid #ffffff;
+}
+
+/* ============================================================================
+   Modern Web Guidance: Native Popover API for Lyrics Sync Panel
+   - Progressive enhancement via @supports (position-area: block-start)
+   ============================================================================ */
+.sync-popover[popover] {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 0.875rem;
+  background: #141720;
+  color: #f3f5f8;
+  padding: 0;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65);
+  max-width: min(94vw, 24rem);
+  width: 24rem;
+}
+
+.sync-popover[popover]:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+@supports (position-area: block-start) {
+  .sync-popover[popover] {
+    inset: auto;
+    margin: 0;
+    margin-block-end: 0.75rem;
+    position-area: block-start span-inline-start;
+    position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-start) {
+  .sync-popover[popover] {
+    position: fixed;
+    inset: auto 1rem 5.25rem auto;
+    margin: 0;
+  }
+}
+
+/* ============================================================================
+   Modern Web Guidance: YouTube Music Slim Seek Scrubber
+   - Separate WebKit and Firefox pseudo-element blocks
+   ============================================================================ */
+input[type="range"].ytm-seek-slider {
+  --slider-track-size: 3px;
+  --slider-thumb-size: 12px;
+  --slider-track-color: rgba(255, 255, 255, 0.16);
+  --slider-fill-color: var(--jbl-orange);
+  --slider-thumb-color: var(--jbl-orange);
+  --slider-direction: to right;
+
+  --attr-min: 0;
+  --attr-max: 100;
+  --control-value: 0;
+  --slider-progress: calc(
+    progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%
+  );
+
+  appearance: none;
+  display: block;
+  inline-size: 100%;
+  block-size: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].ytm-seek-slider:hover,
+input[type="range"].ytm-seek-slider:focus-visible {
+  --slider-track-size: 5px;
+  --slider-thumb-size: 14px;
+}
+
+@supports not (opacity: progress(1, 0, 100)) {
+  input[type="range"].ytm-seek-slider {
+    --slider-progress: calc(
+      (var(--control-value) - var(--attr-min)) /
+        (var(--attr-max) - var(--attr-min)) * 100%
+    );
+  }
+}
+
+input[type="range"].ytm-seek-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  background: linear-gradient(
+    var(--slider-direction),
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+  transition: block-size 120ms ease;
+}
+
+input[type="range"].ytm-seek-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border: 0;
+  border-radius: 50%;
+  background: var(--slider-thumb-color);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+  transition: transform 120ms ease;
+}
+
+input[type="range"].ytm-seek-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  background: var(--slider-track-color);
+}
+
+input[type="range"].ytm-seek-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  background: var(--slider-fill-color);
+}
+
+input[type="range"].ytm-seek-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 0;
+  border-radius: 50%;
+  background: var(--slider-thumb-color);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+}
+
+input[type="range"].ytm-seek-slider:focus-visible {
+  outline: 2px solid var(--slider-fill-color);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
    Modern Web Guidance: Brand-Consistent Native <input type="range">
    - Separate WebKit and Firefox pseudo-element blocks (never comma-combined)
    - Fallback for progress() via @supports not
    ============================================================================ */
 input[type="range"].studio-slider {
-  --slider-track-size: 0.5rem;
-  --slider-thumb-size: 1.35rem;
+  --slider-track-size: 0.45rem;
+  --slider-thumb-size: 1.2rem;
   --slider-track-radius: 999px;
   --slider-thumb-radius: 50%;
-  --slider-track-color: #2b3347;
+  --slider-track-color: #272c3a;
   --slider-fill-color: var(--jbl-orange);
   --slider-thumb-color: #ffffff;
   --slider-direction: to right;
@@ -57,7 +215,7 @@ input[type="range"].studio-slider {
 
   appearance: none;
   inline-size: 100%;
-  block-size: 2.25rem;
+  block-size: 2rem;
   margin: 0;
   padding: 0;
   border: 0;
@@ -94,7 +252,7 @@ input[type="range"].studio-slider::-webkit-slider-thumb {
   border: 2px solid var(--slider-fill-color);
   border-radius: var(--slider-thumb-radius);
   background: var(--slider-thumb-color);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
 }
 
 input[type="range"].studio-slider::-moz-range-track {
@@ -116,7 +274,7 @@ input[type="range"].studio-slider::-moz-range-thumb {
   border: 2px solid var(--slider-fill-color);
   border-radius: var(--slider-thumb-radius);
   background: var(--slider-thumb-color);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
 }
 
 input[type="range"].studio-slider:focus-visible {
@@ -133,11 +291,11 @@ dialog.studio-dialog {
   padding: 0;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 1rem;
-  background: #131722;
+  background: #12141c;
   color: #f3f5f8;
   max-width: min(94vw, 38rem);
   width: 100%;
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.72);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
 }
 
 dialog.studio-dialog:modal {
@@ -145,7 +303,7 @@ dialog.studio-dialog:modal {
 }
 
 dialog.studio-dialog::backdrop {
-  background: rgba(5, 7, 11, 0.78);
+  background: rgba(4, 5, 8, 0.78);
   backdrop-filter: blur(8px);
   overflow: hidden;
   overscroll-behavior: contain;

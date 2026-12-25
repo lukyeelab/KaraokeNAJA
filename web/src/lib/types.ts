@@ -6,6 +6,20 @@ export type StemLevels = Record<StemName, number>; // 0..100
 
 export type StemFlags = Record<StemName, boolean>;
 
+export type MixerChannelName = StemName | 'ai_vocals';
+
+export type MixerLevels = Record<MixerChannelName, number>; // 0..100
+
+export type MixerFlags = Record<MixerChannelName, boolean>;
+
+export const MIXER_CHANNELS: MixerChannelName[] = [
+  'vocals',
+  'ai_vocals',
+  'guitar',
+  'drums',
+  'others',
+];
+
 export type QueueMode = 'stem_ai' | 'karaoke_direct';
 
 export type SongStatus =
@@ -78,6 +92,8 @@ export interface VoiceCoverFile {
   pitchShift: number;
   indexRate?: number;
   addStudioReverb?: boolean;
+  separateBackingVocals?: boolean;
+  matchLoudness?: boolean;
   createdAt?: string;
   fileId: string;
   name: string;

@@ -26,6 +26,7 @@ from audio_fetcher import probe_duration_sec
 from config import AudioFormat, WorkerConfig, resolve_binary
 from drive_uploader import upload_voice_model_to_drive
 from stem_separator import FORMAT_SPEC, release_gpu_memory
+from vocal_postprocess import match_vocal_loudness_and_mix
 
 VOICE_ID_RE = re.compile(r"^[a-z0-9_-]{2,48}$")
 COVER_ID_RE = re.compile(r"^[a-z0-9_-]{2,64}$")
@@ -889,11 +890,23 @@ def convert_song_vocals_sync(
     pitch_shift: int = 0,
     index_rate: float = 0.55,
     protect: float = 0.33,
-    volume_envelope: float = 1.0,
+    volume_envelope: float = 0.25,
     add_studio_reverb: bool = True,
     on_progress: Callable[[str], None] | None = None,
+    separate_backing_vocals: bool = True,
+    match_loudness: bool = True,
+    backing_vocals_gain: float = 0.92,
+    lead_split_cache_dir: Path | None = None,
 ) -> Path:
-    """Converts a full separated vocals stem into the target RVC v2 voice model."""
+    """Converts a full separated vocals stem into the target RVC v2 voice model.
+
+    Pro pipeline:
+      1. Optional UVR5 Karaoke (`6_HP-Karaoke-UVR.pth`) Lead vs Backing separation (cached per song)
+         so monophonic RMVPE/RVC only converts the main lead singer without chorus/harmony distortion.
+      2. 6GB-safe 12s-chunk RVC v2 inference (`volume_envelope=0.25` to preserve original dynamics).
+      3. Gentle HPF + optional studio reverb applied ONLY to converted lead vocals.
+      4. Active-vocal loudness & phrase dynamic contour matching + clean backing-vocal remixing.
+    """
     vid = validate_voice_id(voice_id)
     vdir = config.voices_dir / vid
     pth_path = vdir / "model.pth"
@@ -906,6 +919,7 @@ def convert_song_vocals_sync(
         raise RuntimeError("ยังไม่ได้ติดตั้ง Applio RVC engine ที่ worker/applio")
 
     fast_infer_py = Path(__file__).resolve().parent / "rvc_infer_fast.py"
+    vocal_splitter_py = Path(__file__).resolve().parent / "vocal_splitter.py"
     _ensure_contentvec_safetensors(config)
     orig_dur = probe_duration_sec(vocals_input_path)
     work_dir = config.temp_dir / f"rvc_{vid}_{uuid.uuid4().hex[:8]}"
@@ -920,12 +934,16 @@ def convert_song_vocals_sync(
                 pass
 
     try:
+        orig_full_wav = work_dir / "vocals_orig_full.wav"
         in_wav = work_dir / "vocals_in.wav"
         raw_out_wav = work_dir / "vocals_rvc.wav"
+        rvc_processed_wav = work_dir / "vocals_rvc_fx.wav"
+        final_mixed_wav = work_dir / "vocals_final_mix.wav"
+        backing_wav_path: Path | None = None
+        rvc_source_path = vocals_input_path
 
         _report("กำลังเตรียมไฟล์เสียงร้อง...")
-        # Convert input vocals stem to clean 44.1kHz WAV for Applio
-        res_in = subprocess.run(
+        res_orig = subprocess.run(
             [
                 ffmpeg,
                 "-y",
@@ -934,6 +952,81 @@ def convert_song_vocals_sync(
                 "error",
                 "-i",
                 str(vocals_input_path),
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                str(orig_full_wav),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res_orig.returncode != 0:
+            raise RuntimeError(f"FFmpeg orig prep failed: {res_orig.stderr.strip()[:300]}")
+
+        # Step 1: Separate Lead Vocals vs Backing Chorus (cached per song so v2/v3 are instant!)
+        if separate_backing_vocals and vocal_splitter_py.exists():
+            cached_lead = lead_split_cache_dir / "lead_vocals.flac" if lead_split_cache_dir else None
+            cached_back = lead_split_cache_dir / "backing_vocals.flac" if lead_split_cache_dir else None
+            if cached_lead and cached_back and cached_lead.exists() and cached_back.exists():
+                rvc_source_path = cached_lead
+                backing_wav_path = cached_back
+            else:
+                _report("กำลังแยกเสียงร้องหลักออกจากเสียงคอรัส (UVR Karaoke)...")
+                split_lead = cached_lead if cached_lead else (work_dir / "lead_vocals.wav")
+                split_back = cached_back if cached_back else (work_dir / "backing_vocals.wav")
+                uvr_models_dir = config.cache_dir / "uvr_models"
+                split_cmd = [
+                    sys.executable,
+                    str(vocal_splitter_py),
+                    "--input",
+                    str(orig_full_wav),
+                    "--lead-out",
+                    str(split_lead),
+                    "--backing-out",
+                    str(split_back),
+                    "--models-dir",
+                    str(uvr_models_dir),
+                    "--model",
+                    "6_HP-Karaoke-UVR.pth",
+                ]
+                split_res = subprocess.run(
+                    split_cmd,
+                    env=_applio_env(config),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=300,
+                )
+                if split_res.returncode == 0 and split_lead.exists() and split_back.exists():
+                    for ln in (split_res.stdout or "").splitlines():
+                        if ln.startswith("SPLIT_RESULT:"):
+                            print(f"[RVC] {ln}", flush=True)
+                    rvc_source_path = split_lead
+                    backing_wav_path = split_back
+                else:
+                    print(
+                        f"[WARN] UVR Lead/Backing split skipped (using full vocals): "
+                        f"{(split_res.stderr or split_res.stdout or '')[-300:]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        # Convert RVC input (Lead Vocals if split, else full vocals) to clean 44.1kHz mono WAV
+        res_in = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(rvc_source_path),
                 "-ar",
                 "44100",
                 "-ac",
@@ -1022,14 +1115,53 @@ def convert_song_vocals_sync(
             err_detail = " | ".join(tail[-8:])[-600:]
             raise RuntimeError(f"RVC infer failed ({rc}): {err_detail}")
 
-        _report(f"กำลังปรับแต่งเสียง & บันทึก {audio_format.upper()}...")
-        # Post-process to exact original stereo duration + optional gentle studio reverb blend
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        af_chain = (
-            "highpass=f=80,aecho=0.8:0.88:35:0.16,alimiter=limit=0.98"
+        _report("กำลังปรับบาลานซ์ความดัง & รวมเสียงคอรัส...")
+        # Apply gentle HPF + optional subtle studio reverb ONLY to the converted lead vocal
+        lead_af = (
+            "highpass=f=75,aecho=0.8:0.88:32:0.14"
             if add_studio_reverb
-            else "highpass=f=70,alimiter=limit=0.98"
+            else "highpass=f=70"
         )
+        res_fx = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(raw_out_wav),
+                "-af",
+                lead_af,
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                str(rvc_processed_wav),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res_fx.returncode != 0 or not rvc_processed_wav.exists():
+            raise RuntimeError(f"FFmpeg lead FX failed: {res_fx.stderr.strip()[:300]}")
+
+        # Match loudness & phrase dynamics to original singer + remix original stereo backing chorus
+        loud_metrics = match_vocal_loudness_and_mix(
+            ref_lead_wav=in_wav,
+            rvc_lead_wav=rvc_processed_wav,
+            out_wav=final_mixed_wav,
+            backing_wav=backing_wav_path,
+            full_orig_wav=orig_full_wav,
+            match_loudness=match_loudness,
+            backing_gain=backing_vocals_gain,
+        )
+        print(f"[RVC] LOUDNESS_MATCH: {loud_metrics}", flush=True)
+
+        _report(f"กำลังบันทึกไฟล์เสียง {audio_format.upper()}...")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         ff_args = FORMAT_SPEC[audio_format]["ffmpeg_args"]
         post_cmd = [
             ffmpeg,
@@ -1038,9 +1170,9 @@ def convert_song_vocals_sync(
             "-loglevel",
             "error",
             "-i",
-            str(raw_out_wav),
+            str(final_mixed_wav),
             "-af",
-            af_chain,
+            "alimiter=limit=0.96",
             "-ar",
             "44100",
             "-ac",

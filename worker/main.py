@@ -123,7 +123,10 @@ class ConvertSongVoiceRequest(BaseModel):
     pitch_shift: int = 0
     index_rate: float = 0.55
     protect: float = 0.33
+    volume_envelope: float = 0.25
     add_studio_reverb: bool = True
+    separate_backing_vocals: bool = True
+    match_loudness: bool = True
 
 
 def _is_valid_upload_ticket(ticket: Optional[str]) -> bool:
@@ -1140,6 +1143,17 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    if voice_jobs_state["training_voice_id"]:
+        raise HTTPException(
+            status_code=409,
+            detail="กำลังเทรนโมเดลเสียงอยู่บน GTX 1060 กรุณารอให้เสร็จก่อนครับ",
+        )
+    if voice_jobs_state["converting_song_id"]:
+        raise HTTPException(
+            status_code=409,
+            detail="กำลังแปลงเสียงอีกเวอร์ชันอยู่บน GTX 1060 กรุณารอให้เสร็จก่อนครับ",
+        )
+
     voice_meta = read_voice_meta(config, vid)
     if not voice_meta or voice_meta.get("status") != "ready":
         raise HTTPException(status_code=404, detail="ไม่พบโมเดลเสียงที่พร้อมใช้งาน")
@@ -1246,6 +1260,8 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     "pitchShift": int(req.pitch_shift),
                     "indexRate": float(req.index_rate),
                     "addStudioReverb": bool(req.add_studio_reverb),
+                    "separateBackingVocals": bool(req.separate_backing_vocals),
+                    "matchLoudness": bool(req.match_loudness),
                     "createdAt": cur_entry.get("createdAt") or created_at_iso,
                     "fileId": file_id or cur_entry.get("fileId", ""),
                     "name": converted_path.name,
@@ -1274,11 +1290,14 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
         except Exception as supa_exc:
             print(f"[WARN] Supabase update after background Drive upload failed: {supa_exc}", file=sys.stderr, flush=True)
 
+    # Set active conversion state synchronously BEFORE returning 202 so immediate GET /voices
+    # polling on Vercel never races with the background task startup!
+    voice_jobs_state["converting_song_id"] = req.song_id
+    voice_jobs_state["converting_voice_id"] = cover_id
+    voice_jobs_state["converting_stage"] = f"อยู่ในคิวรอการ์ดจอ GTX 1060 (v{version_num})..."
+    voice_jobs_state["last_error"] = None
+
     async def _run_convert_bg() -> None:
-        voice_jobs_state["converting_song_id"] = req.song_id
-        voice_jobs_state["converting_voice_id"] = cover_id
-        voice_jobs_state["converting_stage"] = f"อยู่ในคิวรอการ์ดจอ GTX 1060 (v{version_num})..."
-        voice_jobs_state["last_error"] = None
         converted_ok = False
         mime_type = FORMAT_SPEC[req.audio_format]["mime"]
         voice_name = str(voice_meta.get("name") or vid)
@@ -1288,6 +1307,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
 
         async with lane1_lock:
             try:
+                lead_split_dir = config.stems_cache_dir / _safe_key(req.canonical_key) / "lead_split"
                 await asyncio.to_thread(
                     convert_song_vocals_sync,
                     config,
@@ -1298,9 +1318,13 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     req.pitch_shift,
                     req.index_rate,
                     req.protect,
-                    1.0,
+                    req.volume_envelope,
                     req.add_studio_reverb,
                     _on_progress,
+                    req.separate_backing_vocals,
+                    req.match_loudness,
+                    0.92,
+                    lead_split_dir,
                 )
 
                 # Unlock Host playback immediately using local cache (Drive upload runs async below)
@@ -1314,6 +1338,8 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     "pitchShift": int(req.pitch_shift),
                     "indexRate": float(req.index_rate),
                     "addStudioReverb": bool(req.add_studio_reverb),
+                    "separateBackingVocals": bool(req.separate_backing_vocals),
+                    "matchLoudness": bool(req.match_loudness),
                     "createdAt": created_at_iso,
                     "fileId": "",
                     "name": out_path.name,

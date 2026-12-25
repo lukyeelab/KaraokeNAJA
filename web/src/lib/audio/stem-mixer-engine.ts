@@ -1,8 +1,16 @@
 import type { StretchNode } from 'signalsmith-stretch';
-import { STEM_NAMES, type StemFlags, type StemLevels, type StemName } from '../types';
+import {
+  MIXER_CHANNELS,
+  STEM_NAMES,
+  type MixerChannelName,
+  type MixerFlags,
+  type MixerLevels,
+  type StemName,
+} from '../types';
 
 export interface StemMeterSnapshot {
   vocals: number;
+  ai_vocals: number;
   guitar: number;
   drums: number;
   others: number;
@@ -10,14 +18,15 @@ export interface StemMeterSnapshot {
 
 export interface MixerEngineState {
   loaded: boolean;
+  hasAiVocalLoaded: boolean;
   engineBackend: 'signalsmith-stretch' | 'web-audio-fallback' | 'idle';
   audioContextState: AudioContextState | 'uninitialized';
   isPlaying: boolean;
   durationSec: number;
   currentTimeSec: number;
-  levels: StemLevels;
-  muted: StemFlags;
-  solo: StemFlags;
+  levels: MixerLevels;
+  muted: MixerFlags;
+  solo: MixerFlags;
   masterVolume: number; // 0..100
   pitchSemitones: number; // -6..+6
   tempoRate: number; // 0.75..1.25
@@ -25,8 +34,10 @@ export interface MixerEngineState {
 }
 
 /**
- * Browser-only 4-Stem JBL BandBox Trio Web Audio Engine.
- * - Independent GainNode (0..100%) + Mute/Solo + live RMS AnalyserNode per stem
+ * Browser-only 4+1 Channel JBL BandBox Trio Web Audio Engine.
+ * - Independent GainNode (0..100%) + Mute/Solo + live RMS AnalyserNode per channel:
+ *   `vocals` (original artist), `ai_vocals` (RVC cloned voice), `guitar`, `drums`, `others`
+ * - Plays original artist vocals AND cloned AI voice simultaneously (Duet / Harmony / Solo AI)
  * - Synchronized real-time Pitch (±6 semitones) & Tempo (0.75x..1.25x) via SignalsmithStretch AudioWorklet/WASM
  * - Optional "Lock Drums Pitch" so kick/snare stay natural when transposing vocal key
  * - Automatic fallback to standard AudioBufferSourceNode if AudioWorklet is unavailable
@@ -34,13 +45,13 @@ export interface MixerEngineState {
 export class StemMixerEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
-  private stemGains: Partial<Record<StemName, GainNode>> = {};
-  private stemAnalysers: Partial<Record<StemName, AnalyserNode>> = {};
+  private stemGains: Partial<Record<MixerChannelName, GainNode>> = {};
+  private stemAnalysers: Partial<Record<MixerChannelName, AnalyserNode>> = {};
   private analyserScratch = new Float32Array(256);
 
-  private stretchNodes: Partial<Record<StemName, StretchNode>> = {};
-  private fallbackSources: Partial<Record<StemName, AudioBufferSourceNode>> = {};
-  private buffers: Partial<Record<StemName, AudioBuffer>> = {};
+  private stretchNodes: Partial<Record<MixerChannelName, StretchNode>> = {};
+  private fallbackSources: Partial<Record<MixerChannelName, AudioBufferSourceNode>> = {};
+  private buffers: Partial<Record<MixerChannelName, AudioBuffer>> = {};
 
   private backend: MixerEngineState['engineBackend'] = 'idle';
   private durationSec = 0;
@@ -48,9 +59,27 @@ export class StemMixerEngine {
   private anchorInputSec = 0;
   private anchorCtxTime = 0;
 
-  private levels: StemLevels = { vocals: 100, guitar: 100, drums: 100, others: 100 };
-  private muted: StemFlags = { vocals: false, guitar: false, drums: false, others: false };
-  private solo: StemFlags = { vocals: false, guitar: false, drums: false, others: false };
+  private levels: MixerLevels = {
+    vocals: 100,
+    ai_vocals: 0,
+    guitar: 100,
+    drums: 100,
+    others: 100,
+  };
+  private muted: MixerFlags = {
+    vocals: false,
+    ai_vocals: false,
+    guitar: false,
+    drums: false,
+    others: false,
+  };
+  private solo: MixerFlags = {
+    vocals: false,
+    ai_vocals: false,
+    guitar: false,
+    drums: false,
+    others: false,
+  };
   private masterVolume = 90;
   private pitchSemitones = 0;
   private tempoRate = 1.0;
@@ -69,15 +98,15 @@ export class StemMixerEngine {
       this.masterGain.gain.value = this.masterVolume / 100;
       this.masterGain.connect(this.ctx.destination);
 
-      for (const stem of STEM_NAMES) {
+      for (const ch of MIXER_CHANNELS) {
         const gain = this.ctx.createGain();
         const analyser = this.ctx.createAnalyser();
         analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.72;
         gain.connect(analyser);
         analyser.connect(this.masterGain);
-        this.stemGains[stem] = gain;
-        this.stemAnalysers[stem] = analyser;
+        this.stemGains[ch] = gain;
+        this.stemAnalysers[ch] = analyser;
       }
       this.applyGains();
     }
@@ -92,7 +121,22 @@ export class StemMixerEngine {
     const ctx = this.getAudioContext();
     await this.stopInternal();
 
-    this.buffers = stems;
+    // Clear previous AI vocal track on track switch
+    const prevAiNode = this.stretchNodes.ai_vocals;
+    if (prevAiNode) {
+      try {
+        await prevAiNode.stop();
+        prevAiNode.disconnect();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    delete this.stretchNodes.ai_vocals;
+    this.buffers = { ...stems };
+    this.levels.ai_vocals = 0;
+    this.muted.ai_vocals = false;
+    this.solo.ai_vocals = false;
+
     this.durationSec = Math.max(
       stems.vocals.duration,
       stems.guitar.duration,
@@ -142,9 +186,97 @@ export class StemMixerEngine {
   }
 
   /**
-   * Hot-swaps a single stem (e.g. Original Vocals <-> RVC v2 My AI Voice) seamlessly mid-song
-   * while keeping exact playback position, pitch, tempo, and all other stems locked in sync.
+   * Loads an RVC cloned voice track onto the independent 5th channel (`ai_vocals`)
+   * without touching the original artist `vocals` channel — enabling simultaneous Duet
+   * or instant solo switching with sample-accurate phase alignment.
    */
+  async setAiVocalBlob(blob: Blob): Promise<MixerEngineState> {
+    const ctx = this.getAudioContext();
+    const ab = await blob.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(ab.slice(0));
+
+    this.buffers.ai_vocals = decoded;
+    this.durationSec = Math.max(this.durationSec, decoded.duration);
+
+    if (this.backend === 'signalsmith-stretch') {
+      const oldNode = this.stretchNodes.ai_vocals;
+      const newNode = await this.createStretchNode(ctx, 'ai_vocals', decoded);
+      if (oldNode) {
+        try {
+          await oldNode.stop();
+          oldNode.disconnect();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      this.stretchNodes.ai_vocals = newNode;
+
+      if (this.isPlaying) {
+        const resumePos = this.getCurrentTime();
+        const startAt = ctx.currentTime + 0.03;
+        this.anchorInputSec = resumePos;
+        this.anchorCtxTime = startAt;
+        await Promise.all(
+          MIXER_CHANNELS.map((ch) => {
+            const n = this.stretchNodes[ch];
+            if (!n) return Promise.resolve();
+            const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+            return n.schedule({
+              output: startAt,
+              active: true,
+              input: resumePos,
+              rate: this.tempoRate,
+              semitones: semi,
+            });
+          })
+        );
+      }
+    } else if (this.backend === 'web-audio-fallback' && this.isPlaying) {
+      const resumePos = this.getCurrentTime();
+      const startAt = ctx.currentTime + 0.02;
+      this.anchorInputSec = resumePos;
+      this.anchorCtxTime = startAt;
+      this.stopFallbackSources();
+      this.startFallbackSources(startAt, resumePos);
+    }
+
+    if (this.levels.ai_vocals === 0) {
+      this.levels.ai_vocals = 100;
+    }
+    this.muted.ai_vocals = false;
+    this.applyGains();
+    return this.getState();
+  }
+
+  async clearAiVocal(): Promise<MixerEngineState> {
+    const node = this.stretchNodes.ai_vocals;
+    if (node) {
+      try {
+        await node.stop();
+        node.disconnect();
+      } catch {
+        // ignore
+      }
+      delete this.stretchNodes.ai_vocals;
+    }
+    const fb = this.fallbackSources.ai_vocals;
+    if (fb) {
+      try {
+        fb.stop();
+        fb.disconnect();
+      } catch {
+        // ignore
+      }
+      delete this.fallbackSources.ai_vocals;
+    }
+    delete this.buffers.ai_vocals;
+    this.levels.ai_vocals = 0;
+    this.muted.ai_vocals = false;
+    this.solo.ai_vocals = false;
+    this.applyGains();
+    return this.getState();
+  }
+
   async replaceStemBlob(stem: StemName, blob: Blob): Promise<MixerEngineState> {
     const ctx = this.getAudioContext();
     const ab = await blob.arrayBuffer();
@@ -172,10 +304,10 @@ export class StemMixerEngine {
         this.anchorInputSec = resumePos;
         this.anchorCtxTime = startAt;
         await Promise.all(
-          STEM_NAMES.map((s) => {
-            const n = this.stretchNodes[s];
+          MIXER_CHANNELS.map((ch) => {
+            const n = this.stretchNodes[ch];
             if (!n) return Promise.resolve();
-            const semi = s === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+            const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
             return n.schedule({
               output: startAt,
               active: true,
@@ -204,7 +336,6 @@ export class StemMixerEngine {
     const ab = await file.arrayBuffer();
     const decoded = await ctx.decodeAudioData(ab.slice(0));
     const silent = ctx.createBuffer(decoded.numberOfChannels, decoded.length, decoded.sampleRate);
-    // Places uploaded stereo track on Others + Vocals so user can test pitch/tempo/volume immediately
     return this.loadBuffers({
       vocals: silent,
       guitar: silent,
@@ -229,8 +360,8 @@ export class StemMixerEngine {
 
   async unload(): Promise<void> {
     await this.stopInternal();
-    for (const stem of STEM_NAMES) {
-      const node = this.stretchNodes[stem];
+    for (const ch of MIXER_CHANNELS) {
+      const node = this.stretchNodes[ch];
       if (node) {
         try {
           await node.stop();
@@ -242,6 +373,9 @@ export class StemMixerEngine {
     }
     this.stretchNodes = {};
     this.buffers = {};
+    this.levels.ai_vocals = 0;
+    this.muted.ai_vocals = false;
+    this.solo.ai_vocals = false;
     this.backend = 'idle';
     this.durationSec = 0;
     this.anchorInputSec = 0;
@@ -266,10 +400,10 @@ export class StemMixerEngine {
 
     if (this.backend === 'signalsmith-stretch') {
       await Promise.all(
-        STEM_NAMES.map((stem) => {
-          const node = this.stretchNodes[stem];
+        MIXER_CHANNELS.map((ch) => {
+          const node = this.stretchNodes[ch];
           if (!node) return Promise.resolve();
-          const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
           return node.schedule({
             output: startAt,
             active: true,
@@ -296,8 +430,8 @@ export class StemMixerEngine {
     if (this.backend === 'signalsmith-stretch') {
       const now = this.ctx.currentTime;
       await Promise.all(
-        STEM_NAMES.map((stem) => {
-          const node = this.stretchNodes[stem];
+        MIXER_CHANNELS.map((ch) => {
+          const node = this.stretchNodes[ch];
           if (!node) return Promise.resolve();
           return node.schedule({ output: now, active: false });
         })
@@ -319,10 +453,10 @@ export class StemMixerEngine {
 
     if (this.backend === 'signalsmith-stretch') {
       await Promise.all(
-        STEM_NAMES.map((stem) => {
-          const node = this.stretchNodes[stem];
+        MIXER_CHANNELS.map((ch) => {
+          const node = this.stretchNodes[ch];
           if (!node) return Promise.resolve();
-          const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
           return node.schedule({
             output: startAt,
             active: true,
@@ -338,18 +472,23 @@ export class StemMixerEngine {
     }
   }
 
-  setStemLevel(stem: StemName, value: number): void {
-    this.levels[stem] = Math.max(0, Math.min(100, Math.round(value)));
+  setStemLevel(channel: MixerChannelName, value: number): void {
+    this.levels[channel] = Math.max(0, Math.min(100, Math.round(value)));
     this.applyGains();
   }
 
-  toggleMute(stem: StemName): void {
-    this.muted[stem] = !this.muted[stem];
+  setMuted(channel: MixerChannelName, isMuted: boolean): void {
+    this.muted[channel] = isMuted;
     this.applyGains();
   }
 
-  toggleSolo(stem: StemName): void {
-    this.solo[stem] = !this.solo[stem];
+  toggleMute(channel: MixerChannelName): void {
+    this.muted[channel] = !this.muted[channel];
+    this.applyGains();
+  }
+
+  toggleSolo(channel: MixerChannelName): void {
+    this.solo[channel] = !this.solo[channel];
     this.applyGains();
   }
 
@@ -381,9 +520,27 @@ export class StemMixerEngine {
   }
 
   async resetAll(): Promise<void> {
-    this.levels = { vocals: 100, guitar: 100, drums: 100, others: 100 };
-    this.muted = { vocals: false, guitar: false, drums: false, others: false };
-    this.solo = { vocals: false, guitar: false, drums: false, others: false };
+    this.levels = {
+      vocals: 100,
+      ai_vocals: this.buffers.ai_vocals ? 100 : 0,
+      guitar: 100,
+      drums: 100,
+      others: 100,
+    };
+    this.muted = {
+      vocals: false,
+      ai_vocals: false,
+      guitar: false,
+      drums: false,
+      others: false,
+    };
+    this.solo = {
+      vocals: false,
+      ai_vocals: false,
+      guitar: false,
+      drums: false,
+      others: false,
+    };
     this.pitchSemitones = 0;
     this.tempoRate = 1.0;
     this.applyGains();
@@ -397,11 +554,18 @@ export class StemMixerEngine {
   }
 
   getMeterLevels(): StemMeterSnapshot {
-    const snapshot: StemMeterSnapshot = { vocals: 0, guitar: 0, drums: 0, others: 0 };
+    const snapshot: StemMeterSnapshot = {
+      vocals: 0,
+      ai_vocals: 0,
+      guitar: 0,
+      drums: 0,
+      others: 0,
+    };
     if (!this.isPlaying) return snapshot;
 
-    for (const stem of STEM_NAMES) {
-      const analyser = this.stemAnalysers[stem];
+    for (const ch of MIXER_CHANNELS) {
+      if (!this.buffers[ch]) continue;
+      const analyser = this.stemAnalysers[ch];
       if (!analyser) continue;
       analyser.getFloatTimeDomainData(this.analyserScratch);
       let sum = 0;
@@ -409,7 +573,7 @@ export class StemMixerEngine {
         sum += this.analyserScratch[i] * this.analyserScratch[i];
       }
       const rms = Math.sqrt(sum / this.analyserScratch.length);
-      snapshot[stem] = Math.min(100, Math.round(rms * 320));
+      snapshot[ch] = Math.min(100, Math.round(rms * 320));
     }
     return snapshot;
   }
@@ -417,6 +581,7 @@ export class StemMixerEngine {
   getState(): MixerEngineState {
     return {
       loaded: this.backend !== 'idle',
+      hasAiVocalLoaded: Boolean(this.buffers.ai_vocals),
       engineBackend: this.backend,
       audioContextState: this.ctx ? this.ctx.state : 'uninitialized',
       isPlaying: this.isPlaying,
@@ -442,7 +607,7 @@ export class StemMixerEngine {
 
   private async createStretchNode(
     ctx: AudioContext,
-    stem: StemName,
+    channel: MixerChannelName,
     buf: AudioBuffer
   ): Promise<StretchNode> {
     const mod = await import('signalsmith-stretch');
@@ -458,7 +623,7 @@ export class StemMixerEngine {
     node.onprocessorerror = () => {
       void this.fallbackToWebAudioOnError();
     };
-    node.connect(this.stemGains[stem]!);
+    node.connect(this.stemGains[channel]!);
 
     const ch0 = buf.getChannelData(0);
     const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
@@ -472,8 +637,8 @@ export class StemMixerEngine {
     const curPos = this.getCurrentTime();
     this.backend = 'web-audio-fallback';
 
-    for (const stem of STEM_NAMES) {
-      const node = this.stretchNodes[stem];
+    for (const ch of MIXER_CHANNELS) {
+      const node = this.stretchNodes[ch];
       if (node) {
         try {
           node.disconnect();
@@ -494,15 +659,17 @@ export class StemMixerEngine {
   }
 
   private applyGains(): void {
-    const anySolo = STEM_NAMES.some((s) => this.solo[s]);
+    const activeChannels = MIXER_CHANNELS.filter((ch) => ch !== 'ai_vocals' || Boolean(this.buffers.ai_vocals));
+    const anySolo = activeChannels.some((ch) => this.solo[ch]);
     const now = this.ctx?.currentTime ?? 0;
 
-    for (const stem of STEM_NAMES) {
-      const gainNode = this.stemGains[stem];
+    for (const ch of MIXER_CHANNELS) {
+      const gainNode = this.stemGains[ch];
       if (!gainNode) continue;
 
-      const audible = anySolo ? this.solo[stem] && !this.muted[stem] : !this.muted[stem];
-      const target = audible ? this.levels[stem] / 100 : 0;
+      const hasBuf = Boolean(this.buffers[ch]);
+      const audible = hasBuf && (anySolo ? this.solo[ch] && !this.muted[ch] : !this.muted[ch]);
+      const target = audible ? this.levels[ch] / 100 : 0;
       if (this.ctx) {
         gainNode.gain.setTargetAtTime(target, now, 0.015);
       } else {
@@ -521,10 +688,10 @@ export class StemMixerEngine {
       this.anchorCtxTime = now;
 
       await Promise.all(
-        STEM_NAMES.map((stem) => {
-          const node = this.stretchNodes[stem];
+        MIXER_CHANNELS.map((ch) => {
+          const node = this.stretchNodes[ch];
           if (!node) return Promise.resolve();
-          const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
           return node.schedule({
             output: now,
             active: true,
@@ -535,11 +702,11 @@ export class StemMixerEngine {
         })
       );
     } else {
-      for (const stem of STEM_NAMES) {
-        const src = this.fallbackSources[stem];
+      for (const ch of MIXER_CHANNELS) {
+        const src = this.fallbackSources[ch];
         if (!src) continue;
         src.playbackRate.value = this.tempoRate;
-        const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+        const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
         src.detune.value = semi * 100;
       }
     }
@@ -547,25 +714,25 @@ export class StemMixerEngine {
 
   private startFallbackSources(when: number, offsetSec: number): void {
     if (!this.ctx) return;
-    for (const stem of STEM_NAMES) {
-      const buf = this.buffers[stem];
-      const gain = this.stemGains[stem];
+    for (const ch of MIXER_CHANNELS) {
+      const buf = this.buffers[ch];
+      const gain = this.stemGains[ch];
       if (!buf || !gain) continue;
 
       const src = this.ctx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = this.tempoRate;
-      const semi = stem === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+      const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
       src.detune.value = semi * 100;
       src.connect(gain);
       src.start(when, Math.min(offsetSec, Math.max(0, buf.duration - 0.02)));
-      this.fallbackSources[stem] = src;
+      this.fallbackSources[ch] = src;
     }
   }
 
   private stopFallbackSources(): void {
-    for (const stem of STEM_NAMES) {
-      const src = this.fallbackSources[stem];
+    for (const ch of MIXER_CHANNELS) {
+      const src = this.fallbackSources[ch];
       if (src) {
         try {
           src.stop();
@@ -585,8 +752,8 @@ export class StemMixerEngine {
     if (this.ctx) {
       const now = this.ctx.currentTime;
       await Promise.all(
-        STEM_NAMES.map((stem) => {
-          const node = this.stretchNodes[stem];
+        MIXER_CHANNELS.map((ch) => {
+          const node = this.stretchNodes[ch];
           if (!node) return Promise.resolve();
           return node.schedule({ output: now, active: false }).catch(() => {});
         })

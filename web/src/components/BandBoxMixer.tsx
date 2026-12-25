@@ -19,22 +19,24 @@ import {
 } from 'lucide-react';
 import {
   AUDIO_FORMAT_META,
+  MIXER_CHANNELS,
   STEM_NAMES,
   getVoiceCoverKey,
   getVoiceCoverLabel,
   type AudioFormat,
+  type MixerChannelName,
+  type MixerFlags,
+  type MixerLevels,
   type SongStatus,
-  type StemFlags,
-  type StemLevels,
   type StemName,
   type VoiceCoverFile,
 } from '@/lib/types';
 import type { StemMeterSnapshot } from '@/lib/audio/stem-mixer-engine';
 
 interface BandBoxMixerProps {
-  levels: StemLevels;
-  muted: StemFlags;
-  solo: StemFlags;
+  levels: MixerLevels;
+  muted: MixerFlags;
+  solo: MixerFlags;
   meters: StemMeterSnapshot;
   masterVolume: number;
   pitchSemitones: number;
@@ -43,6 +45,7 @@ interface BandBoxMixerProps {
   audioFormat: AudioFormat;
   engineBackend: string;
   engineLoaded: boolean;
+  hasAiVocalLoaded?: boolean;
   audioUnlockNeeded?: boolean;
   songStatus?: SongStatus | null;
   songErrorMessage?: string | null;
@@ -53,9 +56,9 @@ interface BandBoxMixerProps {
   workerOnline?: boolean | null;
   workerCurrentTask?: string | null;
   disabled?: boolean;
-  onLevelChange: (stem: StemName, value: number) => void;
-  onToggleMute: (stem: StemName) => void;
-  onToggleSolo: (stem: StemName) => void;
+  onLevelChange: (channel: MixerChannelName, value: number) => void;
+  onToggleMute: (channel: MixerChannelName) => void;
+  onToggleSolo: (channel: MixerChannelName) => void;
   onMasterVolumeChange: (value: number) => void;
   onPitchChange: (semitones: number) => void;
   onTempoChange: (rate: number) => void;
@@ -68,6 +71,7 @@ interface BandBoxMixerProps {
   activeVoiceId?: string | null;
   isSwappingVoice?: boolean;
   onSelectVoice?: (voiceId: string | null) => void;
+  onApplyVocalBlend?: (preset: 'solo_ai' | 'duet' | 'orig_only') => void;
   onOpenVoiceStudio?: () => void;
   onExportFullCover?: (voiceId: string, outFormat: 'mp3' | 'flac') => void;
   localhostUpgradeUrl?: string | null;
@@ -77,7 +81,7 @@ const STEM_UI: Record<
   StemName,
   { label: string; thai: string; color: string; icon: typeof Mic2 }
 > = {
-  vocals: { label: 'VOCALS', thai: 'เสียงนักร้อง', color: '#ff7a2f', icon: Mic2 },
+  vocals: { label: 'VOCALS', thai: 'เสียงศิลปินต้นฉบับ', color: '#ff7a2f', icon: Mic2 },
   guitar: { label: 'GUITAR', thai: 'กีตาร์', color: '#22d3ee', icon: Guitar },
   drums: { label: 'DRUMS', thai: 'กลอง', color: '#fb7185', icon: Drum },
   others: { label: 'OTHERS', thai: 'เบส/คีย์บอร์ด/อื่นๆ', color: '#34d399', icon: Disc3 },
@@ -104,6 +108,7 @@ export function BandBoxMixer({
   audioFormat,
   engineBackend,
   engineLoaded,
+  hasAiVocalLoaded = false,
   audioUnlockNeeded,
   songStatus,
   songErrorMessage,
@@ -129,20 +134,24 @@ export function BandBoxMixer({
   activeVoiceId = null,
   isSwappingVoice = false,
   onSelectVoice,
+  onApplyVocalBlend,
   onOpenVoiceStudio,
   onExportFullCover,
   localhostUpgradeUrl,
 }: BandBoxMixerProps) {
-  const anySolo = STEM_NAMES.some((s) => solo[s]);
+  const anySolo = MIXER_CHANNELS.some((ch) => (ch === 'ai_vocals' ? hasAiVocalLoaded && solo[ch] : solo[ch]));
   const formatMeta = AUDIO_FORMAT_META[audioFormat];
   const stemsDisabled = Boolean(disabled || !engineLoaded);
+  const aiTrackDisabled = Boolean(stemsDisabled || !hasAiVocalLoaded);
+  const aiDimmed = muted.ai_vocals || (anySolo && !solo.ai_vocals);
+  const aiMeterVal = aiTrackDisabled || aiDimmed ? 0 : meters.ai_vocals;
   const isProcessing =
     songStatus === 'processing_lane1' || songStatus === 'processing_lane2' || Boolean(isDispatchingAi);
 
   return (
     <section
       aria-label="JBL BandBox Trio Stem AI Mixer"
-      className="rounded-2xl border border-white/10 bg-[#131722]/95 p-4 shadow-2xl md:p-5"
+      className="rounded-2xl border border-white/10 bg-[#12141c] p-4 md:p-5"
     >
       {/* Hardware Console Header */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
@@ -152,10 +161,10 @@ export function BandBoxMixer({
           </div>
           <div>
             <h2 className="font-display text-base font-bold tracking-wide text-white">
-              STEM AI CONSOLE <span className="text-[#ff7a2f]">4-CH</span>
+              STEM AI CONSOLE <span className="text-[#ff7a2f]">4+1 CH</span>
             </h2>
             <p className="text-xs text-slate-400">
-              ปรับอิสระ 0–100% แบบ JBL BandBox Trio • Engine:{' '}
+              ปรับอิสระ 0–100% + แทร็กเสียงโคลน AI ร้องคู่ศิลปิน • Engine:{' '}
               <span className="font-mono-tech text-slate-200">{engineBackend}</span>
             </p>
           </div>
@@ -278,7 +287,7 @@ export function BandBoxMixer({
               <button
                 type="button"
                 onClick={onTriggerAiSeparation}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#ff5a1f] px-3.5 py-2 text-xs font-bold text-white shadow-lg shadow-[#ff5a1f]/30 transition hover:bg-[#ff6d38]"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#ff5a1f] px-3.5 py-2 text-xs font-bold text-white transition hover:bg-[#ff6d38]"
               >
                 <Zap className="h-3.5 w-3.5" />
                 {workerOnline === false
@@ -310,8 +319,8 @@ export function BandBoxMixer({
               key={stem}
               className={`rounded-xl border p-3.5 transition ${
                 dimmed
-                  ? 'border-white/5 bg-[#0f131d]/70 opacity-65'
-                  : 'border-white/10 bg-[#181e2d]'
+                  ? 'border-white/6 bg-[#0d0f15] opacity-65'
+                  : 'border-white/8 bg-[#181b25]'
               }`}
             >
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -329,7 +338,7 @@ export function BandBoxMixer({
                     <div className="font-display text-xs font-bold tracking-wider text-white">
                       {ui.label}
                     </div>
-                    <div className="text-[11px] text-slate-400">{ui.thai}</div>
+                    <div className="text-xs text-slate-400">{ui.thai}</div>
                   </div>
                 </div>
                 <span
@@ -403,7 +412,7 @@ export function BandBoxMixer({
                     type="button"
                     disabled={stemsDisabled}
                     onClick={() => onToggleMute(stem)}
-                    className={`rounded px-2 py-1 font-mono-tech text-[11px] font-bold transition disabled:opacity-40 ${
+                    className={`rounded px-2 py-1 font-mono-tech text-xs font-bold transition disabled:opacity-40 ${
                       isMuted
                         ? 'bg-rose-500 text-white'
                         : 'bg-white/8 text-slate-300 hover:bg-white/15'
@@ -415,7 +424,7 @@ export function BandBoxMixer({
                     type="button"
                     disabled={stemsDisabled}
                     onClick={() => onToggleSolo(stem)}
-                    className={`rounded px-2 py-1 font-mono-tech text-[11px] font-bold transition disabled:opacity-40 ${
+                    className={`rounded px-2 py-1 font-mono-tech text-xs font-bold transition disabled:opacity-40 ${
                       isSolo
                         ? 'bg-amber-400 text-slate-950'
                         : 'bg-white/8 text-slate-300 hover:bg-white/15'
@@ -425,85 +434,223 @@ export function BandBoxMixer({
                   </button>
                 </div>
               </div>
-
-              {/* RVC v2 Live AI Voice Switcher inside VOCALS channel strip */}
-              {stem === 'vocals' && engineLoaded && !disabled && (
-                <div className="mt-2.5 border-t border-white/10 pt-2">
-                  <div className="mb-1 flex items-center justify-between gap-1">
-                    <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-fuchsia-300">
-                      <Sparkles className="h-3 w-3" />
-                      เสียงร้อง AI (RVC)
-                    </span>
-                    {onOpenVoiceStudio && (
-                      <button
-                        type="button"
-                        onClick={onOpenVoiceStudio}
-                        className="rounded bg-fuchsia-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/35"
-                      >
-                        + โคลนเสียง
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1">
-                    <button
-                      type="button"
-                      disabled={isSwappingVoice}
-                      onClick={() => onSelectVoice?.(null)}
-                      className={`rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
-                        activeVoiceId === null
-                          ? 'bg-[#ff5a1f] text-white'
-                          : 'bg-white/8 text-slate-300 hover:bg-white/15'
-                      }`}
-                    >
-                      ต้นฉบับ
-                    </button>
-                    {voiceCovers.map((cov) => {
-                      const coverKey = getVoiceCoverKey(cov);
-                      const label = getVoiceCoverLabel(cov);
-                      const isActive = activeVoiceId === coverKey;
-                      return (
-                        <button
-                          key={coverKey}
-                          type="button"
-                          disabled={isSwappingVoice}
-                          onClick={() => onSelectVoice?.(coverKey)}
-                          title={`${label}${typeof cov.indexRate === 'number' ? ` • Index ${cov.indexRate.toFixed(2)}` : ''}`}
-                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-bold transition ${
-                            isActive
-                              ? 'bg-fuchsia-500 text-white'
-                              : 'bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/30'
-                          }`}
-                        >
-                          {isSwappingVoice && isActive && (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          )}
-                          {label}
-                        </button>
-                      );
-                    })}
-                    {activeVoiceId && onExportFullCover && (
-                      <button
-                        type="button"
-                        onClick={() => onExportFullCover(activeVoiceId, 'mp3')}
-                        className="ml-auto inline-flex items-center gap-0.5 rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/35"
-                        title="ดาวน์โหลดเพลงเต็มเสียง AI (.MP3 320k)"
-                      >
-                        <Download className="h-2.5 w-2.5" />
-                        MP3
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
           );
         })}
       </div>
 
+      {/* Track 5: Independent AI Cloned Vocals Channel Strip (Play simultaneously with Original Artist!) */}
+      {engineLoaded && !disabled && (
+        <div
+          className={`mt-3 rounded-xl border p-3.5 transition ${
+            hasAiVocalLoaded
+              ? aiDimmed
+                ? 'border-fuchsia-400/20 bg-[#14121d] opacity-75'
+                : 'border-fuchsia-400/35 bg-[#1b1526]'
+              : 'border-white/10 bg-[#151822]'
+          }`}
+        >
+          {/* Top Row: Track 5 Title + Version Switcher + Clone CTA */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-fuchsia-500/20 text-fuchsia-300">
+                <Sparkles className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-display text-xs font-bold tracking-wider text-white">
+                    AI VOCALS
+                  </span>
+                  <span className="rounded bg-fuchsia-500/20 px-1.5 py-0.5 font-mono-tech text-xs font-semibold text-fuchsia-200">
+                    TRACK 5
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400">
+                  แทร็กเสียงโคลน AI (เปิดพร้อมเสียงศิลปินต้นฉบับ หรือร้องเดี่ยวได้อิสระ)
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isSwappingVoice}
+                onClick={() => onSelectVoice?.(null)}
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                  activeVoiceId === null
+                    ? 'bg-white/15 text-white'
+                    : 'bg-white/6 text-slate-300 hover:bg-white/12'
+                }`}
+              >
+                ปิดแทร็ก AI
+              </button>
+
+              {voiceCovers.map((cov) => {
+                const coverKey = getVoiceCoverKey(cov);
+                const label = getVoiceCoverLabel(cov);
+                const isActive = activeVoiceId === coverKey;
+                return (
+                  <button
+                    key={coverKey}
+                    type="button"
+                    disabled={isSwappingVoice}
+                    onClick={() => onSelectVoice?.(coverKey)}
+                    title={`${label}${typeof cov.indexRate === 'number' ? ` • Index ${cov.indexRate.toFixed(2)}` : ''}`}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
+                      isActive
+                        ? 'bg-fuchsia-500 text-white'
+                        : 'bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/30'
+                    }`}
+                  >
+                    {isSwappingVoice && isActive && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {label}
+                  </button>
+                );
+              })}
+
+              {activeVoiceId && onExportFullCover && (
+                <button
+                  type="button"
+                  onClick={() => onExportFullCover(activeVoiceId, 'mp3')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-bold text-emerald-200 hover:bg-emerald-500/35"
+                  title="ดาวน์โหลดเพลงเต็มเสียง AI (.MP3 320k)"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  MP3
+                </button>
+              )}
+
+              {onOpenVoiceStudio && (
+                <button
+                  type="button"
+                  onClick={onOpenVoiceStudio}
+                  className="rounded-lg border border-fuchsia-400/35 bg-fuchsia-500/15 px-2.5 py-1 text-xs font-semibold text-fuchsia-200 hover:bg-fuchsia-500/30"
+                >
+                  + โคลนเสียง
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Fader + VU Meter + Quick Duet / Solo AI Blend Presets */}
+          {hasAiVocalLoaded ? (
+            <div className="mt-3 grid grid-cols-1 items-center gap-3 border-t border-white/10 pt-3 lg:grid-cols-12">
+              <div className="lg:col-span-6">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/50">
+                    <div
+                      className="h-full rounded-full bg-fuchsia-400 transition-[width] duration-75"
+                      style={{ width: `${aiMeterVal}%` }}
+                    />
+                  </div>
+                  <span
+                    className="w-12 text-right font-mono-tech text-base font-bold tabular-nums"
+                    style={{ color: aiDimmed ? '#64748b' : '#e879f9' }}
+                  >
+                    {levels.ai_vocals}%
+                  </span>
+                </div>
+                <label className="sr-only" htmlFor="stem-slider-ai_vocals">
+                  AI VOCALS (เสียงโคลน AI)
+                </label>
+                <input
+                  id="stem-slider-ai_vocals"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={levels.ai_vocals}
+                  disabled={aiTrackDisabled}
+                  aria-valuetext={`${levels.ai_vocals}%`}
+                  onChange={(e) => onLevelChange('ai_vocals', Number(e.target.value))}
+                  className="studio-slider"
+                  style={sliderStyle(levels.ai_vocals, 0, 100, '#e879f9')}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 lg:col-span-6">
+                <div className="flex items-center gap-1">
+                  {[0, 50, 100].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      disabled={aiTrackDisabled}
+                      onClick={() => onLevelChange('ai_vocals', v)}
+                      className="rounded bg-white/8 px-2 py-1 font-mono-tech text-xs text-slate-200 hover:bg-white/15 disabled:opacity-40"
+                    >
+                      {v}%
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={aiTrackDisabled}
+                    onClick={() => onToggleMute('ai_vocals')}
+                    className={`rounded px-2 py-1 font-mono-tech text-xs font-bold transition disabled:opacity-40 ${
+                      muted.ai_vocals
+                        ? 'bg-rose-500 text-white'
+                        : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                    }`}
+                  >
+                    M
+                  </button>
+                  <button
+                    type="button"
+                    disabled={aiTrackDisabled}
+                    onClick={() => onToggleSolo('ai_vocals')}
+                    className={`rounded px-2 py-1 font-mono-tech text-xs font-bold transition disabled:opacity-40 ${
+                      solo.ai_vocals
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                    }`}
+                  >
+                    S
+                  </button>
+                </div>
+
+                {onApplyVocalBlend && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onApplyVocalBlend('duet')}
+                      className="rounded-lg bg-fuchsia-500/20 px-2.5 py-1 text-xs font-semibold text-fuchsia-200 ring-1 ring-fuchsia-400/35 hover:bg-fuchsia-500/35"
+                      title="เปิดเสียงศิลปิน 65% พร้อมเสียงโคลน AI 85% ร้องคู่กัน"
+                    >
+                      ร้องคู่ (Duet)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onApplyVocalBlend('solo_ai')}
+                      className="rounded-lg bg-[#ff5a1f]/20 px-2.5 py-1 text-xs font-semibold text-[#ff8c3a] ring-1 ring-[#ff5a1f]/35 hover:bg-[#ff5a1f]/35"
+                      title="ปิดเสียงศิลปินต้นฉบับ 0% เหลือเฉพาะเสียงโคลน AI 100%"
+                    >
+                      เสียง AI เดี่ยว
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onApplyVocalBlend('orig_only')}
+                      className="rounded-lg bg-white/8 px-2.5 py-1 text-xs font-semibold text-slate-200 hover:bg-white/15"
+                      title="เปิดเสียงศิลปินต้นฉบับ 100% ปิดเสียง AI 0%"
+                    >
+                      ต้นฉบับ
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2 text-xs text-slate-400">
+              {voiceCovers.length > 0
+                ? 'กดเลือกเวอร์ชันเสียงโคลนด้านบนเพื่อโหลดเข้าแทร็กที่ 5 แล้วปรับร้องคู่กับศิลปินต้นฉบับได้ทันที'
+                : 'ยังไม่มีเวอร์ชันเสียงโคลนของเพลงนี้ — กด "+ โคลนเสียง" เพื่อสร้างเสียงคุณมาเปิดคู่กับศิลปินได้เลย'}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Pitch, Tempo & Master Controls */}
       <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
         {/* Pitch Shift */}
-        <div className={`rounded-xl border border-white/10 bg-[#181e2d] p-3.5 ${stemsDisabled ? 'opacity-55' : ''}`}>
+        <div className={`rounded-xl border border-white/8 bg-[#181b25] p-3.5 ${stemsDisabled ? 'opacity-55' : ''}`}>
           <div className="mb-1 flex items-center justify-between">
             <label htmlFor="pitch-slider" className="text-xs font-semibold text-slate-200">
               คีย์เสียง (PITCH KEY)
@@ -566,7 +713,7 @@ export function BandBoxMixer({
         </div>
 
         {/* Tempo */}
-        <div className="rounded-xl border border-white/10 bg-[#181e2d] p-3.5">
+        <div className="rounded-xl border border-white/8 bg-[#181b25] p-3.5">
           <div className="mb-1 flex items-center justify-between">
             <label htmlFor="tempo-slider" className="text-xs font-semibold text-slate-200">
               ความเร็ว (TEMPO)
@@ -608,7 +755,7 @@ export function BandBoxMixer({
         </div>
 
         {/* Master Output */}
-        <div className="rounded-xl border border-white/10 bg-[#181e2d] p-3.5">
+        <div className="rounded-xl border border-white/8 bg-[#181b25] p-3.5">
           <div className="mb-1 flex items-center justify-between">
             <label
               htmlFor="master-slider"

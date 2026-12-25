@@ -1,17 +1,20 @@
 'use client';
 
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   ChevronUpCircle,
   HardDrive,
-  ListMusic,
+  Music2,
   Play,
   Plus,
   RefreshCw,
   Trash2,
+  Volume2,
 } from 'lucide-react';
-import type { AudioFormat, QueueItem } from '@/lib/types';
+import { findActiveLyric } from '@/lib/lrc-parser';
+import type { AudioFormat, QueueItem, SyncedLine } from '@/lib/types';
 
 interface QueuePanelProps {
   playing: QueueItem | null;
@@ -20,32 +23,51 @@ interface QueuePanelProps {
   wishlist: QueueItem[];
   cachedKeys: Set<string>;
   roomAudioFormat: AudioFormat;
+  lyrics: SyncedLine[];
+  currentTimeSec: number;
+  syncOffsetMs: number;
+  isPlaying: boolean;
   onAddSongClick: () => void;
   onPlayItem: (queueItemId: string) => void;
   onPlayNext: (queueItemId: string) => void;
   onMove: (queueItemId: string, dir: 'move_up' | 'move_down') => void;
   onRemove: (queueItemId: string) => void;
   onReprocessFormat: (queueItemId: string) => void;
+  onSeekToTime?: (sec: number) => void;
 }
 
-function statusBadge(item: QueueItem, inIndexedDb: boolean) {
+type SideTab = 'up_next' | 'lyrics' | 'wishlist';
+
+function formatClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  const total = Math.floor(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function statusMeta(item: QueueItem, inIndexedDb: boolean) {
   if (item.mode === 'karaoke_direct') {
-    return { text: 'Direct Karaoke', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30' };
+    return { text: 'Direct', dot: 'bg-emerald-400', cls: 'text-emerald-300' };
   }
   if (inIndexedDb) {
-    return { text: 'IndexedDB Ready', cls: 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40' };
+    return { text: 'พร้อมร้อง (แคช)', dot: 'bg-cyan-400', cls: 'text-cyan-300' };
   }
   switch (item.song.status) {
     case 'ready':
-      return { text: `Drive (${item.song.audioFormat.toUpperCase()})`, cls: 'bg-blue-500/20 text-blue-200 border-blue-400/30' };
+      return {
+        text: `พร้อมร้อง (${item.song.audioFormat.toUpperCase()})`,
+        dot: 'bg-emerald-400',
+        cls: 'text-emerald-300',
+      };
     case 'processing_lane1':
-      return { text: 'กำลังแยก AI (ด่วน)', cls: 'bg-amber-500/20 text-amber-200 border-amber-400/40 animate-pulse' };
+      return { text: 'กำลังแยก AI...', dot: 'bg-amber-400 animate-pulse', cls: 'text-amber-300' };
     case 'processing_lane2':
-      return { text: 'กำลังแยก (Lane 2)', cls: 'bg-purple-500/20 text-purple-200 border-purple-400/30' };
+      return { text: 'กำลังเตรียมไฟล์...', dot: 'bg-purple-400 animate-pulse', cls: 'text-purple-300' };
     case 'failed':
-      return { text: 'แยกไม่สำเร็จ', cls: 'bg-rose-500/20 text-rose-200 border-rose-400/30' };
+      return { text: 'แยกไม่สำเร็จ', dot: 'bg-rose-400', cls: 'text-rose-300' };
     default:
-      return { text: 'รอแยก Stem AI', cls: 'bg-white/10 text-slate-300 border-white/15' };
+      return { text: 'รอแยก AI', dot: 'bg-slate-400', cls: 'text-slate-400' };
   }
 }
 
@@ -56,153 +78,246 @@ export function QueuePanel({
   wishlist,
   cachedKeys,
   roomAudioFormat,
+  lyrics,
+  currentTimeSec,
+  syncOffsetMs,
+  isPlaying,
   onAddSongClick,
   onPlayItem,
   onPlayNext,
   onMove,
   onRemove,
   onReprocessFormat,
+  onSeekToTime,
 }: QueuePanelProps) {
-  return (
-    <aside className="flex h-full flex-col rounded-2xl border border-white/10 bg-[#131722]/95 p-4 shadow-2xl">
-      {/* Prominent Full-Width Add Song CTA right above the Queue */}
-      <button
-        type="button"
-        onClick={onAddSongClick}
-        className="mb-4 flex w-full items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-[#ff5a1f] to-[#ff7a2f] px-4 py-3.5 text-white shadow-lg shadow-[#ff5a1f]/35 ring-1 ring-white/20 transition hover:brightness-110 active:scale-[0.99]"
-      >
-        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-black/20">
-          <Plus className="h-5 w-5 stroke-[2.5]" />
-        </span>
-        <span className="text-left">
-          <span className="block font-display text-base font-bold leading-tight">
-            เพิ่มเพลงเข้าคิว
-          </span>
-          <span className="block text-[11px] font-medium text-white/90">
-            วางลิงก์ YouTube • ค้นหาเพลง • เลือกโหมดคาราโอเกะ
-          </span>
-        </span>
-      </button>
+  const baseId = useId();
+  const [activeTab, setActiveTab] = useState<SideTab>('up_next');
+  const activeLyricRef = useRef<HTMLButtonElement | null>(null);
 
-      <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
-        <div className="flex items-center gap-2">
-          <ListMusic className="h-5 w-5 text-[#ff7a2f]" />
-          <div>
-            <h2 className="font-display text-sm font-bold tracking-wide text-white">
-              คิวเพลง ({queued.length})
-            </h2>
-            <p className="text-[11px] text-slate-400">
-              Top 5 = Lane 1 (ด่วน) • ลบคิว = Lane 2 (แอบเก็บคลัง)
-            </p>
-          </div>
-        </div>
+  const activeLyric = findActiveLyric(lyrics, currentTimeSec, syncOffsetMs);
+
+  // Gently keep active lyric visible inside the side lyrics scroller only
+  useEffect(() => {
+    if (activeTab !== 'lyrics' || !isPlaying || activeLyric.activeIndex < 0) return;
+    activeLyricRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest',
+    });
+  }, [activeTab, isPlaying, activeLyric.activeIndex]);
+
+  const tabUpNextId = `${baseId}-tab-up-next`;
+  const tabLyricsId = `${baseId}-tab-lyrics`;
+  const tabWishlistId = `${baseId}-tab-wishlist`;
+
+  return (
+    <aside className="flex h-full min-h-[460px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#12141c]">
+      {/* YouTube Music–Style Single-Row Accessible Tabs */}
+      <div
+        role="tablist"
+        aria-label="แผงคิวเพลงและเนื้อเพลง"
+        className="flex shrink-0 items-center border-b border-white/10 px-2"
+      >
+        <button
+          id={tabUpNextId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'up_next'}
+          onClick={() => setActiveTab('up_next')}
+          className="ytm-tab flex-1 px-3 py-3.5 text-center text-sm font-semibold text-slate-400 hover:text-slate-200"
+        >
+          ถัดไป ({queued.length})
+        </button>
+        <button
+          id={tabLyricsId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'lyrics'}
+          onClick={() => setActiveTab('lyrics')}
+          className="ytm-tab flex-1 px-3 py-3.5 text-center text-sm font-semibold text-slate-400 hover:text-slate-200"
+        >
+          เนื้อเพลง
+        </button>
+        <button
+          id={tabWishlistId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'wishlist'}
+          onClick={() => setActiveTab('wishlist')}
+          className="ytm-tab flex-1 px-3 py-3.5 text-center text-sm font-semibold text-slate-400 hover:text-slate-200"
+        >
+          พักไว้ ({wishlistCount})
+        </button>
       </div>
 
-      {/* Currently Playing Card */}
-      {playing && (
-        <div className="mb-3 rounded-xl border border-[#ff5a1f]/40 bg-[#ff5a1f]/10 p-3">
-          <div className="mb-1 flex items-center justify-between">
-            <span className="font-mono-tech text-[10px] font-bold uppercase tracking-wider text-[#ff8c3a]">
-              NOW PLAYING
-            </span>
-            <span className="text-[11px] text-slate-300">ขอโดย {playing.requestedBy}</span>
-          </div>
-          <p className="truncate text-sm font-bold text-white">{playing.song.title}</p>
-          {playing.song.artist && (
-            <p className="truncate text-xs text-slate-300">{playing.song.artist}</p>
-          )}
+      {/* TAB 1: UP NEXT QUEUE (YouTube Music Clean Track Rows) */}
+      <div
+        role="tabpanel"
+        aria-labelledby={tabUpNextId}
+        hidden={activeTab !== 'up_next'}
+        className={activeTab === 'up_next' ? 'flex min-h-0 flex-1 flex-col' : undefined}
+      >
+        {/* Compact Balanced Header Row with Crisp "+ เพิ่มเพลง" Pill */}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/8 px-4 py-3">
+          <p className="text-xs font-medium text-slate-400">
+            {playing ? `กำลังเล่น 1 • รอคิว ${queued.length} เพลง` : `รอคิว ${queued.length} เพลง`}
+          </p>
+          <button
+            type="button"
+            onClick={onAddSongClick}
+            className="inline-flex items-center gap-1.5 rounded-full bg-[#ff5a1f] px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-[#ff6d38] active:scale-[0.98]"
+          >
+            <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
+            เพิ่มเพลง
+          </button>
         </div>
-      )}
 
-      {/* Active Queue List */}
-      <div className="studio-scroll flex-1 space-y-2 overflow-y-auto pr-1">
-        {queued.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-slate-400">
-            ยังไม่มีเพลงในคิว กด &quot;เพิ่มเพลง&quot; หรือให้เพื่อนสแกน QR เข้ามาช่วยกดคิวได้เลย!
-          </div>
-        ) : (
-          queued.map((item, idx) => {
-            const inIdb = cachedKeys.has(item.song.canonicalKey);
-            const badge = statusBadge(item, inIdb);
-            const formatDiffers =
-              item.mode === 'stem_ai' &&
-              item.song.status === 'ready' &&
-              item.song.audioFormat !== roomAudioFormat;
-
-            return (
-              <div
-                key={item.id}
-                className="rounded-xl border border-white/10 bg-[#181e2d] p-3 transition hover:border-white/20"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono-tech text-xs font-bold text-slate-400">
-                        #{idx + 1}
-                      </span>
-                      <p className="truncate text-sm font-semibold text-white">
-                        {item.song.title}
-                      </p>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      {item.song.artist && (
-                        <span className="truncate text-[11px] text-slate-400">
-                          {item.song.artist}
-                        </span>
-                      )}
-                      <span className="text-[11px] text-slate-500">• {item.requestedBy}</span>
-                      <span
-                        className={`rounded-full border px-2 py-0.5 font-mono-tech text-[10px] font-semibold ${badge.cls}`}
-                      >
-                        {badge.text}
-                      </span>
-                    </div>
+        {/* Track List */}
+        <div className="studio-scroll flex-1 divide-y divide-white/6 overflow-y-auto">
+          {/* Currently Playing Row */}
+          {playing && (
+            <div className="flex items-center gap-3 bg-[#1a1d27] px-4 py-3">
+              <div className="relative h-10 w-14 shrink-0 overflow-hidden rounded-md bg-black">
+                {playing.song.thumbnailUrl ? (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img
+                    src={playing.song.thumbnailUrl}
+                    alt={playing.song.title}
+                    className="h-full w-full object-cover opacity-75"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center bg-white/8 text-slate-400">
+                    <Music2 className="h-4 w-4" />
                   </div>
-                </div>
+                )}
+                <span className="absolute inset-0 flex items-center justify-center bg-black/40 text-[#ff7a2f]">
+                  <Volume2 className="h-4 w-4" />
+                </span>
+              </div>
 
-                {/* Action Row */}
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-white/5 pt-2">
-                  <div className="flex items-center gap-1">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-semibold text-white">{playing.song.title}</p>
+                <p className="truncate text-xs text-slate-400">
+                  {playing.song.artist || 'ไม่ระบุศิลปิน'} • ขอโดย {playing.requestedBy}
+                </p>
+              </div>
+
+              <span className="shrink-0 font-mono-tech text-xs text-slate-400 tabular-nums">
+                {formatClock(playing.song.durationSec) || 'กำลังเล่น'}
+              </span>
+            </div>
+          )}
+
+          {/* Queued Items */}
+          {queued.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+              <p className="text-sm font-medium text-slate-300">ยังไม่มีเพลงถัดไปในคิว</p>
+              <p className="text-xs text-slate-400">
+                เลือกจากคลังเพลงที่แยกแทร็กไว้แล้ว หรือค้นหาจาก YouTube ได้เลย
+              </p>
+              <button
+                type="button"
+                onClick={onAddSongClick}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/8 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/15"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                เพิ่มเพลงเข้าคิว
+              </button>
+            </div>
+          ) : (
+            queued.map((item, idx) => {
+              const inIdb = cachedKeys.has(item.song.canonicalKey);
+              const status = statusMeta(item, inIdb);
+              const dur = formatClock(item.song.durationSec);
+              const formatDiffers =
+                item.mode === 'stem_ai' &&
+                item.song.status === 'ready' &&
+                item.song.audioFormat !== roomAudioFormat;
+
+              return (
+                <div
+                  key={item.id}
+                  className="group flex items-center gap-3 px-4 py-2.5 transition hover:bg-white/[0.04]"
+                >
+                  {/* Thumbnail with 1-Click Play Overlay (YouTube Music style!) */}
+                  <button
+                    type="button"
+                    onClick={() => onPlayItem(item.id)}
+                    title={`เล่น "${item.song.title}" ทันที`}
+                    aria-label={`เล่น ${item.song.title} ทันที`}
+                    className="relative h-10 w-14 shrink-0 overflow-hidden rounded-md bg-black focus-visible:outline-2 focus-visible:outline-[#ff5a1f]"
+                  >
+                    {item.song.thumbnailUrl ? (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img
+                        src={item.song.thumbnailUrl}
+                        alt={item.song.title}
+                        className="h-full w-full object-cover transition group-hover:opacity-60"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center bg-white/8 text-slate-500">
+                        <Music2 className="h-4 w-4" />
+                      </div>
+                    )}
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/45 text-white opacity-85 transition group-hover:bg-black/60 group-hover:opacity-100">
+                      <Play className="ml-0.5 h-4 w-4 fill-current" />
+                    </span>
+                  </button>
+
+                  {/* Crisp Readable Title + Artist/Status */}
+                  <div className="min-w-0 flex-1">
                     <button
                       type="button"
                       onClick={() => onPlayItem(item.id)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#ff5a1f]/20 px-2 py-1 text-[11px] font-semibold text-[#ff8c3a] hover:bg-[#ff5a1f]/30"
-                      title="เล่นเพลงนี้เลย"
+                      className="block w-full truncate text-left text-sm font-medium text-white hover:text-[#ff8c3a]"
                     >
-                      <Play className="h-3 w-3" />
-                      เล่นเลย
+                      {item.song.title}
                     </button>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
+                      <span className="truncate max-w-[140px]">
+                        {item.song.artist || item.requestedBy}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className={`h-1.5 w-1.5 rounded-full ${status.dot}`} />
+                        <span className={status.cls}>{status.text}</span>
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Compact Right Actions + Duration */}
+                  <div className="flex shrink-0 items-center gap-1">
+                    {dur && (
+                      <span className="mr-1 hidden font-mono-tech text-xs text-slate-400 tabular-nums sm:inline">
+                        {dur}
+                      </span>
+                    )}
                     {idx > 0 && (
                       <button
                         type="button"
                         onClick={() => onPlayNext(item.id)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/15 px-2 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
-                        title="ลัดคิวไปเล่นต่อจากเพลงปัจจุบันทันที"
+                        title="ลัดคิวขึ้นเป็นเพลงถัดไป"
+                        aria-label="ลัดคิว"
+                        className="rounded-md p-1.5 text-cyan-300 transition hover:bg-white/10"
                       >
-                        <ChevronUpCircle className="h-3 w-3" />
-                        ลัดคิว
+                        <ChevronUpCircle className="h-4 w-4" />
                       </button>
                     )}
                     {formatDiffers && (
                       <button
                         type="button"
                         onClick={() => onReprocessFormat(item.id)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
-                        title={`สร้างไฟล์เพิ่มในรูปแบบ ${roomAudioFormat.toUpperCase()} (เก็บของเดิมไว้ด้วย)`}
+                        title={`สร้างไฟล์เพิ่มในรูปแบบ ${roomAudioFormat.toUpperCase()}`}
+                        aria-label="สร้างฟอร์แมตเพิ่ม"
+                        className="rounded-md p-1.5 text-amber-300 transition hover:bg-white/10"
                       >
-                        <RefreshCw className="h-3 w-3" />
-                        + สร้าง ({roomAudioFormat.toUpperCase()})
+                        <RefreshCw className="h-3.5 w-3.5" />
                       </button>
                     )}
-                  </div>
-
-                  <div className="flex items-center gap-1">
                     <button
                       type="button"
                       disabled={idx === 0}
                       onClick={() => onMove(item.id, 'move_up')}
-                      className="rounded-lg bg-white/5 p-1 text-slate-300 hover:bg-white/10 disabled:opacity-30"
                       aria-label="เลื่อนขึ้น"
+                      className="rounded-md p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white disabled:opacity-25"
                     >
                       <ArrowUp className="h-3.5 w-3.5" />
                     </button>
@@ -210,54 +325,102 @@ export function QueuePanel({
                       type="button"
                       disabled={idx === queued.length - 1}
                       onClick={() => onMove(item.id, 'move_down')}
-                      className="rounded-lg bg-white/5 p-1 text-slate-300 hover:bg-white/10 disabled:opacity-30"
                       aria-label="เลื่อนลง"
+                      className="rounded-md p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white disabled:opacity-25"
                     >
                       <ArrowDown className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => onRemove(item.id)}
-                      className="rounded-lg bg-rose-500/10 p-1 text-rose-300 hover:bg-rose-500/25"
-                      aria-label="ลบจากคิว (ย้ายไป Lane 2 แอบเก็บคลัง)"
-                      title="ลบจากคิว (ระบบจะย้ายไป Lane 2 ให้คอมที่บ้านแอบแยกเก็บเผื่อเรียกใหม่)"
+                      title="ลบจากคิว (คอมที่บ้านจะยังแอบแยกเก็บเผื่อเรียกใหม่)"
+                      aria-label="ลบจากคิว"
+                      className="rounded-md p-1.5 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
-              </div>
-            );
-          })
-        )}
+              );
+            })
+          )}
+        </div>
       </div>
 
-      {/* Lane 2 Background Wishlist Summary */}
-      <details className="mt-3 rounded-xl border border-white/10 bg-black/25 p-2.5 text-xs">
-        <summary className="flex cursor-pointer items-center justify-between font-medium text-slate-300">
-          <span className="inline-flex items-center gap-1.5">
-            <HardDrive className="h-3.5 w-3.5 text-purple-300" />
-            Lane 2 คลังแอบประมวลผล (คอมบ้านว่าง)
-          </span>
-          <span className="rounded-full bg-purple-500/20 px-2 py-0.5 font-mono-tech text-[10px] text-purple-200">
-            {wishlistCount} เพลง
-          </span>
-        </summary>
-        <p className="mt-2 text-[11px] text-slate-400">
-          เพลงที่เพื่อนลบออกจากคิวจะมาอยู่ที่นี่ให้การ์ดจอคอมที่บ้านแอบแยกเก็บลง Google Drive 5TB
-          (ไม่ส่งขึ้น Cloud GPU)
-        </p>
-        {wishlist.length > 0 && (
-          <ul className="mt-2 max-h-28 space-y-1 overflow-y-auto text-[11px] text-slate-300">
-            {wishlist.map((w) => (
-              <li key={w.id} className="flex items-center justify-between gap-2 truncate">
-                <span className="truncate">• {w.song.title}</span>
-                <span className="font-mono-tech text-[10px] text-slate-400">{w.song.status}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </details>
+      {/* TAB 2: FULL SYNCED LYRICS SHEET (Like YouTube Music "เนื้อเพลง" tab!) */}
+      <div
+        role="tabpanel"
+        aria-labelledby={tabLyricsId}
+        hidden={activeTab !== 'lyrics'}
+        className={activeTab === 'lyrics' ? 'flex min-h-0 flex-1 flex-col' : undefined}
+      >
+        <div className="studio-scroll flex-1 space-y-1 overflow-y-auto px-4 py-4">
+          {lyrics.length === 0 ? (
+            <div className="py-12 text-center">
+              <p className="text-sm font-medium text-slate-300">ยังไม่มีเนื้อเพลงซิงค์สำหรับเพลงนี้</p>
+              <p className="mt-1 text-xs text-slate-400">
+                รอแยก 4 แทร็กเสร็จ หรือกดปุ่ม &quot;ซิงค์เนื้อ → AI จับซับคอนเสิร์ต&quot; ด้านล่าง
+              </p>
+            </div>
+          ) : (
+            lyrics.map((line, idx) => {
+              const isCurrent = idx === activeLyric.activeIndex;
+              const isPast = activeLyric.activeIndex >= 0 && idx < activeLyric.activeIndex;
+              return (
+                <button
+                  key={`${line.start}-${idx}`}
+                  ref={isCurrent ? activeLyricRef : null}
+                  type="button"
+                  onClick={() => onSeekToTime?.(Math.max(0, line.start - syncOffsetMs / 1000))}
+                  className={`block w-full rounded-lg px-3 py-2 text-left text-sm leading-relaxed transition hover:bg-white/6 ${
+                    isCurrent
+                      ? 'bg-white/8 font-bold text-[#ff8c3a]'
+                      : isPast
+                        ? 'text-slate-500'
+                        : 'text-slate-200'
+                  }`}
+                >
+                  {line.text}
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* TAB 3: LANE 2 BACKGROUND WISHLIST */}
+      <div
+        role="tabpanel"
+        aria-labelledby={tabWishlistId}
+        hidden={activeTab !== 'wishlist'}
+        className={activeTab === 'wishlist' ? 'flex min-h-0 flex-1 flex-col' : undefined}
+      >
+        <div className="border-b border-white/8 px-4 py-3 text-xs text-slate-400">
+          เพลงที่ลบออกจากคิวจะถูกเก็บไว้ตรงนี้ เพื่อให้การ์ดจอคอมที่บ้านแอบแยกเก็บลง Google Drive 5TB ยามว่าง
+        </div>
+        <div className="studio-scroll flex-1 divide-y divide-white/6 overflow-y-auto">
+          {wishlist.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center text-xs text-slate-400">
+              <HardDrive className="h-6 w-6 text-slate-500" />
+              <p>ยังไม่มีเพลงที่พักไว้ในคิวพื้นหลัง</p>
+            </div>
+          ) : (
+            wishlist.map((w) => (
+              <div key={w.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-slate-200">{w.song.title}</p>
+                  <p className="truncate text-xs text-slate-400">
+                    {w.song.artist || 'ไม่ระบุศิลปิน'}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-md bg-white/8 px-2 py-0.5 font-mono-tech text-xs text-slate-300">
+                  {w.song.status}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
     </aside>
   );
 }

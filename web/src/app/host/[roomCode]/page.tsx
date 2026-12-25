@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import { ArrowLeft, QrCode, Radio, Settings, Sparkles } from 'lucide-react';
+import { ArrowLeft, QrCode, Radio, Search, Settings, Sparkles } from 'lucide-react';
 import { BandBoxMixer } from '@/components/BandBoxMixer';
 import { StagePlayer, type StagePlayerHandle } from '@/components/StagePlayer';
+import { PlayerControlBar } from '@/components/PlayerControlBar';
 import { QueuePanel } from '@/components/QueuePanel';
 import { AddSongDialog } from '@/components/AddSongDialog';
 import { QrShareDialog } from '@/components/QrShareDialog';
@@ -21,6 +22,8 @@ import {
   STEM_NAMES,
   type AudioFormat,
   type LyricsAlignmentMode,
+  type MixerFlags,
+  type MixerLevels,
   type QueueItem,
   type QueueMode,
   type RoomRecord,
@@ -76,6 +79,8 @@ export default function HostStagePage() {
   const [activeCanonicalKey, setActiveCanonicalKey] = useState<string | null>(null);
   const [lyricsAlignedByWorker, setLyricsAlignedByWorker] = useState(false);
   const [lyricsMode, setLyricsMode] = useState<LyricsAlignmentMode | null>(null);
+  const [showLyricsOverlay, setShowLyricsOverlay] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [isRealigningLyrics, setIsRealigningLyrics] = useState(false);
   const [syncSavedToCloud, setSyncSavedToCloud] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -83,16 +88,41 @@ export default function HostStagePage() {
   const [isDispatchingAi, setIsDispatchingAi] = useState(false);
   const [audioUnlockNeeded, setAudioUnlockNeeded] = useState(false);
 
-  // Mixer UI state synced from StemMixerEngine
+  // Mixer UI state synced from StemMixerEngine (4 core stems + independent 5th AI Vocals track)
   const [engineLoaded, setEngineLoaded] = useState(false);
+  const [hasAiVocalLoaded, setHasAiVocalLoaded] = useState(false);
   const [engineBackend, setEngineBackend] = useState('idle');
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [durationSec, setDurationSec] = useState(0);
-  const [levels, setLevels] = useState({ vocals: 100, guitar: 100, drums: 100, others: 100 });
-  const [muted, setMuted] = useState({ vocals: false, guitar: false, drums: false, others: false });
-  const [solo, setSolo] = useState({ vocals: false, guitar: false, drums: false, others: false });
-  const [meters, setMeters] = useState<StemMeterSnapshot>({ vocals: 0, guitar: 0, drums: 0, others: 0 });
+  const [levels, setLevels] = useState<MixerLevels>({
+    vocals: 100,
+    ai_vocals: 0,
+    guitar: 100,
+    drums: 100,
+    others: 100,
+  });
+  const [muted, setMuted] = useState<MixerFlags>({
+    vocals: false,
+    ai_vocals: false,
+    guitar: false,
+    drums: false,
+    others: false,
+  });
+  const [solo, setSolo] = useState<MixerFlags>({
+    vocals: false,
+    ai_vocals: false,
+    guitar: false,
+    drums: false,
+    others: false,
+  });
+  const [meters, setMeters] = useState<StemMeterSnapshot>({
+    vocals: 0,
+    ai_vocals: 0,
+    guitar: 0,
+    drums: 0,
+    others: 0,
+  });
   const [masterVolume, setMasterVolume] = useState(90);
   const [pitchSemitones, setPitchSemitones] = useState(0);
   const [tempoRate, setTempoRate] = useState(1.0);
@@ -141,6 +171,7 @@ export default function HostStagePage() {
     if (!eng) return;
     const st = eng.getState();
     setEngineLoaded(st.loaded);
+    setHasAiVocalLoaded(st.hasAiVocalLoaded);
     setEngineBackend(st.engineBackend);
     setIsPlaying(st.isPlaying);
     setDurationSec(st.durationSec);
@@ -557,6 +588,11 @@ export default function HostStagePage() {
     setLyricsMode(song.driveFiles?.subtitles?.mode ?? null);
     setSyncSavedToCloud(false);
     setActiveCanonicalKey(song.canonicalKey);
+    const savedCcPref =
+      typeof window !== 'undefined'
+        ? localStorage.getItem(`bandbox_cc_${song.canonicalKey}`)
+        : null;
+    setShowLyricsOverlay(savedCcPref === 'off' ? false : true);
     setMvIntroEndSec(0);
     setCurrentTimeSec(0);
     setDurationSec(song.durationSec || 0);
@@ -885,12 +921,13 @@ export default function HostStagePage() {
       setIsSwappingVoice(true);
       try {
         if (voiceId === null) {
-          if (originalVocalsBlobRef.current) {
-            await eng.replaceStemBlob('vocals', originalVocalsBlobRef.current);
+          await eng.clearAiVocal();
+          if (eng.getState().levels.vocals === 0) {
+            eng.setStemLevel('vocals', 100);
           }
           setActiveVoiceId(null);
           syncEngineSnapshot();
-          showToast('สลับกลับเป็นเสียงนักร้องต้นฉบับแล้ว');
+          showToast('ปิดแทร็กเสียงโคลน AI แล้ว');
           return;
         }
 
@@ -911,18 +948,46 @@ export default function HostStagePage() {
           voiceVocalBlobsRef.current.set(voiceId, blob);
         }
 
-        await eng.replaceStemBlob('vocals', blob);
+        await eng.setAiVocalBlob(blob);
         setActiveVoiceId(voiceId);
         syncEngineSnapshot();
         const verTag = cover?.version ? ` v${cover.version}` : '';
-        showToast(`สลับเป็นเสียง "${cover?.voiceName || voiceId}${verTag}" แบบ Real-time แล้ว!`);
+        showToast(
+          `โหลดแทร็กเสียง "${cover?.voiceName || voiceId}${verTag}" แล้ว! ปรับร้องคู่กับศิลปิน หรือกด "เสียง AI เดี่ยว" ได้เลย`
+        );
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'สลับเสียง AI ไม่สำเร็จ');
+        showToast(err instanceof Error ? err.message : 'โหลดแทร็กเสียง AI ไม่สำเร็จ');
       } finally {
         setIsSwappingVoice(false);
       }
     },
     [playing, engineLoaded, roomCode, hostToken, syncEngineSnapshot, showToast]
+  );
+
+  const handleApplyVocalBlend = useCallback(
+    (preset: 'solo_ai' | 'duet' | 'orig_only') => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      if (preset === 'solo_ai') {
+        eng.setStemLevel('vocals', 0);
+        eng.setStemLevel('ai_vocals', 100);
+        eng.setMuted('ai_vocals', false);
+        showToast('โหมดเสียง AI เดี่ยว (ศิลปิน 0% • AI 100%)');
+      } else if (preset === 'duet') {
+        eng.setStemLevel('vocals', 65);
+        eng.setStemLevel('ai_vocals', 85);
+        eng.setMuted('vocals', false);
+        eng.setMuted('ai_vocals', false);
+        showToast('โหมดร้องคู่ศิลปิน Duet (ศิลปิน 65% • AI 85%)');
+      } else {
+        eng.setStemLevel('vocals', 100);
+        eng.setStemLevel('ai_vocals', 0);
+        eng.setMuted('vocals', false);
+        showToast('โหมดศิลปินต้นฉบับ (ศิลปิน 100% • AI 0%)');
+      }
+      syncEngineSnapshot();
+    },
+    [syncEngineSnapshot, showToast]
   );
 
   const handleDeleteVoiceCover = useCallback(
@@ -994,36 +1059,156 @@ export default function HostStagePage() {
         })
     : [];
 
+  const handlePlayPause = useCallback(() => {
+    if (engineLoaded && stageMode === 'stem_ai') {
+      const eng = engineRef.current;
+      if (!eng) return;
+      void (isPlaying ? eng.pause() : eng.play()).then(() => {
+        setAudioUnlockNeeded(false);
+        syncEngineSnapshot();
+      });
+    } else if (stageYoutubeId) {
+      void engineRef.current?.unlockAudio();
+      if (isPlaying) {
+        stageRef.current?.ytPause();
+        setIsPlaying(false);
+      } else {
+        stageRef.current?.ytPlay();
+        setIsPlaying(true);
+      }
+    }
+  }, [engineLoaded, stageMode, isPlaying, stageYoutubeId, syncEngineSnapshot]);
+
+  const handleSeek = useCallback(
+    (sec: number) => {
+      const target = Math.max(0, sec);
+      setCurrentTimeSec(target);
+      if (engineLoaded && stageMode === 'stem_ai') {
+        void engineRef.current?.seek(target).then(syncEngineSnapshot);
+      }
+      if (stageYoutubeId) {
+        stageRef.current?.ytSeek(target);
+      }
+    },
+    [engineLoaded, stageMode, stageYoutubeId, syncEngineSnapshot]
+  );
+
+  const handleMasterVolumeChange = useCallback(
+    (val: number) => {
+      engineRef.current?.setMasterVolume(val);
+      if (!engineLoaded) {
+        stageRef.current?.ytSetVolume(val);
+      }
+      setMasterVolume(val);
+    },
+    [engineLoaded]
+  );
+
+  const handleToggleLyricsOverlay = useCallback(() => {
+    setShowLyricsOverlay((prev) => {
+      const next = !prev;
+      if (activeCanonicalKey) {
+        localStorage.setItem(`bandbox_cc_${activeCanonicalKey}`, next ? 'on' : 'off');
+      }
+      showToast(next ? 'เปิดเนื้อร้องคาราโอเกะแล้ว (CC ON)' : 'ปิดเนื้อร้องคาราโอเกะของเราแล้ว (CC OFF)');
+      return next;
+    });
+  }, [activeCanonicalKey, showToast]);
+
+  const handleAdjustSyncOffset = useCallback(
+    (delta: number) => {
+      setSyncOffsetMs((prev) => {
+        const next = prev + delta;
+        if (activeCanonicalKey) {
+          const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
+          localStorage.setItem(key, String(next));
+        }
+        if (playingSongRecord) {
+          persistSyncOffsetToCloud(playingSongRecord.id, next);
+        }
+        return next;
+      });
+    },
+    [activeCanonicalKey, lyricsAlignedByWorker, playingSongRecord, persistSyncOffsetToCloud]
+  );
+
+  const handleResetSyncOffset = useCallback(() => {
+    setSyncOffsetMs(0);
+    if (activeCanonicalKey) {
+      const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
+      localStorage.removeItem(key);
+    }
+    if (playingSongRecord) {
+      persistSyncOffsetToCloud(playingSongRecord.id, 0);
+    }
+  }, [activeCanonicalKey, lyricsAlignedByWorker, playingSongRecord, persistSyncOffsetToCloud]);
+
+  const handleSyncFirstLineHere = useCallback(() => {
+    if (stageLyrics.length === 0) return;
+    const next = Math.round((stageLyrics[0].start - currentTimeSecRef.current) * 1000);
+    setSyncOffsetMs(next);
+    if (activeCanonicalKey) {
+      const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
+      localStorage.setItem(key, String(next));
+    }
+    if (playingSongRecord) {
+      persistSyncOffsetToCloud(playingSongRecord.id, next);
+    }
+    showToast(`ซิงค์ท่อนแรกตรงนี้แล้ว (${(next / 1000).toFixed(1)}s) และจำค่าไว้บนคลาวด์ให้เพลงนี้!`);
+  }, [
+    stageLyrics,
+    activeCanonicalKey,
+    lyricsAlignedByWorker,
+    playingSongRecord,
+    persistSyncOffsetToCloud,
+    showToast,
+  ]);
+
+  const canRealignLyrics = Boolean(
+    playingSongRecord &&
+      playingSongRecord.status === 'ready' &&
+      stageMode === 'stem_ai' &&
+      (workerStatus ? workerStatus.homePc.online : true)
+  );
+  const canControlPlayback = engineLoaded || Boolean(stageYoutubeId);
+
   return (
-    <div className="mx-auto flex min-h-screen max-w-[1540px] flex-col gap-4 p-3 sm:p-5">
-      {/* Top Studio Header Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#131722]/90 px-4 py-3 backdrop-blur-md">
-        <div className="flex items-center gap-3">
+    <div className="mx-auto flex min-h-screen max-w-[1580px] flex-col gap-4 px-3 pb-24 pt-3 sm:px-5 sm:pt-4">
+      {/* Slim YouTube Music–Style Top Navigation Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/8 pb-3">
+        <div className="flex items-center gap-2.5">
           <Link
             href="/"
-            className="rounded-xl border border-white/10 bg-white/5 p-2 text-slate-300 hover:bg-white/10 hover:text-white"
+            className="rounded-full p-2 text-slate-300 transition hover:bg-white/10 hover:text-white"
             aria-label="กลับหน้าหลัก"
           >
             <ArrowLeft className="h-4 w-4" />
           </Link>
-          <div>
-            <div className="flex items-center gap-2">
-              <Radio className="h-4 w-4 text-[#ff5a1f]" />
-              <h1 className="font-display text-base font-bold text-white sm:text-lg">
-                {room?.name || `BandBox ${roomCode}`}
-              </h1>
-              <span className="rounded-md bg-[#ff5a1f]/20 px-2 py-0.5 font-mono-tech text-xs font-bold tracking-wider text-[#ff8c3a]">
-                ROOM: {roomCode}
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-400">
-              Host Tablet Console • IndexedDB แคชแล้ว {cacheStats.songCount} เพลง • ค่าเริ่มต้น:{' '}
-              {settings.audioFormat.toUpperCase()}
-            </p>
+          <div className="flex items-center gap-2">
+            <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#ff5a1f] text-white">
+              <Radio className="h-4 w-4" />
+            </span>
+            <h1 className="font-display text-base font-bold text-white">
+              {room?.name || `BandBox ${roomCode}`}
+            </h1>
+            <span className="rounded-md bg-white/8 px-2 py-0.5 font-mono-tech text-xs font-semibold text-slate-300">
+              {roomCode}
+            </span>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Center YouTube Music–Style Search / Add Song Trigger */}
+        <button
+          type="button"
+          onClick={() => setAddOpen(true)}
+          className="order-3 flex w-full items-center gap-2.5 rounded-full border border-white/12 bg-[#141720] px-4 py-2 text-left text-sm text-slate-400 transition hover:border-white/25 hover:bg-[#1a1d27] hover:text-slate-200 md:order-2 md:max-w-md md:flex-1"
+        >
+          <Search className="h-4 w-4 shrink-0 text-slate-400" />
+          <span className="truncate">ค้นหาเพลง YouTube หรือเลือกจากคลังพร้อมร้อง...</span>
+        </button>
+
+        {/* Right Compact Action Buttons */}
+        <div className="order-2 flex flex-wrap items-center gap-1.5 md:order-3">
           {workerStatus && (
             <button
               type="button"
@@ -1035,12 +1220,12 @@ export default function HostStagePage() {
                     }${workerStatus.homePc.tunnelConnected ? ' (Cloudflare Tunnel ✓)' : ''}`
                   : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE • เปิดแอป BandBox AI Studio บนคอมเพื่อเริ่มทำงาน (เพลงที่แยกไว้แล้วยังร้องจาก Drive ได้ปกติ)'
               }
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
                 workerStatus.homePc.online
                   ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
-                    ? 'border-amber-400/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                    : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                  : 'border-rose-400/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                    ? 'border-amber-400/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                    : 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                  : 'border-rose-400/35 bg-rose-500/12 text-rose-200 hover:bg-rose-500/20'
               }`}
             >
               <span
@@ -1055,25 +1240,25 @@ export default function HostStagePage() {
               {workerStatus.homePc.online
                 ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
                   ? 'AI: กำลังทำงาน'
-                  : 'AI แยกเสียง: ONLINE'
-                : 'AI แยกเสียง: OFFLINE'}
+                  : 'AI: ONLINE'
+                : 'AI: OFFLINE'}
             </button>
           )}
           <button
             type="button"
             onClick={() => setVoiceOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-fuchsia-400/40 bg-fuchsia-500/15 px-3.5 py-2 text-xs font-bold text-fuchsia-200 hover:bg-fuchsia-500/25"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/6 px-3 py-1.5 text-xs font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/20"
           >
-            <Sparkles className="h-4 w-4" />
-            โคลนเสียงฉัน (RVC)
+            <Sparkles className="h-3.5 w-3.5" />
+            โคลนเสียง
           </button>
           <button
             type="button"
             onClick={() => setQrOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3.5 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-500/25"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/6 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-white/12"
           >
-            <QrCode className="h-4 w-4" />
-            QR ให้เพื่อนเข้าคิว
+            <QrCode className="h-3.5 w-3.5" />
+            QR เพื่อน
           </button>
           <button
             type="button"
@@ -1082,81 +1267,50 @@ export default function HostStagePage() {
               void refreshCacheStats();
               setSettingsOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/6 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-white/12"
+            title={`แคชในเครื่อง ${cacheStats.songCount} เพลง • ค่าเริ่มต้น ${settings.audioFormat.toUpperCase()}`}
           >
-            <Settings className="h-4 w-4" />
-            ตั้งค่า ({settings.audioFormat.toUpperCase()})
+            <Settings className="h-3.5 w-3.5" />
+            ตั้งค่า
           </button>
         </div>
       </header>
 
-      {/* Main Responsive Stage + Mixer + Queue Layout */}
-      <div className="grid flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left: MV Stage + JBL BandBox Trio 4-Stem Mixer */}
+      {/* Main Responsive Stage + Mixer + YouTube Music Tabbed Queue Layout */}
+      <div className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left: Pure 16:9 Stage + JBL BandBox Trio 4-Stem Mixer */}
         <div className="flex flex-col gap-4 lg:col-span-8">
           <StagePlayer
             ref={stageRef}
             title={stageTitle}
             artist={stageArtist}
+            thumbnailUrl={playingSongRecord?.thumbnailUrl ?? null}
             youtubeId={stageYoutubeId}
             mode={stageMode}
             isPlaying={isPlaying}
             hasAudioLoaded={engineLoaded}
             currentTimeSec={currentTimeSec}
             durationSec={durationSec}
+            masterVolume={masterVolume}
             tempoRate={tempoRate}
             lyrics={stageLyrics}
+            showLyricsOverlay={showLyricsOverlay}
             syncOffsetMs={syncOffsetMs}
             lyricsMode={lyricsMode}
             isRealigningLyrics={isRealigningLyrics}
-            canRealignLyrics={Boolean(
-              playingSongRecord &&
-                playingSongRecord.status === 'ready' &&
-                stageMode === 'stem_ai' &&
-                (workerStatus ? workerStatus.homePc.online : true)
-            )}
+            canRealignLyrics={canRealignLyrics}
             syncSavedToCloud={syncSavedToCloud}
             mvIntroEndSec={mvIntroEndSec}
             statusBanner={statusBanner}
-            onPlayPause={() => {
-              if (engineLoaded && stageMode === 'stem_ai') {
-                const eng = engineRef.current;
-                if (!eng) return;
-                void (isPlaying ? eng.pause() : eng.play()).then(() => {
-                  setAudioUnlockNeeded(false);
-                  syncEngineSnapshot();
-                });
-              } else if (stageYoutubeId) {
-                void engineRef.current?.unlockAudio();
-                if (isPlaying) {
-                  stageRef.current?.ytPause();
-                  setIsPlaying(false);
-                } else {
-                  stageRef.current?.ytPlay();
-                  setIsPlaying(true);
-                }
-              }
-            }}
-            onSeek={(sec) => {
-              setCurrentTimeSec(sec);
-              if (engineLoaded && stageMode === 'stem_ai') {
-                void engineRef.current?.seek(sec).then(syncEngineSnapshot);
-              }
-              if (stageYoutubeId) {
-                stageRef.current?.ytSeek(sec);
-              }
-            }}
+            onPlayPause={handlePlayPause}
+            onSeek={handleSeek}
+            onSkipNext={() => void handleSkipNext()}
+            onMasterVolumeChange={handleMasterVolumeChange}
+            onToggleLyricsOverlay={handleToggleLyricsOverlay}
             onSkipMvIntro={() => {
-              if (mvIntroEndSec > 0) {
-                setCurrentTimeSec(mvIntroEndSec);
-                if (engineLoaded && stageMode === 'stem_ai') {
-                  void engineRef.current?.seek(mvIntroEndSec).then(syncEngineSnapshot);
-                }
-                if (stageYoutubeId) {
-                  stageRef.current?.ytSeek(mvIntroEndSec);
-                }
-              }
+              if (mvIntroEndSec > 0) handleSeek(mvIntroEndSec);
             }}
+            onFullscreenChange={setIsFullscreen}
             onYoutubeClockTick={(tick) => {
               if (!engineLoaded || stageMode === 'karaoke_direct') {
                 setCurrentTimeSec(tick.currentTimeSec);
@@ -1165,45 +1319,9 @@ export default function HostStagePage() {
               }
             }}
             onYoutubeEnded={() => void handleSkipNext()}
-            onSkipNext={() => void handleSkipNext()}
-            onAdjustSyncOffset={(delta) =>
-              setSyncOffsetMs((prev) => {
-                const next = prev + delta;
-                if (activeCanonicalKey) {
-                  const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
-                  localStorage.setItem(key, String(next));
-                }
-                if (playingSongRecord) {
-                  persistSyncOffsetToCloud(playingSongRecord.id, next);
-                }
-                return next;
-              })
-            }
-            onResetSyncOffset={() => {
-              setSyncOffsetMs(0);
-              if (activeCanonicalKey) {
-                const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
-                localStorage.removeItem(key);
-              }
-              if (playingSongRecord) {
-                persistSyncOffsetToCloud(playingSongRecord.id, 0);
-              }
-            }}
-            onSyncFirstLineHere={() => {
-              if (stageLyrics.length === 0) return;
-              const next = Math.round((stageLyrics[0].start - currentTimeSec) * 1000);
-              setSyncOffsetMs(next);
-              if (activeCanonicalKey) {
-                const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
-                localStorage.setItem(key, String(next));
-              }
-              if (playingSongRecord) {
-                persistSyncOffsetToCloud(playingSongRecord.id, next);
-              }
-              showToast(
-                `ซิงค์ท่อนแรกตรงนี้แล้ว (${(next / 1000).toFixed(1)}s) และจำค่าไว้บนคลาวด์ให้เพลงนี้!`
-              );
-            }}
+            onAdjustSyncOffset={handleAdjustSyncOffset}
+            onResetSyncOffset={handleResetSyncOffset}
+            onSyncFirstLineHere={handleSyncFirstLineHere}
             onAiRealignLyrics={() => void handleAiRealignLyrics()}
           />
 
@@ -1219,6 +1337,7 @@ export default function HostStagePage() {
             audioFormat={settings.audioFormat}
             engineBackend={engineBackend}
             engineLoaded={engineLoaded}
+            hasAiVocalLoaded={hasAiVocalLoaded}
             audioUnlockNeeded={audioUnlockNeeded}
             songStatus={playing ? (playing.song as SongRecord).status : null}
             songErrorMessage={playing ? (playing.song as SongRecord).errorMessage : null}
@@ -1243,13 +1362,7 @@ export default function HostStagePage() {
               engineRef.current?.toggleSolo(stem);
               syncEngineSnapshot();
             }}
-            onMasterVolumeChange={(val) => {
-              engineRef.current?.setMasterVolume(val);
-              if (!engineLoaded) {
-                stageRef.current?.ytSetVolume(val);
-              }
-              setMasterVolume(val);
-            }}
+            onMasterVolumeChange={handleMasterVolumeChange}
             onPitchChange={(semi) => {
               setPitchSemitones(semi);
               void engineRef.current?.setPitch(semi);
@@ -1285,13 +1398,14 @@ export default function HostStagePage() {
             activeVoiceId={activeVoiceId}
             isSwappingVoice={isSwappingVoice}
             onSelectVoice={(vid) => void handleSelectVoice(vid)}
+            onApplyVocalBlend={handleApplyVocalBlend}
             onOpenVoiceStudio={() => setVoiceOpen(true)}
             onExportFullCover={handleExportFullCover}
             localhostUpgradeUrl={localhostUpgradeUrl}
           />
         </div>
 
-        {/* Right: 2-Lane Queue Panel */}
+        {/* Right: YouTube Music Tabbed Queue / Lyrics / Wishlist Panel */}
         <div className="lg:col-span-4">
           <QueuePanel
             playing={playing}
@@ -1300,15 +1414,54 @@ export default function HostStagePage() {
             wishlist={wishlist}
             cachedKeys={cachedKeys}
             roomAudioFormat={settings.audioFormat}
+            lyrics={stageLyrics}
+            currentTimeSec={currentTimeSec}
+            syncOffsetMs={syncOffsetMs}
+            isPlaying={isPlaying}
             onAddSongClick={() => setAddOpen(true)}
             onPlayItem={(id) => void handleQueueAction('set_playing', id)}
             onPlayNext={(id) => void handleQueueAction('play_next', id)}
             onMove={(id, dir) => void handleQueueAction(dir, id)}
             onRemove={(id) => void handleQueueAction('remove', id)}
             onReprocessFormat={(id) => void handleQueueAction('reprocess_format', id)}
+            onSeekToTime={handleSeek}
           />
         </div>
       </div>
+
+      {/* Unified Sticky YouTube Music Bottom Playback Control Bar */}
+      {!isFullscreen && (
+        <PlayerControlBar
+          title={stageTitle}
+          artist={stageArtist}
+          thumbnailUrl={playingSongRecord?.thumbnailUrl ?? null}
+          mode={stageMode}
+          hasAudioLoaded={engineLoaded}
+          isPlaying={isPlaying}
+          canControlPlayback={canControlPlayback}
+          currentTimeSec={currentTimeSec}
+          durationSec={durationSec}
+          masterVolume={masterVolume}
+          isFullscreen={isFullscreen}
+          showLyricsOverlay={showLyricsOverlay}
+          hasLyrics={stageLyrics.length > 0}
+          syncOffsetMs={syncOffsetMs}
+          lyricsMode={lyricsMode}
+          isRealigningLyrics={isRealigningLyrics}
+          canRealignLyrics={canRealignLyrics}
+          syncSavedToCloud={syncSavedToCloud}
+          onPlayPause={handlePlayPause}
+          onSeek={handleSeek}
+          onSkipNext={() => void handleSkipNext()}
+          onMasterVolumeChange={handleMasterVolumeChange}
+          onToggleFullscreen={() => stageRef.current?.toggleFullscreen()}
+          onToggleLyricsOverlay={handleToggleLyricsOverlay}
+          onAdjustSyncOffset={handleAdjustSyncOffset}
+          onResetSyncOffset={handleResetSyncOffset}
+          onSyncFirstLineHere={handleSyncFirstLineHere}
+          onAiRealignLyrics={() => void handleAiRealignLyrics()}
+        />
+      )}
 
       {/* Native <dialog> Modals */}
       <AddSongDialog

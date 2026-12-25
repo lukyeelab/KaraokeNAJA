@@ -1,0 +1,428 @@
+'use client';
+
+import { useId, useRef, type CSSProperties } from 'react';
+import {
+  Captions,
+  CaptionsOff,
+  Cloud,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Music2,
+  Pause,
+  Play,
+  SkipForward,
+  SlidersHorizontal,
+  Sparkles,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type { LyricsAlignmentMode, QueueMode } from '@/lib/types';
+
+export interface PlayerControlBarProps {
+  title: string;
+  artist: string;
+  thumbnailUrl?: string | null;
+  mode: QueueMode;
+  hasAudioLoaded: boolean;
+  isPlaying: boolean;
+  canControlPlayback: boolean;
+  currentTimeSec: number;
+  durationSec: number;
+  masterVolume: number;
+  isFullscreen: boolean;
+  showLyricsOverlay: boolean;
+  hasLyrics: boolean;
+  syncOffsetMs: number;
+  lyricsMode?: LyricsAlignmentMode | null;
+  isRealigningLyrics?: boolean;
+  canRealignLyrics?: boolean;
+  syncSavedToCloud?: boolean;
+  embeddedInFullscreen?: boolean;
+  onPlayPause: () => void;
+  onSeek: (sec: number) => void;
+  onSkipNext: () => void;
+  onMasterVolumeChange: (val: number) => void;
+  onToggleFullscreen: () => void;
+  onToggleLyricsOverlay: () => void;
+  onAdjustSyncOffset: (deltaMs: number) => void;
+  onResetSyncOffset: () => void;
+  onSyncFirstLineHere?: () => void;
+  onAiRealignLyrics?: () => void;
+}
+
+function formatClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const total = Math.floor(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function PlayerControlBar({
+  title,
+  artist,
+  thumbnailUrl,
+  mode,
+  hasAudioLoaded,
+  isPlaying,
+  canControlPlayback,
+  currentTimeSec,
+  durationSec,
+  masterVolume,
+  isFullscreen,
+  showLyricsOverlay,
+  hasLyrics,
+  syncOffsetMs,
+  lyricsMode = null,
+  isRealigningLyrics = false,
+  canRealignLyrics = false,
+  syncSavedToCloud = false,
+  embeddedInFullscreen = false,
+  onPlayPause,
+  onSeek,
+  onSkipNext,
+  onMasterVolumeChange,
+  onToggleFullscreen,
+  onToggleLyricsOverlay,
+  onAdjustSyncOffset,
+  onResetSyncOffset,
+  onSyncFirstLineHere,
+  onAiRealignLyrics,
+}: PlayerControlBarProps) {
+  const syncPopoverId = useId();
+  const prevNonZeroVolRef = useRef(90);
+
+  if (masterVolume > 0) {
+    prevNonZeroVolRef.current = masterVolume;
+  }
+
+  const seekStyle = {
+    '--control-value': String(Math.min(currentTimeSec, Math.max(1, durationSec))),
+    '--attr-min': '0',
+    '--attr-max': String(Math.max(1, durationSec)),
+    '--slider-fill-color': '#ff5a1f',
+  } as CSSProperties;
+
+  const volumeStyle = {
+    '--control-value': String(masterVolume),
+    '--attr-min': '0',
+    '--attr-max': '100',
+    '--slider-fill-color': '#ffffff',
+  } as CSSProperties;
+
+  const offsetText =
+    syncOffsetMs >= 0
+      ? `+${(syncOffsetMs / 1000).toFixed(1)}s`
+      : `${(syncOffsetMs / 1000).toFixed(1)}s`;
+
+  const hasCustomOffset = Math.abs(syncOffsetMs) >= 50;
+
+  return (
+    <div
+      className={
+        embeddedInFullscreen
+          ? 'w-full shrink-0 border-t border-white/10 bg-[#0d0f15]/95 backdrop-blur-md'
+          : 'fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[#0f1118]/95 backdrop-blur-md'
+      }
+      aria-label="Playback Control Bar"
+    >
+      {/* Top-Edge Full-Width YouTube Music Seek Scrubber */}
+      <div className="-mt-[6px] w-full px-0">
+        <label className="sr-only" htmlFor={`${syncPopoverId}-seek`}>
+          เลื่อนตำแหน่งเวลาเพลง
+        </label>
+        <input
+          id={`${syncPopoverId}-seek`}
+          type="range"
+          min={0}
+          max={Math.max(1, durationSec)}
+          step={0.1}
+          value={Math.min(currentTimeSec, Math.max(1, durationSec))}
+          disabled={!canControlPlayback || durationSec <= 0}
+          onChange={(e) => onSeek(Number(e.target.value))}
+          className="ytm-seek-slider disabled:opacity-40"
+          style={seekStyle}
+        />
+      </div>
+
+      {/* Main 3-Zone YouTube Music Transport Row */}
+      <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-3 px-3 sm:px-5">
+        {/* Left: Transport + Tabular Clock */}
+        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+          <button
+            type="button"
+            onClick={onPlayPause}
+            disabled={!canControlPlayback}
+            aria-label={isPlaying ? 'หยุดชั่วคราว' : 'เล่นเพลง'}
+            title={isPlaying ? 'หยุดชั่วคราว' : 'เล่นเพลง'}
+            className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-950 transition hover:bg-slate-200 active:scale-95 disabled:opacity-35"
+          >
+            {isPlaying ? (
+              <Pause className="h-5 w-5 fill-current" />
+            ) : (
+              <Play className="ml-0.5 h-5 w-5 fill-current" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onSkipNext}
+            aria-label="ข้ามไปเพลงถัดไป"
+            title="ข้ามไปเพลงถัดไป"
+            className="flex h-9 w-9 items-center justify-center rounded-full text-slate-200 transition hover:bg-white/10 hover:text-white"
+          >
+            <SkipForward className="h-5 w-5" />
+          </button>
+
+          <span className="hidden font-mono-tech text-xs text-slate-400 tabular-nums sm:inline">
+            <span className="text-slate-200">{formatClock(currentTimeSec)}</span>
+            {' / '}
+            {formatClock(durationSec)}
+          </span>
+        </div>
+
+        {/* Center: Now Playing Thumbnail + Title & Artist (Replaces video top-left collision!) */}
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-3">
+          <div className="flex min-w-0 max-w-md items-center gap-3">
+            <div className="relative h-10 w-14 shrink-0 overflow-hidden rounded-md bg-white/8">
+              {thumbnailUrl ? (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img src={thumbnailUrl} alt={title} className="h-full w-full object-cover" />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center text-slate-500">
+                  <Music2 className="h-4 w-4" />
+                </div>
+              )}
+            </div>
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold text-white">
+                {title || 'ยังไม่ได้เลือกเพลง'}
+              </p>
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <span className="truncate">{artist || 'BandBox Karaoke'}</span>
+                {hasAudioLoaded && mode === 'stem_ai' && (
+                  <span className="hidden shrink-0 rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-xs text-emerald-300 md:inline">
+                    4-CH AI
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Right: 1-Click CC Lyrics Toggle, Sync Popover, Volume, Fullscreen */}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {/* 1-Click CC Toggle (Hides/Shows our Karaoke Lyrics Overlay!) */}
+          <button
+            type="button"
+            aria-pressed={showLyricsOverlay}
+            onClick={onToggleLyricsOverlay}
+            title={
+              showLyricsOverlay
+                ? 'ปิดเนื้อร้องคาราโอเกะของเรา (เหมาะเมื่อวิดีโอมีเนื้อร้องอยู่แล้ว)'
+                : 'เปิดเนื้อร้องคาราโอเกะของเรา'
+            }
+            className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition ${
+              showLyricsOverlay
+                ? 'bg-white/14 text-white hover:bg-white/20'
+                : 'bg-transparent text-slate-400 hover:bg-white/8 hover:text-slate-200'
+            }`}
+          >
+            {showLyricsOverlay ? (
+              <Captions className="h-4 w-4 text-white" />
+            ) : (
+              <CaptionsOff className="h-4 w-4 text-slate-400" />
+            )}
+            <span>CC</span>
+            {showLyricsOverlay && (
+              <span
+                aria-hidden="true"
+                className="absolute inset-x-2 bottom-0.5 h-0.5 rounded-full bg-[#ff5a1f]"
+              />
+            )}
+          </button>
+
+          {/* Lyrics Sync Popover Trigger (Keeps main bar clean — zero 10-button clutter!) */}
+          {mode === 'stem_ai' && (
+            <>
+              <button
+                type="button"
+                popoverTarget={syncPopoverId}
+                title="ปรับจังหวะซิงค์เนื้อร้อง หรือสั่ง AI จับซับคอนเสิร์ตใหม่"
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+                  isRealigningLyrics
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : hasCustomOffset || lyricsMode === 'concert'
+                      ? 'bg-white/10 text-amber-200 hover:bg-white/15'
+                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                {isRealigningLyrics ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-cyan-300" />
+                ) : (
+                  <SlidersHorizontal className="h-4 w-4" />
+                )}
+                <span className="hidden sm:inline">
+                  {hasCustomOffset ? offsetText : 'ซิงค์เนื้อ'}
+                </span>
+              </button>
+
+              {/* Native Popover Panel for Fine Sync & AI Concert Sync */}
+              <div
+                id={syncPopoverId}
+                popover="auto"
+                className="sync-popover"
+              >
+                <div className="space-y-3 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-white">ปรับจังหวะซิงค์เนื้อร้อง</span>
+                    <div className="flex items-center gap-1.5">
+                      {lyricsMode === 'concert' && (
+                        <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-xs font-semibold text-emerald-200">
+                          AI คอนเสิร์ต ✓
+                        </span>
+                      )}
+                      {syncSavedToCloud && (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
+                          <Cloud className="h-3.5 w-3.5" />
+                          จำค่าแล้ว
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Offset Coarse / Fine Row */}
+                  <div className="flex items-center justify-between gap-1 rounded-xl border border-white/10 bg-black/35 p-2">
+                    <button
+                      type="button"
+                      onClick={() => onAdjustSyncOffset(-5000)}
+                      className="rounded-lg bg-white/8 px-2 py-1.5 font-mono-tech text-xs text-slate-200 hover:bg-white/15"
+                    >
+                      -5s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAdjustSyncOffset(-1000)}
+                      className="rounded-lg bg-white/8 px-2 py-1.5 font-mono-tech text-xs text-slate-200 hover:bg-white/15"
+                    >
+                      -1s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAdjustSyncOffset(-100)}
+                      className="rounded-lg bg-white/8 px-2 py-1.5 font-mono-tech text-xs text-slate-200 hover:bg-white/15"
+                    >
+                      -0.1s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onResetSyncOffset}
+                      title="คลิกเพื่อรีเซ็ตเป็น 0.0s"
+                      className="min-w-[54px] rounded-lg px-1.5 py-1.5 text-center font-mono-tech text-xs font-bold text-amber-300 hover:bg-white/10"
+                    >
+                      {offsetText}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAdjustSyncOffset(100)}
+                      className="rounded-lg bg-white/8 px-2 py-1.5 font-mono-tech text-xs text-slate-200 hover:bg-white/15"
+                    >
+                      +0.1s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAdjustSyncOffset(1000)}
+                      className="rounded-lg bg-white/8 px-2 py-1.5 font-mono-tech text-xs text-slate-200 hover:bg-white/15"
+                    >
+                      +1s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAdjustSyncOffset(5000)}
+                      className="rounded-lg bg-white/8 px-2 py-1.5 font-mono-tech text-xs text-slate-200 hover:bg-white/15"
+                    >
+                      +5s
+                    </button>
+                  </div>
+
+                  {/* Quick 1-Tap & AI Concert Actions */}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {hasLyrics && onSyncFirstLineHere && (
+                      <button
+                        type="button"
+                        onClick={onSyncFirstLineHere}
+                        className="rounded-xl border border-amber-400/30 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
+                      >
+                        ท่อนแรกเริ่มตรงนี้
+                      </button>
+                    )}
+                    {onAiRealignLyrics && (
+                      <button
+                        type="button"
+                        disabled={!canRealignLyrics || isRealigningLyrics}
+                        onClick={onAiRealignLyrics}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-40"
+                      >
+                        {isRealigningLyrics ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {isRealigningLyrics ? 'AI กำลังจับซับ...' : 'AI จับซับคอนเสิร์ต'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Compact Volume Control */}
+          <div className="hidden items-center gap-1.5 md:flex">
+            <button
+              type="button"
+              onClick={() =>
+                onMasterVolumeChange(masterVolume > 0 ? 0 : prevNonZeroVolRef.current || 90)
+              }
+              aria-label={masterVolume === 0 ? 'เปิดเสียง' : 'ปิดเสียง'}
+              className="flex h-9 w-9 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              {masterVolume === 0 ? (
+                <VolumeX className="h-4 w-4 text-rose-300" />
+              ) : (
+                <Volume2 className="h-4 w-4" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={masterVolume}
+              aria-label="ระดับเสียงหลัก"
+              onChange={(e) => onMasterVolumeChange(Number(e.target.value))}
+              className="ytm-seek-slider !w-20"
+              style={volumeStyle}
+            />
+          </div>
+
+          {/* Fullscreen Toggle */}
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            aria-label={isFullscreen ? 'ออกจากเต็มจอ' : 'ขยายเต็มจอ'}
+            title={isFullscreen ? 'ออกจากเต็มจอ' : 'ขยายวิดีโอเต็มจอ'}
+            className="flex h-9 w-9 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-4 w-4" />
+            ) : (
+              <Maximize2 className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

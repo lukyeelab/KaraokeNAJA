@@ -77,6 +77,8 @@ export function VoiceCloneDialog({
   const [pitchShift, setPitchShift] = useState<number>(0);
   const [indexRate, setIndexRate] = useState<number>(0.55);
   const [addStudioReverb, setAddStudioReverb] = useState<boolean>(true);
+  const [separateBackingVocals, setSeparateBackingVocals] = useState<boolean>(true);
+  const [matchLoudness, setMatchLoudness] = useState<boolean>(true);
   const [submittingConvert, setSubmittingConvert] = useState(false);
   const [confirmDeleteCoverKey, setConfirmDeleteCoverKey] = useState<string | null>(null);
   const [deletingCoverKey, setDeletingCoverKey] = useState<string | null>(null);
@@ -142,11 +144,12 @@ export function VoiceCloneDialog({
     if (!dialog) return;
     if (open && !dialog.open) {
       dialog.showModal();
+      onRefreshRoom();
       void fetchVoices();
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [open, fetchVoices]);
+  }, [open, fetchVoices, onRefreshRoom]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -564,7 +567,10 @@ export function VoiceCloneDialog({
           pitch_shift: pitchShift,
           index_rate: indexRate,
           protect: 0.33,
+          volume_envelope: 0.25,
           add_studio_reverb: addStudioReverb,
+          separate_backing_vocals: separateBackingVocals,
+          match_loudness: matchLoudness,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -578,6 +584,21 @@ export function VoiceCloneDialog({
       }
       prevConvertingRef.current = playingSong.id;
       const vLabel = data.version ? ` (เวอร์ชัน v${data.version})` : '';
+      // Optimistically mark this song converting immediately so spinner, badge & 3s poller activate with zero lag
+      setStatusData((prev) =>
+        prev
+          ? {
+              ...prev,
+              active: {
+                ...prev.active,
+                converting_song_id: playingSong.id,
+                converting_voice_id: selectedVoiceId,
+                converting_stage: `กำลังส่งงาน${vLabel}เข้าการ์ดจอ GTX 1060...`,
+                last_error: null,
+              },
+            }
+          : prev
+      );
       onToast(`กำลังแปลงเสียงร้องทั้งเพลง${vLabel} ด้วย GTX 1060 (~40–75 วินาที)...`);
       await fetchVoices();
     } catch (err) {
@@ -620,9 +641,41 @@ export function VoiceCloneDialog({
   const isConvertingThisSong = Boolean(
     playingSong && statusData?.active?.converting_song_id === playingSong.id
   );
-  const canConvertPlayingSong = Boolean(
-    playingSong && playingSong.status === 'ready' && readyVoices.length > 0 && !isConvertingThisSong
+  const isConvertingOtherSong = Boolean(
+    statusData?.active?.converting_song_id &&
+      (!playingSong || statusData.active.converting_song_id !== playingSong.id)
   );
+  const isTrainingAnyVoice = Boolean(statusData?.active?.training_voice_id);
+  const rvcOnline = Boolean(statusData?.rvc?.ready);
+  const hasStemsReady = Boolean(
+    playingSong &&
+      (playingSong.status === 'ready' ||
+        Boolean(playingSong.driveFiles?.vocals?.fileId) ||
+        Boolean(playingSong.driveFiles?.localCached))
+  );
+  const canConvertPlayingSong = Boolean(
+    playingSong &&
+      hasStemsReady &&
+      rvcOnline &&
+      readyVoices.length > 0 &&
+      Boolean(selectedVoiceId) &&
+      !isConvertingThisSong &&
+      !isConvertingOtherSong &&
+      !isTrainingAnyVoice
+  );
+  const convertDisabledReason: string | null = isConvertingThisSong
+    ? null
+    : !playingSong
+      ? 'ยังไม่ได้เปิดเพลง — เลือกเพลงจากคิวด้านขวาก่อนครับ'
+      : !rvcOnline
+        ? 'AI Worker (RVC v2) บนคอมที่บ้านปิดอยู่ — เปิดแอป BandBox AI Studio บนคอมก่อนครับ'
+        : isTrainingAnyVoice
+          ? 'กำลังเทรนโมเดลเสียงอยู่บน GTX 1060 กรุณารอให้เทรนเสร็จก่อนครับ'
+          : isConvertingOtherSong
+            ? 'กำลังแปลงเสียงเพลงอื่นอยู่บน GTX 1060 กรุณารอให้เสร็จก่อนครับ'
+            : !hasStemsReady
+              ? `เพลงนี้ยังแยก 4 แทร็กไม่เสร็จ (สถานะ: ${playingSong.status}) — กดปุ่มแยก 4 แทร็กก่อนแล้วค่อยแปลงเสียงครับ`
+              : null;
 
   return (
     <dialog
@@ -818,50 +871,79 @@ export function VoiceCloneDialog({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-black/25 px-3 py-2 text-xs">
-                    <div className="flex items-center gap-3">
-                      <label className="flex items-center gap-2 text-slate-300">
-                        <span>Index Blend:</span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={1}
-                          step={0.05}
-                          value={indexRate}
-                          onChange={(e) => setIndexRate(Number(e.target.value))}
-                          className="w-24 accent-fuchsia-400"
-                        />
-                        <span className="font-mono-tech text-fuchsia-200">
-                          {indexRate.toFixed(2)}
-                        </span>
-                      </label>
-                      <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={addStudioReverb}
-                          onChange={(e) => setAddStudioReverb(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-fuchsia-500"
-                        />
-                        ใส่ Reverb เบาๆ ให้กลืนกับดนตรี
-                      </label>
+                  <div className="space-y-3 rounded-xl bg-black/25 px-3 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="flex items-center gap-2 text-slate-300">
+                          <span>Index Blend:</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={indexRate}
+                            onChange={(e) => setIndexRate(Number(e.target.value))}
+                            className="w-24 accent-fuchsia-400"
+                          />
+                          <span className="font-mono-tech text-fuchsia-200">
+                            {indexRate.toFixed(2)}
+                          </span>
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={addStudioReverb}
+                            onChange={(e) => setAddStudioReverb(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-fuchsia-500"
+                          />
+                          ใส่ Reverb เบาๆ ให้กลืนกับดนตรี
+                        </label>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!canConvertPlayingSong || submittingConvert}
+                        onClick={() => void handleConvertCurrentSong()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-fuchsia-500 to-[#ff5a1f] px-4 py-2 text-xs font-bold text-white shadow transition hover:brightness-110 disabled:opacity-40"
+                      >
+                        {submittingConvert || isConvertingThisSong ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Wand2 className="h-4 w-4" />
+                        )}
+                        {nextVersionForSelectedVoice > 1
+                          ? `สร้างเวอร์ชันใหม่ (v${nextVersionForSelectedVoice})`
+                          : 'สร้างเวอร์ชัน v1 ทั้งเพลง'}
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={!canConvertPlayingSong || submittingConvert}
-                      onClick={() => void handleConvertCurrentSong()}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-fuchsia-500 to-[#ff5a1f] px-4 py-2 text-xs font-bold text-white shadow transition hover:brightness-110 disabled:opacity-40"
-                    >
-                      {submittingConvert || isConvertingThisSong ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Wand2 className="h-4 w-4" />
-                      )}
-                      {nextVersionForSelectedVoice > 1
-                        ? `สร้างเวอร์ชันใหม่ (v${nextVersionForSelectedVoice})`
-                        : 'สร้างเวอร์ชัน v1 ทั้งเพลง'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-white/8 pt-2">
+                      <label className="flex cursor-pointer items-center gap-1.5 text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={separateBackingVocals}
+                          onChange={(e) => setSeparateBackingVocals(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-emerald-400"
+                        />
+                        แยกเสียงหลักออกจากคอรัสก่อนแปลง (เนียนขึ้นมากสำหรับเพลงมีคอรัส)
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5 text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={matchLoudness}
+                          onChange={(e) => setMatchLoudness(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-cyan-400"
+                        />
+                        ปรับความดัง-เบาอัตโนมัติให้เท่าต้นฉบับ
+                      </label>
+                    </div>
                   </div>
+
+                  {convertDisabledReason && (
+                    <p className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                      {convertDisabledReason}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -903,6 +985,15 @@ export function VoiceCloneDialog({
                               idx {cov.indexRate.toFixed(2)}
                             </span>
                           )}
+                          {(cov.separateBackingVocals || cov.matchLoudness) && (
+                            <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-xs font-semibold text-emerald-300">
+                              {cov.separateBackingVocals && cov.matchLoudness
+                                ? 'แยกคอรัส+บาลานซ์ ✓'
+                                : cov.separateBackingVocals
+                                  ? 'แยกคอรัส ✓'
+                                  : 'บาลานซ์ ✓'}
+                            </span>
+                          )}
                           {createdClock && (
                             <span className="font-mono-tech text-xs text-slate-500">
                               {createdClock}
@@ -922,7 +1013,7 @@ export function VoiceCloneDialog({
                                 : 'bg-fuchsia-500/20 text-fuchsia-200 hover:bg-fuchsia-500/35'
                             }`}
                           >
-                            {isActive ? 'กำลังใช้อยู่ (กลับต้นฉบับ)' : 'สลับมาใช้เสียงนี้'}
+                            {isActive ? 'กำลังเปิดในแทร็ก AI (คลิกปิด)' : 'โหลดเข้าแทร็ก AI'}
                           </button>
                           <button
                             type="button"
