@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseServerClient } from '@/lib/data/supabase-client';
 
 interface DispatchBody {
   song_id: string;
@@ -76,6 +77,47 @@ export async function POST(req: NextRequest) {
         { ok: false, error: err instanceof Error ? err.message : 'Modal dispatch failed' },
         { status: 502 }
       );
+    }
+  }
+
+  // Fallback: enqueue/reset in Supabase `background_jobs` so Home PC worker claims within ~4s
+  // (works from Vercel even without Cloudflare Tunnel or port forwarding!)
+  const sb = getSupabaseServerClient();
+  if (sb && body.song_id) {
+    try {
+      const { error: jobErr } = await sb.from('background_jobs').upsert(
+        {
+          song_id: body.song_id,
+          lane: 1,
+          priority: 10,
+          audio_format: body.audio_format ?? 'flac',
+          replace_existing: Boolean(body.replace_existing),
+          status: 'pending',
+          last_error: null,
+        },
+        { onConflict: 'song_id' }
+      );
+      if (!jobErr) {
+        let songQuery = sb
+          .from('songs_cache')
+          .update({ status: 'pending', error_message: null })
+          .eq('id', body.song_id);
+        if (!body.replace_existing) {
+          songQuery = songQuery.in('status', ['pending', 'failed']);
+        }
+        await songQuery;
+        return NextResponse.json(
+          {
+            ok: true,
+            tier: 'supabase_queue',
+            lane: 1,
+            note: 'ส่งเข้าคิวกลาง Supabase แล้ว — คอมที่บ้าน (GTX 1060) จะดึงไปแยก 4 แทร็กให้อัตโนมัติใน ~4 วินาที (~40 วิเสร็จ)',
+          },
+          { status: 202 }
+        );
+      }
+    } catch {
+      // Fall through to 503 if Supabase is temporarily unreachable
     }
   }
 

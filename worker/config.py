@@ -129,7 +129,7 @@ def load_config() -> WorkerConfig:
         whisper_compute_type=whisper_compute,
         unload_between_stages=unload_between,
         enable_lane2_idle=os.getenv("ENABLE_LANE2_IDLE", "true").strip().lower() == "true",
-        lane2_poll_interval_sec=int(os.getenv("LANE2_POLL_INTERVAL_SEC", "15")),
+        lane2_poll_interval_sec=int(os.getenv("LANE2_POLL_INTERVAL_SEC", "4")),
         worker_id=os.getenv("WORKER_ID", f"home-pc-{vram_profile}"),
         worker_auth_token=os.getenv("WORKER_AUTH_TOKEN", ""),
         gas_webapp_url=os.getenv("GAS_WEBAPP_URL", ""),

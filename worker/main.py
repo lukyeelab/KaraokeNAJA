@@ -15,6 +15,7 @@ import sys
 import traceback
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -62,6 +63,9 @@ state = {
     "busy_lane1": False,
     "busy_lane2": False,
     "current_song_id": None,
+    "supabase_poller_alive": False,
+    "last_poll_ok_at": None,
+    "last_poll_error": None,
 }
 voice_jobs_state = {
     "training_voice_id": None,
@@ -169,16 +173,41 @@ def _claim_supabase_job() -> Optional[dict]:
     if not config.supabase_url or not config.supabase_service_key:
         return None
     url = f"{config.supabase_url}/rest/v1/rpc/claim_next_job"
+    headers = {k: v for k, v in _supabase_headers().items() if k != "Prefer"}
     res = requests.post(
         url,
-        headers=_supabase_headers(),
+        headers=headers,
         json={"p_worker_id": config.worker_id, "p_allow_lane2": config.enable_lane2_idle},
         timeout=15,
     )
     if res.status_code != 200:
+        msg = f"claim_next_job HTTP {res.status_code}: {res.text[:200]}"
+        state["last_poll_error"] = msg
+        print(f"[WARN] {msg}", file=sys.stderr, flush=True)
         return None
+    state["last_poll_ok_at"] = datetime.now(timezone.utc).isoformat()
+    state["last_poll_error"] = None
     rows = res.json()
     return rows[0] if isinstance(rows, list) and rows else None
+
+
+def _reset_stale_claimed_jobs() -> None:
+    """Resets any jobs left in `claimed` status by this worker after an unexpected reboot/restart."""
+    if not config.supabase_url or not config.supabase_service_key:
+        return
+    try:
+        url = (
+            f"{config.supabase_url}/rest/v1/background_jobs"
+            f"?worker_id=eq.{config.worker_id}&status=eq.claimed"
+        )
+        requests.patch(
+            url,
+            headers=_supabase_headers(),
+            json={"status": "pending", "last_error": "Recovered after worker restart"},
+            timeout=10,
+        )
+    except Exception as exc:
+        print(f"[WARN] Failed to reset stale claimed jobs on startup: {exc}", file=sys.stderr, flush=True)
 
 
 def _safe_key(val: str) -> str:
@@ -382,57 +411,89 @@ async def _lane1_worker_loop() -> None:
 
 
 async def _lane2_idle_loop() -> None:
-    while True:
-        await asyncio.sleep(config.lane2_poll_interval_sec)
-        if not config.enable_lane2_idle or lane1_lock.locked() or not lane1_queue.empty():
-            continue
-        job = await asyncio.to_thread(_claim_supabase_job)
-        if not job:
-            continue
-        async with lane1_lock:
-            state["busy_lane2"] = True
-            state["current_song_id"] = job["song_id"]
-            work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
+    """Polls Supabase `claim_next_job` continuously (Lane 1 urgent first, Lane 2 when idle).
+
+    Allows Vercel (even without Cloudflare Tunnel) to enqueue songs that this Home PC GPU
+    claims automatically within ~4s. Hardened so sleep/wake or Wi-Fi hiccups never kill the loop.
+    """
+    state["supabase_poller_alive"] = True
+    try:
+        while True:
             try:
-                fetched = await asyncio.to_thread(
-                    fetch_audio_from_youtube,
-                    job["source_url"],
-                    work_dir,
-                    job.get("title", ""),
-                    job.get("artist", ""),
+                await asyncio.sleep(max(2, config.lane2_poll_interval_sec))
+                if lane1_lock.locked() or not lane1_queue.empty():
+                    continue
+                job = await asyncio.to_thread(_claim_supabase_job)
+                if not job:
+                    continue
+                job_lane = int(job.get("lane", 2))
+                async with lane1_lock:
+                    if job_lane == 1:
+                        state["busy_lane1"] = True
+                    else:
+                        state["busy_lane2"] = True
+                    state["current_song_id"] = job["song_id"]
+                    work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
+                    try:
+                        fetched = await asyncio.to_thread(
+                            fetch_audio_from_youtube,
+                            job["source_url"],
+                            work_dir,
+                            job.get("title", ""),
+                            job.get("artist", ""),
+                        )
+                        fmt: AudioFormat = job.get("audio_format") or config.default_audio_format
+                        await asyncio.to_thread(
+                            _run_pipeline_sync,
+                            job["song_id"],
+                            job["canonical_key"],
+                            fetched.audio_path,
+                            fetched.title,
+                            fetched.artist,
+                            fetched.duration_sec,
+                            fmt,
+                            bool(job.get("replace_existing", False)),
+                            job_lane,
+                            "home_pc",
+                        )
+                    except Exception as exc:
+                        err_msg = str(exc)[:500]
+                        traceback.print_exc(file=sys.stderr)
+                        try:
+                            await asyncio.to_thread(
+                                _update_supabase_song,
+                                job["song_id"],
+                                {"status": "failed", "error_message": err_msg},
+                            )
+                            await asyncio.to_thread(
+                                _update_supabase_job, job["song_id"], "failed", err_msg
+                            )
+                        except Exception:
+                            pass
+                    finally:
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                        state["busy_lane1"] = False
+                        state["busy_lane2"] = False
+                        state["current_song_id"] = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as loop_exc:
+                err_text = str(loop_exc)[:300]
+                state["last_poll_error"] = err_text
+                print(
+                    f"[WARN] Supabase poller transient error (retrying in 5s): {err_text}",
+                    file=sys.stderr,
+                    flush=True,
                 )
-                fmt: AudioFormat = job.get("audio_format") or config.default_audio_format
-                await asyncio.to_thread(
-                    _run_pipeline_sync,
-                    job["song_id"],
-                    job["canonical_key"],
-                    fetched.audio_path,
-                    fetched.title,
-                    fetched.artist,
-                    fetched.duration_sec,
-                    fmt,
-                    bool(job.get("replace_existing", False)),
-                    int(job.get("lane", 2)),
-                    "home_pc",
-                )
-            except Exception as exc:
-                err_msg = str(exc)[:500]
-                traceback.print_exc(file=sys.stderr)
-                await asyncio.to_thread(
-                    _update_supabase_song,
-                    job["song_id"],
-                    {"status": "failed", "error_message": err_msg},
-                )
-                await asyncio.to_thread(_update_supabase_job, job["song_id"], "failed", err_msg)
-            finally:
-                shutil.rmtree(work_dir, ignore_errors=True)
-                state["busy_lane2"] = False
-                state["current_song_id"] = None
+                await asyncio.sleep(5)
+    finally:
+        state["supabase_poller_alive"] = False
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     recover_interrupted_trainings(config)
+    await asyncio.to_thread(_reset_stale_claimed_jobs)
     lane1_task = asyncio.create_task(_lane1_worker_loop())
     lane2_task = asyncio.create_task(_lane2_idle_loop())
     yield
@@ -514,6 +575,10 @@ def health() -> dict:
         "busy_lane2": state["busy_lane2"],
         "current_song_id": state["current_song_id"],
         "lane2_idle_enabled": config.enable_lane2_idle,
+        "poll_interval_sec": config.lane2_poll_interval_sec,
+        "supabase_poller_alive": state["supabase_poller_alive"],
+        "last_poll_ok_at": state["last_poll_ok_at"],
+        "last_poll_error": state["last_poll_error"],
     }
 
 
