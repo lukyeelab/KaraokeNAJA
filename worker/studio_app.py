@@ -37,7 +37,7 @@ ASSETS_DIR = WORKER_DIR / "assets"
 ICON_ICO_PATH = ASSETS_DIR / "bandbox-studio.ico"
 ICON_PNG_PATH = ASSETS_DIR / "bandbox-studio.png"
 REGISTRY_CODE = "__WORKER_REGISTRY__"
-TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+TRYCLOUDFLARE_RE = re.compile(r"https://(?:[a-z0-9-]+\.)+trycloudflare\.com", re.IGNORECASE)
 SUPERVISOR_PORT = 8788
 
 

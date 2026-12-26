@@ -295,6 +295,17 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
         snapped = _snap_line_boundaries_to_sing_mask(lines, sing, fps, max_dur=40.0, snap_starts=False)
         self.assertLessEqual(snapped[0]["end"] - snapped[0]["start"], 11.5)
 
+    def test_trycloudflare_regex_matches_single_and_multilabel_subdomains(self) -> None:
+        from studio_app import TRYCLOUDFLARE_RE
+
+        m1 = TRYCLOUDFLARE_RE.search("|  https://foo-bar.trycloudflare.com  |")
+        self.assertIsNotNone(m1)
+        self.assertEqual(m1.group(0), "https://foo-bar.trycloudflare.com")
+
+        m2 = TRYCLOUDFLARE_RE.search("|  https://however-stuart-rogers-highs.z1.trycloudflare.com  |")
+        self.assertIsNotNone(m2)
+        self.assertEqual(m2.group(0), "https://however-stuart-rogers-highs.z1.trycloudflare.com")
+
 
 if __name__ == "__main__":
     unittest.main()
