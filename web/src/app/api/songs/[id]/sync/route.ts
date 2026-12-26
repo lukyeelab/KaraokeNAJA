@@ -60,6 +60,7 @@ export async function POST(
       roomCode?: string;
       hostToken?: string;
       mode?: 'concert' | 'auto' | 'studio';
+      customLyrics?: string;
     };
     const roomCode = String(body.roomCode || '').trim().toUpperCase();
     const hostToken = req.headers.get('x-host-token') || String(body.hostToken || '');
@@ -104,6 +105,10 @@ export async function POST(
       body.mode === 'studio' || body.mode === 'auto' || body.mode === 'concert'
         ? body.mode
         : 'concert';
+    const customLyrics =
+      typeof body.customLyrics === 'string' && body.customLyrics.trim()
+        ? body.customLyrics.trim().slice(0, 20000)
+        : undefined;
 
     const res = await fetch(`${worker.url}/realign-lyrics`, {
       method: 'POST',
@@ -116,6 +121,7 @@ export async function POST(
         audio_format: song.audioFormat || 'flac',
         youtube_id: song.youtubeId,
         mode,
+        ...(customLyrics ? { custom_lyrics: customLyrics } : {}),
       }),
       signal: AbortSignal.timeout(120000),
     });

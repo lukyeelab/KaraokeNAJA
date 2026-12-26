@@ -6,7 +6,7 @@ import {
   parseDurationTextToSec,
   parseYouTubeId,
 } from '../karaoke-detect';
-import { findActiveLyric, parseLrc } from '../lrc-parser';
+import { computeRowWipePercents, findActiveLyric, parseLrc } from '../lrc-parser';
 import {
   isThaiCombiningMark,
   shouldInsertSpaceBetween,
@@ -121,6 +121,61 @@ describe('lrc-parser', () => {
     const resumed = findActiveLyric(aligned, 190.5, 0);
     expect(resumed.isInstrumentalBreak).toBe(false);
     expect(resumed.line?.text).toBe('ถ้าเธอรักฉันจริง');
+  });
+
+  it('computes word-driven per-row orange wipe percents with pause-hold, melisma, Thai wrapping, and linear fallback', () => {
+    const pauseLine = {
+      start: 10.0,
+      end: 15.0,
+      text: 'Last Christmas I gave',
+      words: [
+        { start: 10.0, end: 11.0, text: 'Last' },
+        { start: 11.0, end: 12.0, text: 'Christmas' },
+        // 1.5s mid-line pause (12.0..13.5)
+        { start: 13.5, end: 14.0, text: 'I' },
+        { start: 14.0, end: 15.0, text: 'gave' },
+      ],
+    };
+    const singleRow = splitBalancedLyricLines(pauseLine.text, 40);
+    expect(singleRow).toHaveLength(1);
+
+    // During mid-line pause (12.5s & 13.2s): wipe holds steady at end of "Christmas"
+    const atPauseEarly = computeRowWipePercents(pauseLine, singleRow, 12.5)[0];
+    const atPauseLate = computeRowWipePercents(pauseLine, singleRow, 13.2)[0];
+    expect(atPauseEarly).toBeCloseTo(atPauseLate, 4);
+    expect(atPauseEarly).toBeGreaterThan(50);
+    expect(atPauseEarly).toBeLessThan(80);
+
+    // During held word "gave" (14.5s = halfway through 14.0..15.0): progresses smoothly past pause
+    const midLast = computeRowWipePercents(pauseLine, singleRow, 14.5)[0];
+    expect(midLast).toBeGreaterThan(atPauseLate);
+    expect(midLast).toBeLessThan(100);
+    expect(computeRowWipePercents(pauseLine, singleRow, 15.0)[0]).toBe(100);
+
+    // Multi-row Thai line with cluster-level words: Row 1 hits 100% right when Row 1 ends, Row 2 stays 0% until Row 2 begins
+    const thaiText = 'ฉันไม่เคยแม้แต่ฝัน ว่าจะได้พบเธอท่ามกลาง';
+    const thaiRows = splitBalancedLyricLines(thaiText, 24);
+    expect(thaiRows).toHaveLength(2);
+    const thaiLine = {
+      start: 20.0,
+      end: 26.0,
+      text: thaiText,
+      words: [
+        { start: 20.0, end: 22.5, text: thaiRows[0].text },
+        { start: 23.5, end: 26.0, text: thaiRows[1].text },
+      ],
+    };
+    const betweenRows = computeRowWipePercents(thaiLine, thaiRows, 23.0);
+    expect(betweenRows[0]).toBe(100);
+    expect(betweenRows[1]).toBe(0);
+    const midRow2 = computeRowWipePercents(thaiLine, thaiRows, 24.75);
+    expect(midRow2[0]).toBe(100);
+    expect(midRow2[1]).toBeCloseTo(50, 1);
+
+    // Fallback to linear progress when words array is empty
+    const noWordsLine = { start: 0, end: 4, text: 'hello world', words: [] };
+    const noWordsRows = splitBalancedLyricLines(noWordsLine.text, 30);
+    expect(computeRowWipePercents(noWordsLine, noWordsRows, 2.0)[0]).toBeCloseTo(50, 1);
   });
 });
 

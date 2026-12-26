@@ -78,6 +78,10 @@ class WorkerConfig:
     applio_dir: Path
     voices_dir: Path
 
+    @property
+    def cache_dir(self) -> Path:
+        return self.voices_dir.parent
+
 
 def load_config() -> WorkerConfig:
     raw_profile = os.getenv("VRAM_PROFILE", "6gb").strip().lower()

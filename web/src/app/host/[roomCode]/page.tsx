@@ -412,60 +412,69 @@ export default function HostStagePage() {
     [roomCode, hostToken]
   );
 
-  const handleAiRealignLyrics = useCallback(async () => {
-    const song = playing ? (playing.song as SongRecord) : null;
-    if (!song || song.status !== 'ready') return;
-    setIsRealigningLyrics(true);
-    showToast('AI กำลังจับคลื่นเสียงร้องโหมดคอนเสิร์ต (~10–25 วินาที)...');
-    try {
-      const res = await fetch(`/api/songs/${encodeURIComponent(song.id)}/sync`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(hostToken ? { 'x-host-token': hostToken } : {}),
-        },
-        body: JSON.stringify({
-          roomCode,
-          hostToken,
-          mode: 'concert',
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        lines?: number;
-        mode?: LyricsAlignmentMode;
-        subtitles?: { updatedAt?: string };
-        lyrics_synced?: SyncedLine[];
-        error?: string;
-        detail?: string;
-      };
-      if (!res.ok || !data.ok) {
-        showToast(data.error || data.detail || 'สั่ง AI จับซับคอนเสิร์ตไม่สำเร็จ');
-        return;
-      }
-      const nextLines = Array.isArray(data.lyrics_synced) ? data.lyrics_synced : [];
-      if (nextLines.length > 0) {
-        setStageLyrics(nextLines);
-        setLyricsAlignedByWorker(true);
-        setLyricsMode(data.mode || 'concert');
-        setSyncOffsetMs(0);
-        localStorage.removeItem(`bandbox_lyrics_offset_${song.canonicalKey}_aligned`);
-        await karaokeCache.updateLyrics(
-          song.canonicalKey,
-          nextLines,
-          data.subtitles?.updatedAt
-        );
-      }
-      await fetchHostQueue();
+  const handleAiRealignLyrics = useCallback(
+    async (customLyrics?: string) => {
+      const song = playing ? (playing.song as SongRecord) : null;
+      if (!song || song.status !== 'ready') return;
+      const trimmedCustom = customLyrics?.trim() || '';
+      setIsRealigningLyrics(true);
       showToast(
-        `AI จับซับคอนเสิร์ตตรงกับเสียงร้องแล้ว (${data.lines ?? nextLines.length} ท่อน) และบันทึกขึ้น Drive + Supabase เรียบร้อย!`
+        trimmedCustom
+          ? 'AI กำลังซิงค์เนื้อเพลงที่คุณวางกับคลื่นเสียงร้อง (~6–15 วินาที)...'
+          : 'AI กำลังจับคลื่นเสียงร้องทุกคำ (Forced Alignment ~6–15 วินาที)...'
       );
-    } catch {
-      showToast('เชื่อมต่อ AI Worker เพื่อจับซับไม่สำเร็จ');
-    } finally {
-      setIsRealigningLyrics(false);
-    }
-  }, [playing, roomCode, hostToken, fetchHostQueue, showToast]);
+      try {
+        const res = await fetch(`/api/songs/${encodeURIComponent(song.id)}/sync`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(hostToken ? { 'x-host-token': hostToken } : {}),
+          },
+          body: JSON.stringify({
+            roomCode,
+            hostToken,
+            mode: 'concert',
+            ...(trimmedCustom ? { customLyrics: trimmedCustom } : {}),
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          lines?: number;
+          mode?: LyricsAlignmentMode;
+          subtitles?: { updatedAt?: string };
+          lyrics_synced?: SyncedLine[];
+          error?: string;
+          detail?: string;
+        };
+        if (!res.ok || !data.ok) {
+          showToast(data.error || data.detail || 'สั่ง AI ซิงค์เสียงร้องไม่สำเร็จ');
+          return;
+        }
+        const nextLines = Array.isArray(data.lyrics_synced) ? data.lyrics_synced : [];
+        if (nextLines.length > 0) {
+          setStageLyrics(nextLines);
+          setLyricsAlignedByWorker(true);
+          setLyricsMode(data.mode || 'concert');
+          setSyncOffsetMs(0);
+          localStorage.removeItem(`bandbox_lyrics_offset_${song.canonicalKey}_aligned`);
+          await karaokeCache.updateLyrics(
+            song.canonicalKey,
+            nextLines,
+            data.subtitles?.updatedAt
+          );
+        }
+        await fetchHostQueue();
+        showToast(
+          `AI ซิงค์เนื้อร้องตรงกับคลื่นเสียงแล้ว (${data.lines ?? nextLines.length} ท่อน) และบันทึกขึ้น Drive + Supabase เรียบร้อย!`
+        );
+      } catch {
+        showToast('เชื่อมต่อ AI Worker เพื่อจับซับไม่สำเร็จ');
+      } finally {
+        setIsRealigningLyrics(false);
+      }
+    },
+    [playing, roomCode, hostToken, fetchHostQueue, showToast]
+  );
 
   const downloadAllStemsParallel = useCallback(
     async (song: SongRecord): Promise<Record<StemName, Blob>> => {
@@ -1611,7 +1620,7 @@ export default function HostStagePage() {
               onAdjustSyncOffset={handleAdjustSyncOffset}
               onResetSyncOffset={handleResetSyncOffset}
               onSyncFirstLineHere={handleSyncFirstLineHere}
-              onAiRealignLyrics={() => void handleAiRealignLyrics()}
+              onAiRealignLyrics={(custom) => void handleAiRealignLyrics(custom)}
               upcomingQueue={queued.slice(0, 6)}
               cachedKeys={cachedKeys}
               onPlayQueueItem={(id) => void handleQueueAction('set_playing', id)}

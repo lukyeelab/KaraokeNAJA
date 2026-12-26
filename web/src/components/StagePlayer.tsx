@@ -9,12 +9,10 @@ import {
   useState,
 } from 'react';
 import { Maximize2, Music2, Play } from 'lucide-react';
-import { findActiveLyric } from '@/lib/lrc-parser';
+import { computeRowWipePercents, findActiveLyric } from '@/lib/lrc-parser';
 import {
   hasThaiScript,
-  shouldInsertSpaceBetween,
   splitBalancedLyricLines,
-  splitBalancedWordRows,
 } from '@/lib/lyric-line-wrap';
 import type { LyricsAlignmentMode, QueueItem, QueueMode, SyncedLine } from '@/lib/types';
 import {
@@ -65,7 +63,7 @@ interface StagePlayerProps {
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
   onSyncFirstLineHere?: () => void;
-  onAiRealignLyrics?: () => void;
+  onAiRealignLyrics?: (customLyrics?: string) => void;
   onSkipMvIntro?: () => void;
   onFullscreenChange?: (isFs: boolean) => void;
   onYoutubeClockTick?: (tick: {
@@ -837,13 +835,19 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
   const isMiniActive = miniMode && !isFullscreen;
   const shouldRenderLyrics = showLyricsOverlay && mode === 'stem_ai' && !isMiniActive;
   const maxLyricUnits = isFullscreen ? 38 : 30;
-  const balancedWordRows =
-    shouldRenderLyrics && activeLyric.line && activeLyric.line.words.length > 0
-      ? splitBalancedWordRows(activeLyric.line.words, maxLyricUnits)
-      : [];
   const balancedTextLines =
-    shouldRenderLyrics && activeLyric.line && activeLyric.line.words.length === 0
+    shouldRenderLyrics && activeLyric.line
       ? splitBalancedLyricLines(activeLyric.line.text, maxLyricUnits)
+      : [];
+  const rowWipePercents =
+    shouldRenderLyrics && activeLyric.line && balancedTextLines.length > 0
+      ? computeRowWipePercents(
+          activeLyric.line,
+          balancedTextLines,
+          currentTimeSec,
+          syncOffsetMs,
+          activeLyric.lineProgress
+        )
       : [];
   const activeLineIsThai = activeLyric.line ? hasThaiScript(activeLyric.line.text) : false;
   const fsCursorHidden = isFullscreen && isPlaying && !fsControlsVisible;
@@ -1031,56 +1035,23 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
                       : 'text-[clamp(1.2rem,2.3vw,2.05rem)]'
                   }`}
                 >
-                  {balancedWordRows.length > 0
-                    ? balancedWordRows.map((row, rowIdx) => (
-                        <span key={`row-${rowIdx}`} className="block">
-                          {row.words.map(({ word, originalIndex }, tokenIdx) => {
-                            const sung = originalIndex <= activeLyric.activeWordIndex;
-                            const current = originalIndex === activeLyric.activeWordIndex;
-                            const prevText =
-                              tokenIdx > 0 ? row.words[tokenIdx - 1].word.text : '';
-                            const addGap =
-                              tokenIdx > 0 && shouldInsertSpaceBetween(prevText, word.text);
-                            return (
-                              <span
-                                key={`${word.start}-${originalIndex}`}
-                                className={`inline transition-colors duration-150 ${
-                                  addGap ? 'ml-[0.26em]' : ''
-                                } ${
-                                  current
-                                    ? 'text-[#ff8c3a]'
-                                    : sung
-                                      ? 'text-amber-200'
-                                      : 'text-white/92'
-                                }`}
-                              >
-                                {word.text}
-                              </span>
-                            );
-                          })}
+                  {balancedTextLines.map((row, rowIdx) => {
+                    const pct = rowWipePercents[rowIdx] ?? 0;
+                    return (
+                      <span key={`line-${rowIdx}`} className="block">
+                        <span
+                          className="bg-clip-text text-transparent"
+                          style={{
+                            backgroundImage: `linear-gradient(90deg, #ff8c3a ${pct.toFixed(
+                              1
+                            )}%, rgba(255,255,255,0.94) ${pct.toFixed(1)}%)`,
+                          }}
+                        >
+                          {row.text}
                         </span>
-                      ))
-                    : balancedTextLines.map((row, rowIdx) => {
-                        const span = Math.max(0.001, row.endRatio - row.startRatio);
-                        const pct = Math.max(
-                          0,
-                          Math.min(100, ((activeLyric.lineProgress - row.startRatio) / span) * 100)
-                        );
-                        return (
-                          <span key={`line-${rowIdx}`} className="block">
-                            <span
-                              className="bg-clip-text text-transparent"
-                              style={{
-                                backgroundImage: `linear-gradient(90deg, #ff8c3a ${pct.toFixed(
-                                  1
-                                )}%, rgba(255,255,255,0.94) ${pct.toFixed(1)}%)`,
-                              }}
-                            >
-                              {row.text}
-                            </span>
-                          </span>
-                        );
-                      })}
+                      </span>
+                    );
+                  })}
                 </p>
 
                 {activeLyric.nextLine && (

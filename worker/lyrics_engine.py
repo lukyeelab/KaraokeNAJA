@@ -18,6 +18,7 @@ import numpy as np
 import requests
 
 from config import WorkerConfig, resolve_binary
+from lyrics_forced_align import align_lines_to_vocals
 
 LRC_LINE_RE = re.compile(r"^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$")
 WORD_TAG_RE = re.compile(r"<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>\s*([^<]+)")
@@ -131,6 +132,21 @@ def parse_lrc(lrc_text: str) -> list[dict[str, Any]]:
         else:
             lines[idx]["end"] = max(lines[idx]["start"] + 0.5, lines[idx + 1]["start"])
     return lines
+
+
+def parse_custom_lyrics(raw_text: str) -> list[dict[str, Any]]:
+    """Parses user-provided per-song lyrics (either LRC with [MM:SS] tags or plain text lines)."""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    parsed_lrc = parse_lrc(text)
+    if parsed_lrc:
+        return parsed_lrc
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return [
+        {"start": idx * 4.0, "end": (idx + 1) * 4.0, "text": txt, "words": []}
+        for idx, txt in enumerate(raw_lines)
+    ]
 
 
 def _read_mono_audio(path: str) -> tuple[np.ndarray, int]:
@@ -297,10 +313,12 @@ def _snap_line_boundaries_to_sing_mask(
                     else:
                         run = 0
 
-        # Trim trailing instrumental silence from line end without chopping 2-part chorus lines
+        # Trim trailing instrumental silence from line end without stretching across solos/bleed
+        max_line_span = max(4.5, len(ln["text"]) * 0.34)
+        search_end = min(max(real_start + 0.4, anxt - 0.1), real_start + max_line_span)
         i0 = max(0, int(round(real_start * fps)))
-        i1 = min(n, int(round(max(real_start + 0.4, anxt - 0.1) * fps)))
-        real_end = min(anxt, max(real_start + 0.4, float(ln.get("end", anxt))))
+        i1 = min(n, int(round(search_end * fps)))
+        real_end = min(anxt, real_start + max_line_span, max(real_start + 0.4, float(ln.get("end", anxt))))
 
         if i1 > i0:
             seg = sing[i0:i1]
@@ -1204,8 +1222,13 @@ def align_concert_lyrics_with_whisper(
     config: WorkerConfig,
     inst_paths: list[str] | None = None,
     actual_duration_sec: float = 0.0,
+    lead_vocals_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
-    """Piecewise AI aligner for live concerts & unofficial clips with fan banter or tempo drift.
+    """2-Stage Concert AI Aligner:
+      Stage 1: Whisper (`large-v3-turbo`) discovers which lines are sung and in what order
+               (handling repeated choruses, skipped verses, and 45s+ fan banter).
+      Stage 2: CTC Forced Alignment (`MMS_FA`) locks every word & syllable directly to the
+               clean vocal waveform so melisma and pauses follow the singer tightly.
 
     Returns (aligned_lines, lyrics_source, alignment_mode) where lyrics_source is strictly
     'lrclib' or 'web_whisper' (matching Supabase CHECK constraint).
@@ -1244,6 +1267,18 @@ def align_concert_lyrics_with_whisper(
             sing_fps=fps,
         )
         if aligned and (match_ratio >= 0.18 or len(aligned) >= 6):
+            fa_res = align_lines_to_vocals(
+                aligned,
+                vocals_wav_path,
+                lead_vocals_path=lead_vocals_path,
+                allow_local_repair=False,
+                unload_after=config.unload_between_stages,
+            )
+            if fa_res is not None:
+                fa_lines, fa_meta = fa_res
+                if fa_lines and float(fa_meta.get("median_score") or 0.0) >= 0.03:
+                    return fa_lines, "lrclib", "concert"
+
             if len(sing) > 0:
                 aligned = _snap_line_boundaries_to_sing_mask(
                     aligned, sing, fps, max_dur, snap_starts=False
@@ -1262,6 +1297,20 @@ def align_concert_lyrics_with_whisper(
                     sung_only.append(seg)
             if len(sung_only) >= 4:
                 chosen = sung_only
+
+        fa_res = align_lines_to_vocals(
+            chosen,
+            vocals_wav_path,
+            lead_vocals_path=lead_vocals_path,
+            allow_local_repair=False,
+            unload_after=config.unload_between_stages,
+        )
+        if fa_res is not None:
+            fa_lines, fa_meta = fa_res
+            if fa_lines and float(fa_meta.get("median_score") or 0.0) >= 0.03:
+                return fa_lines, "web_whisper", "whisper"
+
+        if len(sing) > 0 and sing.any():
             chosen = _snap_line_boundaries_to_sing_mask(
                 chosen, sing, fps, max_dur, snap_starts=False
             )
@@ -1279,23 +1328,36 @@ def build_synced_lyrics_with_meta(
     actual_duration_sec: float = 0.0,
     inst_paths: list[str] | None = None,
     mode: Literal["auto", "studio", "concert"] = "auto",
+    lead_vocals_path: str | None = None,
+    custom_lyrics: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
-    """Runs the 3-stage lyrics waterfall + Studio/Concert vocal alignment.
+    """Runs the per-song lyrics waterfall + Forced Vocal Alignment (Studio / Concert / Custom).
 
     Returns `(lyrics_synced, lyrics_source, alignment_mode)` where:
     - `lyrics_source` is strictly one of `'lrclib' | 'web_whisper' | 'none'` (DB constraint safe)
     - `alignment_mode` is `'studio' | 'concert' | 'whisper'`
     """
-    synced_lines, plain_lyrics, studio_dur = fetch_lrclib(title, artist)
+    # Path 0: User-provided per-song custom lyrics -> align directly to this song's vocal stem
+    if custom_lyrics and custom_lyrics.strip():
+        custom_lines = parse_custom_lyrics(custom_lyrics)
+        if custom_lines:
+            if vocals_wav_path:
+                fa_res = align_lines_to_vocals(
+                    custom_lines,
+                    vocals_wav_path,
+                    lead_vocals_path=lead_vocals_path,
+                    allow_local_repair=False,
+                    unload_after=config.unload_between_stages,
+                )
+                if fa_res is not None and fa_res[0]:
+                    return fa_res[0], "lrclib", "concert"
+            return custom_lines, "lrclib", "concert"
 
-    # Explicit Concert Mode OR auto-detected live/concert/unofficial clip
-    if vocals_wav_path and (
-        mode == "concert"
-        or (
-            mode == "auto"
-            and is_likely_live_or_unofficial(title, artist, actual_duration_sec, studio_dur)
-        )
-    ):
+    synced_lines, plain_lyrics, studio_dur = fetch_lrclib(title, artist)
+    title_looks_live = bool(LIVE_CONCERT_RE.search(f"{title or ''} {artist or ''}"))
+
+    # Path 1: Genuine live/concert/acoustic/rearranged title -> Whisper structure discovery + MMS_FA
+    if vocals_wav_path and title_looks_live and mode != "studio":
         try:
             concert_lines, concert_src, concert_mode = align_concert_lyrics_with_whisper(
                 synced_lines,
@@ -1304,65 +1366,124 @@ def build_synced_lyrics_with_meta(
                 config,
                 inst_paths=inst_paths,
                 actual_duration_sec=actual_duration_sec,
+                lead_vocals_path=lead_vocals_path,
             )
             if concert_lines:
                 return concert_lines, concert_src, concert_mode
         except Exception as exc:
             print(
-                f"[WARN] Concert Whisper alignment failed, falling back to studio waveform: {exc}",
+                f"[WARN] Concert Whisper+FA alignment failed, falling back to direct forced align: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
 
-    if synced_lines:
-        # 1. Primary Studio Aligner: Cross-correlate against separated 4-stem vocal waveform
-        if vocals_wav_path:
+    # Path 2: Studio / Official MV (including MV story intros & mid-song drama cuts)
+    candidate_lines = list(synced_lines)
+    if not candidate_lines and plain_lyrics:
+        candidate_lines = parse_custom_lyrics(plain_lyrics)
+
+    if candidate_lines and vocals_wav_path:
+        wave_aligned: list[dict[str, Any]] | None = None
+        wave_conf = 0.0
+        if synced_lines:
             try:
-                aligned, confidence = _align_lyrics_to_vocal_waveform_scored(
+                wave_aligned, wave_conf = _align_lyrics_to_vocal_waveform_scored(
                     synced_lines,
                     vocals_wav_path,
                     inst_paths=inst_paths,
                     actual_duration_sec=actual_duration_sec,
                 )
-                # Auto-escalate to Concert Piecewise Mode when studio constant-shift fit is weak!
-                if mode == "auto" and confidence < 0.72:
-                    print(
-                        f"[INFO] Studio sync confidence low ({confidence:.2f}), escalating to Concert Whisper alignment...",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    try:
-                        c_lines, c_src, c_mode = align_concert_lyrics_with_whisper(
-                            synced_lines,
-                            plain_lyrics,
-                            vocals_wav_path,
-                            config,
-                            inst_paths=inst_paths,
-                            actual_duration_sec=actual_duration_sec,
-                        )
-                        if c_lines:
-                            return c_lines, c_src, c_mode
-                    except Exception as c_exc:
-                        print(
-                            f"[WARN] Auto-escalated concert alignment failed: {c_exc}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                if aligned:
-                    return aligned, "lrclib", "studio"
             except Exception as exc:
                 print(
-                    f"[WARN] Vocal waveform alignment failed, falling back to SponsorBlock: {exc}",
+                    f"[WARN] Studio waveform anchor failed: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
 
-        # 2. Fallback when no vocal stem is available: SponsorBlock MV prologue shift
+        fa_input = wave_aligned if (wave_aligned and len(wave_aligned) == len(candidate_lines)) else candidate_lines
+        dur_ref = actual_duration_sec
+        if dur_ref <= 0:
+            try:
+                _voc_tmp, _sr_tmp = _read_mono_audio(vocals_wav_path)
+                dur_ref = float(len(_voc_tmp)) / float(_sr_tmp) if _sr_tmp > 0 else 0.0
+            except Exception:
+                dur_ref = 0.0
+        dur_gap = abs(dur_ref - studio_dur) if (dur_ref > 0 and studio_dur > 0) else 999.0
+        allow_repair = bool(synced_lines and wave_aligned and wave_conf >= 0.85 and dur_gap <= 20.0)
+
+        fa_res = align_lines_to_vocals(
+            fa_input,
+            vocals_wav_path,
+            lead_vocals_path=lead_vocals_path,
+            prior_lines=wave_aligned if allow_repair else None,
+            allow_local_repair=allow_repair,
+            unload_after=config.unload_between_stages,
+        )
+        if fa_res is not None:
+            fa_lines, fa_meta = fa_res
+            med_score = float(fa_meta.get("median_score") or 0.0)
+            crushed_ratio = float(fa_meta.get("crushed_ratio") or 0.0)
+            min_med_score = 0.035 if (synced_lines and wave_conf >= 0.85) else 0.05
+            if fa_lines and med_score >= min_med_score and crushed_ratio < 0.15:
+                out_mode = "concert" if mode == "concert" else "studio"
+                return fa_lines, "lrclib", out_mode
+
+            # Unlabeled rearranged/shortened live clip -> escalate to Whisper structure discovery + MMS_FA
+            if mode != "studio":
+                print(
+                    f"[INFO] Direct forced align fit weak (median_score={med_score:.3f}, "
+                    f"crushed_ratio={crushed_ratio:.2f}), escalating to Whisper+FA concert mode...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    c_lines, c_src, c_mode = align_concert_lyrics_with_whisper(
+                        synced_lines,
+                        plain_lyrics,
+                        vocals_wav_path,
+                        config,
+                        inst_paths=inst_paths,
+                        actual_duration_sec=actual_duration_sec,
+                        lead_vocals_path=lead_vocals_path,
+                    )
+                    if c_lines:
+                        return c_lines, c_src, c_mode
+                except Exception as c_exc:
+                    print(
+                        f"[WARN] Escalated concert alignment failed: {c_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            # Even if escalated Whisper failed, prefer forced-aligned lines over unaligned fallback if non-empty
+            if fa_lines and med_score >= 0.03:
+                return fa_lines, "lrclib", ("concert" if mode == "concert" else "studio")
+
+        # Fallback if MMS_FA is disabled/unavailable
+        if wave_aligned:
+            if mode != "studio" and wave_conf < 0.72:
+                try:
+                    c_lines, c_src, c_mode = align_concert_lyrics_with_whisper(
+                        synced_lines,
+                        plain_lyrics,
+                        vocals_wav_path,
+                        config,
+                        inst_paths=inst_paths,
+                        actual_duration_sec=actual_duration_sec,
+                        lead_vocals_path=lead_vocals_path,
+                    )
+                    if c_lines:
+                        return c_lines, c_src, c_mode
+                except Exception:
+                    pass
+            return wave_aligned, "lrclib", "studio"
+
+    if synced_lines:
+        # Fallback when no vocal stem is available: SponsorBlock MV prologue shift
         intro_sec = fetch_sponsorblock_intro_sec(youtube_id)
         if intro_sec > 3.0:
             return shift_lyrics(synced_lines, intro_sec), "lrclib", "studio"
 
-        # 3. Secondary fallback: Whisper vocal onset detection
         if (
             actual_duration_sec > 0
             and studio_dur > 0
@@ -1377,6 +1498,7 @@ def build_synced_lyrics_with_meta(
 
         return synced_lines, "lrclib", "studio"
 
+    # Path 3: No LRCLIB match -> Whisper transcription on vocals + MMS_FA word refinement
     if vocals_wav_path:
         start_offset = 0.0
         sing_mask = None
@@ -1399,6 +1521,16 @@ def build_synced_lyrics_with_meta(
             start_offset_sec=start_offset,
         )
         if aligned:
+            _release_whisper_cuda()
+            fa_res = align_lines_to_vocals(
+                aligned,
+                vocals_wav_path,
+                lead_vocals_path=lead_vocals_path,
+                allow_local_repair=False,
+                unload_after=config.unload_between_stages,
+            )
+            if fa_res is not None and fa_res[0] and float(fa_res[1].get("median_score") or 0.0) >= 0.03:
+                return fa_res[0], "web_whisper", "whisper"
             if sing_mask is not None and len(sing_mask) > 0:
                 aligned = _snap_line_boundaries_to_sing_mask(
                     aligned, sing_mask, fps, actual_duration_sec or wav_dur, snap_starts=False
@@ -1406,12 +1538,8 @@ def build_synced_lyrics_with_meta(
             return aligned, "web_whisper", "whisper"
 
     if plain_lyrics:
-        raw_lines = [ln.strip() for ln in plain_lyrics.splitlines() if ln.strip()]
-        if raw_lines:
-            fallback = [
-                {"start": idx * 4.0, "end": (idx + 1) * 4.0, "text": ln, "words": []}
-                for idx, ln in enumerate(raw_lines)
-            ]
+        fallback = parse_custom_lyrics(plain_lyrics)
+        if fallback:
             return fallback, "lrclib", "studio"
 
     return [], "none", "studio"
@@ -1426,6 +1554,8 @@ def build_synced_lyrics(
     actual_duration_sec: float = 0.0,
     inst_paths: list[str] | None = None,
     mode: Literal["auto", "studio", "concert"] = "auto",
+    lead_vocals_path: str | None = None,
+    custom_lyrics: str | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     lines, source, _mode = build_synced_lyrics_with_meta(
         title,
@@ -1436,5 +1566,7 @@ def build_synced_lyrics(
         actual_duration_sec=actual_duration_sec,
         inst_paths=inst_paths,
         mode=mode,
+        lead_vocals_path=lead_vocals_path,
+        custom_lyrics=custom_lyrics,
     )
     return lines, source

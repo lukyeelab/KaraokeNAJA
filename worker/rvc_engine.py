@@ -978,7 +978,7 @@ def convert_song_vocals_sync(
                 _report("กำลังแยกเสียงร้องหลักออกจากเสียงคอรัส (UVR Karaoke)...")
                 split_lead = cached_lead if cached_lead else (work_dir / "lead_vocals.wav")
                 split_back = cached_back if cached_back else (work_dir / "backing_vocals.wav")
-                uvr_models_dir = config.cache_dir / "uvr_models"
+                uvr_models_dir = config.voices_dir.parent / "uvr_models"
                 split_cmd = [
                     sys.executable,
                     str(vocal_splitter_py),

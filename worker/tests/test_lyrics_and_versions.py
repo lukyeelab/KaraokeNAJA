@@ -14,10 +14,18 @@ WORKER_DIR = Path(__file__).resolve().parents[1]
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
+from config import load_config  # noqa: E402
 from lyrics_engine import (  # noqa: E402
     _align_lrclib_to_whisper_stream,
+    _snap_line_boundaries_to_sing_mask,
     format_synced_lyrics_to_lrc,
     is_likely_live_or_unofficial,
+    parse_custom_lyrics,
+)
+from lyrics_forced_align import (  # noqa: E402
+    _expand_numbers_for_alignment,
+    _extend_word_ends_with_envelope,
+    _tighten_melisma_outliers,
 )
 from main import _compute_next_voice_cover_version  # noqa: E402
 from vocal_postprocess import match_vocal_loudness_and_mix  # noqa: E402
@@ -191,6 +199,101 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
             verse_rms = float(np.sqrt(np.mean(out_mono[int(sr * 0.3) : int(sr * 1.7)] ** 2)))
             chorus_rms = float(np.sqrt(np.mean(out_mono[int(sr * 4.3) : int(sr * 5.7)] ** 2)))
             self.assertGreater(chorus_rms, verse_rms * 2.5)
+
+    def test_worker_config_has_cache_dir_and_rvc_has_no_missing_attrs(self) -> None:
+        cfg = load_config()
+        self.assertEqual(cfg.cache_dir, cfg.voices_dir.parent)
+        rvc_src = (WORKER_DIR / "rvc_engine.py").read_text(encoding="utf-8")
+        self.assertNotIn("config.cache_dir", rvc_src)
+
+    def test_expand_numbers_for_alignment_handles_ordinals_ints_and_thai_digits(self) -> None:
+        self.assertIn("twenty fifth", _expand_numbers_for_alignment("Long before the 25th"))
+        self.assertIn("eighteen", _expand_numbers_for_alignment("ตอนฉัน 18 ไม่คิดจะบวก"))
+        self.assertIn("สอง", _expand_numbers_for_alignment("๒๕"))
+        self.assertEqual(len(parse_custom_lyrics("บรรทัดหนึ่ง\n\nบรรทัดสอง\n")), 2)
+
+    def test_melisma_outlier_tightening_fixes_opening_melisma_pull(self) -> None:
+        # Regression for Move On แบบใด line 0: leading 'เธ','อ' latched onto 6s opening melisma at 19.6s
+        words = [
+            {"start": 19.60, "end": 19.70, "raw_start": 19.60, "raw_end": 19.70, "text": "เธ", "thai": True},
+            {"start": 19.70, "end": 19.85, "raw_start": 19.70, "raw_end": 19.85, "text": "อ", "thai": True},
+            {"start": 26.15, "end": 26.27, "raw_start": 26.15, "raw_end": 26.27, "text": "จา", "thai": True},
+            {"start": 26.27, "end": 26.41, "raw_start": 26.27, "raw_end": 26.41, "text": "ก", "thai": True},
+            {"start": 26.41, "end": 26.51, "raw_start": 26.41, "raw_end": 26.51, "text": "ฉั", "thai": True},
+            {"start": 26.51, "end": 26.71, "raw_start": 26.51, "raw_end": 26.71, "text": "น", "thai": True},
+            {"start": 26.71, "end": 26.99, "raw_start": 26.71, "raw_end": 26.99, "text": "ไป", "thai": True},
+            {"start": 26.99, "end": 27.57, "raw_start": 26.99, "raw_end": 27.57, "text": "ไก", "thai": True},
+            {"start": 27.57, "end": 28.19, "raw_start": 27.57, "raw_end": 28.19, "text": "ล", "thai": True},
+        ]
+        fixed = _tighten_melisma_outliers(words, prev_line_end=0.0)
+        self.assertGreater(fixed[0]["raw_start"], 25.5)
+        self.assertLess(fixed[0]["raw_start"], 26.15)
+        self.assertLessEqual(fixed[-1]["raw_end"] - fixed[0]["raw_start"], 3.0)
+
+        # Intra-token stretch regression: cluster 'อ' itself spans 19.70 -> 25.93 across opening melisma
+        intra_words = [
+            {"start": 19.60, "end": 19.70, "raw_start": 19.60, "raw_end": 19.70, "text": "เธ", "thai": True},
+            {"start": 19.70, "end": 25.93, "raw_start": 19.70, "raw_end": 25.93, "text": "อ", "thai": True},
+            {"start": 26.15, "end": 26.27, "raw_start": 26.15, "raw_end": 26.27, "text": "จา", "thai": True},
+            {"start": 26.27, "end": 26.41, "raw_start": 26.27, "raw_end": 26.41, "text": "ก", "thai": True},
+            {"start": 26.41, "end": 26.51, "raw_start": 26.41, "raw_end": 26.51, "text": "ฉั", "thai": True},
+            {"start": 26.51, "end": 26.71, "raw_start": 26.51, "raw_end": 26.71, "text": "น", "thai": True},
+            {"start": 26.71, "end": 26.99, "raw_start": 26.71, "raw_end": 26.99, "text": "ไป", "thai": True},
+            {"start": 26.99, "end": 27.57, "raw_start": 26.99, "raw_end": 27.57, "text": "ไก", "thai": True},
+            {"start": 27.57, "end": 28.19, "raw_start": 27.57, "raw_end": 28.19, "text": "ล", "thai": True},
+        ]
+        fixed_intra = _tighten_melisma_outliers(intra_words, prev_line_end=0.0)
+        self.assertGreater(fixed_intra[0]["raw_start"], 25.4)
+        self.assertLess(fixed_intra[0]["raw_start"], 26.0)
+        self.assertLessEqual(fixed_intra[-1]["raw_end"] - fixed_intra[0]["raw_start"], 3.0)
+
+    def test_vocal_envelope_word_end_holds_melisma_pauses_at_silence_and_caps_tail(self) -> None:
+        fps = 50
+        v_rms = np.zeros(fps * 40, dtype=np.float32)
+        # Word 0: active singing 1.0..2.2s (melisma tail), then silence 2.2..3.5s
+        v_rms[int(1.0 * fps) : int(2.2 * fps)] = 0.2
+        # Word 1: active singing 3.5..4.5s, then faint bleed much later at 15..25s
+        v_rms[int(3.5 * fps) : int(4.5 * fps)] = 0.2
+        v_rms[int(15.0 * fps) : int(25.0 * fps)] = 0.2
+
+        raw_lines = [
+            {
+                "start": 1.0,
+                "end": 4.5,
+                "text": "hello world",
+                "words": [
+                    {"start": 1.0, "end": 1.2, "raw_start": 1.0, "raw_end": 1.2, "text": "hello"},
+                    {"start": 3.5, "end": 3.8, "raw_start": 3.5, "raw_end": 3.8, "text": "world"},
+                ],
+            },
+            {
+                "start": 30.0,
+                "end": 33.0,
+                "text": "next line",
+                "words": [
+                    {"start": 30.0, "end": 31.0, "raw_start": 30.0, "raw_end": 31.0, "text": "next"},
+                    {"start": 31.0, "end": 32.0, "raw_start": 31.0, "raw_end": 32.0, "text": "line"},
+                ],
+            },
+        ]
+        res = _extend_word_ends_with_envelope(raw_lines, v_rms, v_thr=0.05, env_fps=fps, audio_dur=40.0)
+        w0, w1 = res[0]["words"]
+        # Word 0 must hold across melisma to ~2.2s, NOT stretch across silence to 3.5s
+        self.assertGreaterEqual(w0["end"], 2.15)
+        self.assertLess(w0["end"], 2.55)
+        # Line 0 must finish near ~4.6s, NEVER stretching to 25s bleed
+        self.assertLess(res[0]["end"], 5.5)
+        self.assertGreaterEqual(w1["end"], 4.4)
+
+    def test_snap_line_boundaries_never_stretches_across_25s_solo_bleed(self) -> None:
+        fps = 20
+        sing = np.ones(fps * 40, dtype=bool)  # Continuous bleed/ad-libs across entire gap
+        lines = [
+            {"start": 5.0, "end": 8.0, "text": "I'll give it to someone special", "words": []},
+            {"start": 32.0, "end": 35.0, "text": "Once bitten and twice shy", "words": []},
+        ]
+        snapped = _snap_line_boundaries_to_sing_mask(lines, sing, fps, max_dur=40.0, snap_starts=False)
+        self.assertLessEqual(snapped[0]["end"] - snapped[0]["start"], 11.5)
 
 
 if __name__ == "__main__":

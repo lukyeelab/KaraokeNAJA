@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useRef, type CSSProperties } from 'react';
+import { useId, useRef, useState, type CSSProperties } from 'react';
 import {
   AudioLines,
   Captions,
@@ -63,7 +63,7 @@ export interface PlayerControlBarProps {
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
   onSyncFirstLineHere?: () => void;
-  onAiRealignLyrics?: () => void;
+  onAiRealignLyrics?: (customLyrics?: string) => void;
 }
 
 function formatClock(sec: number): string {
@@ -119,6 +119,7 @@ export function PlayerControlBar({
 }: PlayerControlBarProps) {
   const syncPopoverId = useId();
   const prevNonZeroVolRef = useRef(90);
+  const [customLyricsText, setCustomLyricsText] = useState('');
 
   if (masterVolume > 0) {
     prevNonZeroVolRef.current = masterVolume;
@@ -475,7 +476,8 @@ export function PlayerControlBar({
                       <button
                         type="button"
                         disabled={!canRealignLyrics || isRealigningLyrics}
-                        onClick={onAiRealignLyrics}
+                        onClick={() => onAiRealignLyrics()}
+                        title="AI จับคลื่นเสียงร้องทุกคำด้วย Forced Alignment (ตรงทั้งทำนองและเสียงเอื้อน)"
                         className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-40"
                       >
                         {isRealigningLyrics ? (
@@ -483,10 +485,49 @@ export function PlayerControlBar({
                         ) : (
                           <Sparkles className="h-3.5 w-3.5" />
                         )}
-                        {isRealigningLyrics ? 'AI กำลังจับซับ...' : 'AI จับซับคอนเสิร์ต'}
+                        {isRealigningLyrics ? 'AI กำลังซิงค์...' : 'AI ซิงค์เสียงร้อง'}
                       </button>
                     )}
                   </div>
+
+                  {/* Per-Song Custom Lyrics Input (Forced Alignment directly on pasted lyrics) */}
+                  {onAiRealignLyrics && (
+                    <details className="rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs">
+                      <summary className="cursor-pointer select-none font-semibold text-slate-300 hover:text-white">
+                        วางเนื้อเพลงเฉพาะเพลงนี้ (ถ้าเนื้อไม่ตรง)
+                      </summary>
+                      <div className="mt-2 space-y-2">
+                        <textarea
+                          rows={4}
+                          value={customLyricsText}
+                          onChange={(e) => setCustomLyricsText(e.target.value)}
+                          placeholder="วางเนื้อเพลงของเวอร์ชันนี้ทีละบรรทัด..."
+                          className="w-full resize-y rounded-lg border border-white/12 bg-[#0d1018] p-2 text-xs text-white placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            !canRealignLyrics ||
+                            isRealigningLyrics ||
+                            customLyricsText.trim().length < 4
+                          }
+                          onClick={() => {
+                            const cleaned = customLyricsText.trim();
+                            if (!cleaned) return;
+                            onAiRealignLyrics(cleaned);
+                          }}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-500/20 px-3 py-1.5 text-xs font-bold text-cyan-100 ring-1 ring-cyan-400/35 transition hover:bg-cyan-500/30 disabled:opacity-40"
+                        >
+                          {isRealigningLyrics ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" />
+                          )}
+                          AI ซิงค์จากเนื้อที่วาง
+                        </button>
+                      </div>
+                    </details>
+                  )}
                 </div>
               </div>
             </>

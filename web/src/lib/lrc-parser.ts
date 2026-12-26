@@ -1,4 +1,5 @@
 import type { SyncedLine, SyncedWord } from './types';
+import { measureVisualWidth, type BalancedTextLine } from './lyric-line-wrap';
 
 const LRC_LINE_RE = /^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$/;
 const WORD_TAG_RE = /<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>\s*([^<]+)/g;
@@ -60,6 +61,190 @@ export function parseLrc(lrcText: string): SyncedLine[] {
   }
 
   return lines;
+}
+
+interface WordLayout {
+  totalW: number;
+  startW: number[];
+  endW: number[];
+}
+
+const wordLayoutCache = new WeakMap<SyncedLine, WordLayout | null>();
+
+/** Maps each timed word onto its visual-width span inside the displayed line text. */
+function getWordLayout(line: SyncedLine): WordLayout | null {
+  if (wordLayoutCache.has(line)) return wordLayoutCache.get(line) ?? null;
+  const text = line.text.trim().replace(/\s+/g, ' ');
+  const totalW = measureVisualWidth(text);
+  let layout: WordLayout | null = totalW > 0 ? { totalW, startW: [], endW: [] } : null;
+  let cursor = 0;
+  for (const w of line.words) {
+    if (!layout) break;
+    const needle = w.text.trim();
+    const pos = needle ? text.indexOf(needle, cursor) : -1;
+    if (pos < 0) {
+      layout = null;
+      break;
+    }
+    layout.startW.push(measureVisualWidth(text.slice(0, pos)));
+    layout.endW.push(measureVisualWidth(text.slice(0, pos + needle.length)));
+    cursor = pos + needle.length;
+  }
+  wordLayoutCache.set(line, layout);
+  return layout;
+}
+
+/**
+ * Karaoke wipe position (0..1, in visual width) driven by per-word sung timings, so the
+ * orange fill pauses on held notes / melisma and jumps with the singer instead of sweeping
+ * linearly across the whole line. Returns null when words can't be mapped onto the text.
+ */
+export function computeWordDrivenProgress(line: SyncedLine, t: number): number | null {
+  const layout = getWordLayout(line);
+  if (!layout || line.words.length === 0) return null;
+  let idx = -1;
+  for (let i = 0; i < line.words.length; i++) {
+    if (t >= line.words[i].start) idx = i;
+    else break;
+  }
+  if (idx < 0) return 0;
+  const w = line.words[idx];
+  const frac = Math.max(0, Math.min(1, (t - w.start) / Math.max(0.04, w.end - w.start)));
+  const pos = layout.startW[idx] + frac * (layout.endW[idx] - layout.startW[idx]);
+  const isLast = idx === line.words.length - 1;
+  return Math.max(0, Math.min(1, isLast && frac >= 1 ? 1 : pos / layout.totalW));
+}
+
+interface RowWordSpan {
+  wordIdx: number;
+  startW: number;
+  endW: number;
+}
+
+interface CachedRowMap {
+  perRow: RowWordSpan[][];
+  rowTotalW: number[];
+}
+
+const rowMapCache = new WeakMap<SyncedLine, Map<string, CachedRowMap | null>>();
+
+function getRowWordMap(line: SyncedLine, rows: BalancedTextLine[]): CachedRowMap | null {
+  if (line.words.length === 0 || rows.length === 0) return null;
+  const sig = rows.map((r) => r.text).join('\n');
+  let bySig = rowMapCache.get(line);
+  if (!bySig) {
+    bySig = new Map();
+    rowMapCache.set(line, bySig);
+  }
+  if (bySig.has(sig)) return bySig.get(sig) ?? null;
+
+  const perRow: RowWordSpan[][] = rows.map(() => []);
+  const rowTotalW = rows.map((r) => Math.max(0.001, measureVisualWidth(r.text)));
+  let rowIdx = 0;
+  let charCursor = 0;
+  let valid = true;
+
+  for (let wi = 0; wi < line.words.length; wi++) {
+    const needle = (line.words[wi].text || '').trim();
+    if (!needle) continue;
+
+    while (rowIdx < rows.length && charCursor >= rows[rowIdx].text.length) {
+      rowIdx += 1;
+      charCursor = 0;
+    }
+    if (rowIdx >= rows.length) {
+      valid = false;
+      break;
+    }
+
+    let pos = rows[rowIdx].text.indexOf(needle, charCursor);
+    if (pos < 0 && rowIdx + 1 < rows.length) {
+      const nextPos = rows[rowIdx + 1].text.indexOf(needle, 0);
+      if (nextPos >= 0) {
+        rowIdx += 1;
+        charCursor = 0;
+        pos = nextPos;
+      }
+    }
+    if (pos < 0) {
+      valid = false;
+      break;
+    }
+
+    const rowText = rows[rowIdx].text;
+    perRow[rowIdx].push({
+      wordIdx: wi,
+      startW: measureVisualWidth(rowText.slice(0, pos)),
+      endW: measureVisualWidth(rowText.slice(0, pos + needle.length)),
+    });
+    charCursor = pos + needle.length;
+  }
+
+  const result = valid ? { perRow, rowTotalW } : null;
+  bySig.set(sig, result);
+  return result;
+}
+
+/**
+ * Computes exact 0..100 orange karaoke wipe percentages for each wrapped visual row.
+ * Uses per-word/syllable vocal timings when available so the wipe pauses cleanly during
+ * mid-line breaths and stretches smoothly through held notes/melisma without pixel drift
+ * across wrapped lines. Falls back to linear `lineProgress` when `line.words` is empty.
+ */
+export function computeRowWipePercents(
+  line: SyncedLine,
+  rows: BalancedTextLine[],
+  currentTimeSec: number,
+  offsetMs = 0,
+  fallbackLineProgress?: number
+): number[] {
+  if (rows.length === 0) return [];
+  const t = currentTimeSec + offsetMs / 1000;
+  const map = getRowWordMap(line, rows);
+
+  if (map) {
+    return rows.map((_, rIdx) => {
+      const spans = map.perRow[rIdx];
+      const totalW = map.rowTotalW[rIdx];
+      if (spans.length === 0) {
+        for (let k = rIdx + 1; k < rows.length; k++) {
+          if (map.perRow[k].length > 0) {
+            return t >= line.words[map.perRow[k][0].wordIdx].start ? 100 : 0;
+          }
+        }
+        return t >= line.end ? 100 : 0;
+      }
+
+      let activeIdx = -1;
+      for (let i = 0; i < spans.length; i++) {
+        if (t >= line.words[spans[i].wordIdx].start) {
+          activeIdx = i;
+        } else {
+          break;
+        }
+      }
+      if (activeIdx < 0) return 0;
+
+      const span = spans[activeIdx];
+      const w = line.words[span.wordIdx];
+      if (t >= w.end) {
+        if (activeIdx === spans.length - 1) return 100;
+        return Math.max(0, Math.min(100, (span.endW / totalW) * 100));
+      }
+      const frac = Math.max(0, Math.min(1, (t - w.start) / Math.max(0.04, w.end - w.start)));
+      const posW = span.startW + frac * (span.endW - span.startW);
+      return Math.max(0, Math.min(100, (posW / totalW) * 100));
+    });
+  }
+
+  const lin =
+    typeof fallbackLineProgress === 'number'
+      ? fallbackLineProgress
+      : Math.max(0, Math.min(1, (t - line.start) / Math.max(0.2, line.end - line.start)));
+  return rows.map((row) => {
+    const span = Math.max(0.001, row.endRatio - row.startRatio);
+    return Math.max(0, Math.min(100, ((lin - row.startRatio) / span) * 100));
+  });
 }
 
 export interface ActiveLyricState {
@@ -147,7 +332,9 @@ export function findActiveLyric(
   }
 
   const span = Math.max(0.2, line.end - line.start);
-  const lineProgress = Math.max(0, Math.min(1, (t - line.start) / span));
+  const linearProgress = Math.max(0, Math.min(1, (t - line.start) / span));
+  const wordProgress = line.words.length > 0 ? computeWordDrivenProgress(line, t) : null;
+  const lineProgress = wordProgress ?? linearProgress;
 
   let activeWordIndex = -1;
   if (line.words.length > 0) {

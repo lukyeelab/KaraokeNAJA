@@ -103,6 +103,7 @@ class RealignLyricsRequest(BaseModel):
     audio_format: AudioFormat = "flac"
     youtube_id: Optional[str] = None
     mode: Literal["auto", "studio", "concert"] = "concert"
+    custom_lyrics: Optional[str] = None
 
 
 class SyncDriveRequest(BaseModel):
@@ -267,6 +268,12 @@ def _local_stem_path(canonical_key: str, audio_format: AudioFormat, stem: str) -
     return config.stems_cache_dir / safe_key / audio_format / f"{stem}.{ext}"
 
 
+def _local_lead_vocal_path(canonical_key: str) -> Optional[str]:
+    safe_key = _safe_key(canonical_key)
+    p = config.stems_cache_dir / safe_key / "lead_split" / "lead_vocals.flac"
+    return str(p) if p.exists() else None
+
+
 def _persist_local_stems(
     canonical_key: str,
     audio_format: AudioFormat,
@@ -370,6 +377,7 @@ def _run_pipeline_sync(
                 actual_duration_sec=duration_sec,
                 inst_paths=inst_paths,
                 mode="auto",
+                lead_vocals_path=_local_lead_vocal_path(canonical_key),
             )
         except Exception as lyrics_exc:
             print(
@@ -778,10 +786,12 @@ async def realign_lyrics(req: RealignLyricsRequest) -> dict:
             youtube_id=yt_id,
             inst_paths=inst_paths,
             mode=req.mode,
+            lead_vocals_path=_local_lead_vocal_path(req.canonical_key),
+            custom_lyrics=req.custom_lyrics,
         )
 
     async with lane1_lock:
-        state["current_task_label"] = f"กำลัง AI จับซับคอนเสิร์ต: {req.title or req.canonical_key}"
+        state["current_task_label"] = f"กำลัง AI ซิงค์เนื้อร้องตามคลื่นเสียง: {req.title or req.canonical_key}"
         try:
             lyrics_synced, lyrics_source, alignment_mode = await asyncio.to_thread(_run_realign)
         finally:

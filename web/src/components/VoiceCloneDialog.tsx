@@ -66,6 +66,12 @@ export function VoiceCloneDialog({
   const meterRafRef = useRef<number>(0);
   const heardVoiceDuringRecRef = useRef<boolean>(false);
   const prevConvertingRef = useRef<string | null>(null);
+  const onRefreshRoomRef = useRef(onRefreshRoom);
+  const onToastRef = useRef(onToast);
+  const onCloseRef = useRef(onClose);
+  onRefreshRoomRef.current = onRefreshRoom;
+  onToastRef.current = onToast;
+  onCloseRef.current = onClose;
 
   const [tab, setTab] = useState<TabId>('library');
   const [statusData, setStatusData] = useState<VoiceWorkerStatus | null>(null);
@@ -119,11 +125,12 @@ export function VoiceCloneDialog({
       // Detect conversion completion and refresh room so the new voiceCover appears immediately
       const curConv = data.active?.converting_song_id ?? null;
       if (prevConvertingRef.current && !curConv) {
-        onRefreshRoom();
+        onRefreshRoomRef.current();
         if (data.active?.last_error) {
-          onToast(`แปลงเสียงไม่สำเร็จ: ${data.active.last_error}`);
+          onToastRef.current(`แปลงเสียงไม่สำเร็จ: ${data.active.last_error}`);
+          setErrorMsg(`แปลงเสียงไม่สำเร็จ: ${data.active.last_error}`);
         } else {
-          onToast('แปลงเสียงร้องทั้งเพลงเสร็จแล้ว! กดสลับฟังหรือดาวน์โหลดได้เลย');
+          onToastRef.current('แปลงเสียงร้องทั้งเพลงเสร็จแล้ว! กดสลับฟังหรือดาวน์โหลดได้เลย');
         }
       }
       prevConvertingRef.current = curConv;
@@ -137,30 +144,30 @@ export function VoiceCloneDialog({
     } finally {
       setLoadingStatus(false);
     }
-  }, [onRefreshRoom, onToast]);
+  }, []);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
       dialog.showModal();
-      onRefreshRoom();
+      onRefreshRoomRef.current();
       void fetchVoices();
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [open, fetchVoices, onRefreshRoom]);
+  }, [open, fetchVoices]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     const handleClose = () => {
       dialog.returnValue = '';
-      onClose();
+      onCloseRef.current();
     };
     dialog.addEventListener('close', handleClose);
     return () => dialog.removeEventListener('close', handleClose);
-  }, [onClose]);
+  }, []);
 
   // Poll every 3s while dialog is open and training/converting is active
   const hasActiveJob = Boolean(
@@ -801,6 +808,15 @@ export function VoiceCloneDialog({
                   ทำงานพื้นหลังบนการ์ดจอ GTX 1060 อัตโนมัติ — คุณสามารถกดปิดหน้าต่างนี้ไปร้องหรือเปลี่ยนเพลงอื่นต่อได้เลย พอเสร็จแล้วเวอร์ชันเสียงใหม่จะขึ้นในแถบ AI VOCALS ให้ทันทีครับ
                 </p>
               )}
+
+              {!errorMsg &&
+                !isConvertingThisSong &&
+                !isConvertingOtherSong &&
+                statusData?.active?.last_error && (
+                  <div className="mb-3 rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+                    งานแปลงเสียงล่าสุดไม่สำเร็จ: {statusData.active.last_error}
+                  </div>
+                )}
 
               {readyVoices.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-white/15 bg-black/25 p-4 text-center text-xs text-slate-300">
