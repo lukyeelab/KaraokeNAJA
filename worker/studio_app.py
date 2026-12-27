@@ -240,6 +240,70 @@ def _query_nvidia_smi() -> dict[str, Any]:
     return query_nvidia_gpu_live()
 
 
+def _classify_tunnel_error(line: str) -> tuple[str | None, bool]:
+    """Extracts a concise Thai diagnosis from a cloudflared log line + whether it's a 429 rate-limit."""
+    low = str(line or "").lower()
+    if not low.strip():
+        return None, False
+    if "429" in low or "too many requests" in low or "rate limit" in low:
+        return (
+            "Cloudflare จำกัดคำขอชั่วคราว (429) — จะรอ 45 วิแล้วเชื่อมใหม่อัตโนมัติ",
+            True,
+        )
+    if ("quic" in low or "udp" in low) and any(
+        k in low for k in ("err", "failed", "timeout", "deadline", "refused")
+    ):
+        return (
+            "ติดบล็อก QUIC (UDP) — จะสลับเป็น HTTP/2 (TCP 443 + IPv4) ให้อัตโนมัติ",
+            False,
+        )
+    if "failed to request quick tunnel" in low:
+        return (
+            "ขอ Quick Tunnel จาก Cloudflare ไม่สำเร็จ — จะลองเชื่อมใหม่อัตโนมัติ",
+            False,
+        )
+    if any(k in low for k in ("context deadline exceeded", "i/o timeout", "no such host")):
+        return (
+            "เชื่อมต่อ Cloudflare ช้าผิดปกติ/DNS ไม่ตอบสนอง — กำลังลอง HTTP/2 (IPv4)",
+            False,
+        )
+    if "err " in low and any(k in low for k in ("dial", "connect", "handshake", "tls", "wsarecv", "eof")):
+        return (
+            "เชื่อมต่อ Cloudflare Edge ไม่สำเร็จ — กำลังสลับเป็น HTTP/2 (TCP 443)",
+            False,
+        )
+    return None, False
+
+
+def _measure_local_stems_cache() -> dict[str, Any]:
+    stems_root = CACHE_DIR / "stems"
+    total_bytes = 0
+    folder_count = 0
+    if stems_root.exists():
+        try:
+            for child in stems_root.iterdir():
+                if child.is_dir():
+                    folder_count += 1
+                    for f in child.rglob("*"):
+                        if f.is_file():
+                            try:
+                                total_bytes += f.stat().st_size
+                            except OSError:
+                                pass
+                elif child.is_file():
+                    try:
+                        total_bytes += child.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return {
+        "stemBytes": total_bytes,
+        "stemMb": round(total_bytes / (1024 * 1024), 1),
+        "stemFolders": folder_count,
+    }
+
+
 class StudioSupervisor:
     def __init__(self) -> None:
         self.env_cfg = _load_env_file()
@@ -258,12 +322,20 @@ class StudioSupervisor:
         self.tunnel_status = "offline"  # offline | connecting | online | unavailable
         self.tunnel_url: str | None = None
         self.tunnel_mode = "quick"
+        self.tunnel_protocol = "auto"
+        self.tunnel_error: str | None = None
+        self.tunnel_started_at = 0.0
+        self.tunnel_next_retry_at = 0.0
+        self.tunnel_fail_count = 0
+        self.tunnel_rate_limited = False
+        self.tunnel_retry_scheduled = False
         self.last_error: str | None = None
 
         self.health_cache: dict[str, Any] = {}
         self.voices_cache: dict[str, Any] = {}
         self.gpu_stats: dict[str, Any] = _query_nvidia_smi()
         self.queue_counts: dict[str, int] = {"pending": 0, "ready": 0}
+        self.local_cache_stats: dict[str, Any] = _measure_local_stems_cache()
         self.cluster_workers: list[dict[str, Any]] = []
         self.last_counts_at = 0.0
         self.last_presence_at: str | None = None
@@ -776,42 +848,179 @@ class StudioSupervisor:
                                 changed = self.tunnel_url != found_url
                                 self.tunnel_url = found_url
                                 self.tunnel_status = "online"
+                                self.tunnel_error = None
+                                self.tunnel_fail_count = 0
+                                self.tunnel_rate_limited = False
+                                self.tunnel_next_retry_at = 0.0
+                                self.tunnel_retry_scheduled = False
                             if changed:
+                                proto_tag = (
+                                    " [HTTP/2]"
+                                    if getattr(self, "tunnel_protocol", "auto") == "http2"
+                                    else ""
+                                )
                                 self._add_activity(
-                                    f"เชื่อมต่อ Cloudflare Tunnel สำเร็จ ({found_url.replace('https://', '')})",
+                                    f"เชื่อมต่อ Cloudflare Tunnel สำเร็จ{proto_tag} ({found_url.replace('https://', '')})",
                                     "success",
                                 )
                                 threading.Thread(
                                     target=self._publish_supabase_presence, args=(True,), daemon=True
                                 ).start()
+                        else:
+                            err_msg, is_rl = _classify_tunnel_error(line)
+                            if err_msg:
+                                with self.lock:
+                                    self.tunnel_error = err_msg
+                                    if is_rl:
+                                        self.tunnel_rate_limited = True
         except Exception:
             pass
 
     def _find_cloudflared(self) -> Path | None:
         local_bin = BIN_DIR / "cloudflared.exe"
-        if local_bin.exists():
+        if local_bin.exists() and local_bin.stat().st_size > 1_000_000:
             return local_bin
         import shutil
 
         found = shutil.which("cloudflared")
         return Path(found) if found else None
 
-    def _build_cloudflared_cmd(self, cf_bin: Path) -> tuple[list[str], str, str | None]:
+    def _ensure_cloudflared(self) -> Path | None:
+        cf_bin = self._find_cloudflared()
+        if cf_bin is None and os.name == "nt":
+            BIN_DIR.mkdir(parents=True, exist_ok=True)
+            target = BIN_DIR / "cloudflared.exe"
+            tmp_part = BIN_DIR / "cloudflared.exe.part"
+            self._add_activity("ไม่พบ cloudflared.exe — กำลังดาวน์โหลดอัตโนมัติ...", "info")
+            try:
+                url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+                with requests.get(url, stream=True, timeout=90) as r:
+                    r.raise_for_status()
+                    with tmp_part.open("wb") as fh:
+                        for chunk in r.iter_content(chunk_size=1024 * 512):
+                            if chunk:
+                                fh.write(chunk)
+                if tmp_part.exists() and tmp_part.stat().st_size > 1_000_000:
+                    os.replace(tmp_part, target)
+                    cf_bin = target
+                    self._add_activity("ดาวน์โหลด cloudflared.exe สำเร็จแล้ว", "success")
+                else:
+                    tmp_part.unlink(missing_ok=True)
+            except Exception as exc:
+                try:
+                    tmp_part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                with self.lock:
+                    self.tunnel_error = f"ดาวน์โหลด cloudflared.exe ไม่สำเร็จ: {str(exc)[:120]}"
+                self._add_log("CF", f"Auto-download cloudflared failed: {exc}")
+
+        # Strip Windows Mark-of-the-Web (Zone.Identifier) if copied over LAN/SMB or extracted from zip
+        if cf_bin is not None and os.name == "nt":
+            try:
+                os.remove(f"{cf_bin}:Zone.Identifier")
+            except OSError:
+                pass
+        return cf_bin
+
+    def _build_cloudflared_cmd(
+        self, cf_bin: Path, protocol: str = "auto", edge_ip: str = "auto"
+    ) -> tuple[list[str], str, str | None]:
         """Builds cloudflared command. Helpers NEVER reuse PC #1's copied Named Tunnel token."""
         role = str(self.node_cfg.get("role") or "primary").strip().lower()
         cf_token = self.env_cfg.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
         cf_public = self.env_cfg.get("CLOUDFLARE_PUBLIC_URL", "").strip()
+        extra_flags: list[str] = []
+        if protocol == "http2":
+            extra_flags.extend(["--protocol", "http2"])
+        if edge_ip in ("4", "6"):
+            extra_flags.extend(["--edge-ip-version", edge_ip])
+
         if role == "primary" and cf_token:
             return (
-                [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", cf_token],
+                [str(cf_bin), "tunnel", "--no-autoupdate", *extra_flags, "run", "--token", cf_token],
                 "named",
                 cf_public.rstrip("/") if cf_public else None,
             )
         return (
-            [str(cf_bin), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8787"],
+            [str(cf_bin), "tunnel", "--no-autoupdate", *extra_flags, "--url", "http://127.0.0.1:8787"],
             "quick",
             None,
         )
+
+    def _launch_tunnel(self, force_http2: bool = False) -> bool:
+        with self.lock:
+            old_tp = self.tunnel_proc
+            self.tunnel_proc = None
+            fail_cnt = int(getattr(self, "tunnel_fail_count", 0))
+        if old_tp is not None:
+            _kill_process_tree(old_tp)
+
+        cf_bin = self._ensure_cloudflared()
+        if not cf_bin:
+            with self.lock:
+                self.tunnel_status = "unavailable"
+                if not self.tunnel_error:
+                    self.tunnel_error = "ไม่พบไฟล์ cloudflared.exe (ตรวจสอบ Antivirus/เน็ต)"
+            self._add_activity("ไม่พบไฟล์ cloudflared.exe (ทำงานโหมดคิว Supabase เท่านั้น)", "warn")
+            return False
+
+        use_http2 = force_http2 or fail_cnt >= 1
+        protocol = "http2" if use_http2 else "auto"
+        edge_ip = "4" if use_http2 else "auto"
+        cf_cmd, cf_mode, initial_url = self._build_cloudflared_cmd(
+            cf_bin, protocol=protocol, edge_ip=edge_ip
+        )
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            tunnel_proc = subprocess.Popen(
+                cf_cmd,
+                cwd=str(WORKER_DIR),
+                env=self.child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creation_flags,
+            )
+        except Exception as exc:
+            with self.lock:
+                self.tunnel_status = "unavailable"
+                self.tunnel_error = f"เปิด cloudflared.exe ไม่ได้: {str(exc)[:140]}"
+            self._add_activity(f"เปิด Cloudflare Tunnel ไม่สำเร็จ: {str(exc)[:100]}", "error")
+            return False
+
+        with self.lock:
+            self.tunnel_proc = tunnel_proc
+            self.tunnel_mode = cf_mode
+            self.tunnel_protocol = protocol
+            self.tunnel_started_at = time.monotonic()
+            self.tunnel_retry_scheduled = False
+            if initial_url:
+                self.tunnel_url = initial_url
+                self.tunnel_status = "online"
+            else:
+                self.tunnel_url = None
+                self.tunnel_status = "connecting"
+
+        threading.Thread(
+            target=self._stream_pipe, args=(tunnel_proc, "CF", True), daemon=True
+        ).start()
+        return True
+
+    def reconnect_tunnel(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.desired_running:
+                return {"ok": False, "error": "กรุณากดเปิดระบบ AI ก่อนเชื่อม Tunnel ครับ"}
+            self.tunnel_next_retry_at = 0.0
+            self.tunnel_rate_limited = False
+            self.tunnel_error = None
+            self.tunnel_retry_scheduled = False
+            self.tunnel_fail_count = max(1, int(getattr(self, "tunnel_fail_count", 0)))
+        self._add_activity("กำลังเชื่อม Cloudflare Tunnel ใหม่ด้วยโหมด HTTP/2 (TCP 443 + IPv4)...", "info")
+        ok = self._launch_tunnel(force_http2=True)
+        return {"ok": ok, "state": self.get_state()}
 
     def start_services(self) -> dict[str, Any]:
         with self.lock:
@@ -822,6 +1031,11 @@ class StudioSupervisor:
             self.last_error = None
             self.tunnel_url = None
             self.tunnel_status = "connecting"
+            self.tunnel_error = None
+            self.tunnel_fail_count = 0
+            self.tunnel_rate_limited = False
+            self.tunnel_next_retry_at = 0.0
+            self.tunnel_retry_scheduled = False
 
         gpu_label = self.gpu_stats.get("name") or "GPU"
         role_label = "เครื่องหลัก" if self.node_cfg.get("role") == "primary" else "เครื่องช่วย"
@@ -859,35 +1073,7 @@ class StudioSupervisor:
             target=self._stream_pipe, args=(worker_proc, "AI", False), daemon=True
         ).start()
 
-        cf_bin = self._find_cloudflared()
-        if cf_bin:
-            cf_cmd, cf_mode, initial_url = self._build_cloudflared_cmd(cf_bin)
-            with self.lock:
-                self.tunnel_mode = cf_mode
-                if initial_url:
-                    self.tunnel_url = initial_url
-                    self.tunnel_status = "online"
-
-            tunnel_proc = subprocess.Popen(
-                cf_cmd,
-                cwd=str(WORKER_DIR),
-                env=self.child_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creation_flags,
-            )
-            with self.lock:
-                self.tunnel_proc = tunnel_proc
-            threading.Thread(
-                target=self._stream_pipe, args=(tunnel_proc, "CF", True), daemon=True
-            ).start()
-        else:
-            with self.lock:
-                self.tunnel_status = "unavailable"
-            self._add_activity("ไม่พบไฟล์ cloudflared.exe (ทำงานโหมดคิว Supabase เท่านั้น)", "warn")
+        self._launch_tunnel(force_http2=False)
 
         return self.get_state()
 
@@ -970,6 +1156,45 @@ class StudioSupervisor:
         except Exception as exc:
             return {"ok": False, "error": f"เชื่อมต่อ AI Worker ไม่สำเร็จ: {exc}"}
 
+    def purge_local_stem_cache(self) -> dict[str, Any]:
+        headers = {}
+        tok = self.env_cfg.get("WORKER_AUTH_TOKEN", "")
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        try:
+            r = requests.post(
+                "http://127.0.0.1:8787/cache/purge-synced",
+                headers=headers,
+                timeout=60,
+            )
+            data = r.json() if r.content else {}
+            if r.status_code == 200 and data.get("ok"):
+                freed_mb = float(data.get("freedMb") or 0.0)
+                purged_songs = int(data.get("purgedSongs") or 0)
+                kept_unsynced = int(data.get("keptUnsynced") or 0)
+                with self.lock:
+                    self.local_cache_stats = _measure_local_stems_cache()
+                if purged_songs > 0:
+                    msg = f"ล้างแคชเพลงที่ขึ้น Drive แล้ว {purged_songs} เพลง (คืนพื้นที่ {freed_mb:.1f} MB)"
+                    self._add_activity(msg, "success")
+                elif kept_unsynced > 0:
+                    msg = f"ไม่มีไฟล์ที่ขึ้น Drive ค้างอยู่ (เก็บไฟล์ที่ยังไม่ขึ้น Drive ไว้ {kept_unsynced} เพลง)"
+                    self._add_activity(msg, "info")
+                else:
+                    msg = "พื้นที่แคชเสียงในเครื่องสะอาดเรียบร้อยแล้ว (0 MB)"
+                    self._add_activity(msg, "info")
+                return {
+                    "ok": True,
+                    "freedMb": freed_mb,
+                    "purgedSongs": purged_songs,
+                    "keptUnsynced": kept_unsynced,
+                    "message": msg,
+                    "state": self.get_state(),
+                }
+            return {"ok": False, "error": data.get("detail") or "ล้างแคชไม่สำเร็จ"}
+        except Exception as exc:
+            return {"ok": False, "error": f"เชื่อมต่อ AI Worker ไม่สำเร็จ: {exc}"}
+
     def _poll_local_worker(self) -> bool:
         try:
             r = requests.get("http://127.0.0.1:8787/health", timeout=3)
@@ -1024,41 +1249,62 @@ class StudioSupervisor:
                 if now - self.last_counts_at > 15:
                     self._refresh_queue_counts()
                     self._refresh_cluster_workers()
+                    cache_now = _measure_local_stems_cache()
+                    with self.lock:
+                        self.local_cache_stats = cache_now
                     self.last_counts_at = now
 
                 if want_run:
-                    # Auto-recover tunnel if quick tunnel process exited unexpectedly
-                    if t_proc is not None and t_proc.poll() is not None:
-                        self._add_activity("Cloudflare Tunnel หลุด กำลังเชื่อมต่อใหม่...", "warn")
-                        cf_bin = self._find_cloudflared()
-                        if cf_bin:
-                            cf_cmd, cf_mode, initial_url = self._build_cloudflared_cmd(cf_bin)
-                            creation_flags = (
-                                getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                    # Auto-recover tunnel with exponential backoff + HTTP/2 IPv4 fallback (prevents 429 hammering & QUIC hangs)
+                    tunnel_hung = (
+                        t_proc is not None
+                        and t_proc.poll() is None
+                        and self.tunnel_mode == "quick"
+                        and self.tunnel_url is None
+                        and self.tunnel_started_at > 0
+                        and (now - self.tunnel_started_at) >= 28.0
+                    )
+                    tunnel_exited = t_proc is not None and t_proc.poll() is not None
+
+                    if tunnel_hung:
+                        _kill_process_tree(t_proc)
+                        with self.lock:
+                            self.tunnel_proc = None
+                            self.tunnel_error = "เชื่อมต่อ QUIC เกิน 28 วิ — กำลังสลับเป็น HTTP/2 (TCP 443 + IPv4)"
+                            t_proc = None
+                        tunnel_exited = True
+
+                    if tunnel_exited or (t_proc is None and self.tunnel_status == "connecting" and self.tunnel_retry_scheduled):
+                        with self.lock:
+                            if not self.tunnel_retry_scheduled:
+                                self.tunnel_fail_count += 1
+                                delay = (
+                                    45.0
+                                    if self.tunnel_rate_limited
+                                    else [8.0, 20.0, 40.0, 60.0][min(self.tunnel_fail_count - 1, 3)]
+                                )
+                                self.tunnel_next_retry_at = now + delay
+                                self.tunnel_retry_scheduled = True
+                                self.tunnel_proc = None
+                                self.tunnel_url = None
+                                self.tunnel_status = "connecting"
+                                err_hint = self.tunnel_error or "Cloudflare Tunnel หลุด"
+                                should_log_wait = True
+                            else:
+                                should_log_wait = False
+                                delay = max(0.0, self.tunnel_next_retry_at - now)
+                                err_hint = self.tunnel_error or ""
+                            ready_to_retry = now >= self.tunnel_next_retry_at
+
+                        if should_log_wait:
+                            self._add_activity(
+                                f"{err_hint} (จะลองเชื่อมใหม่ด้วย HTTP/2 ใน {int(round(delay))} วิ)",
+                                "warn",
                             )
-                            new_tp = subprocess.Popen(
-                                cf_cmd,
-                                cwd=str(WORKER_DIR),
-                                env=self.child_env,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT,
-                                text=True,
-                                encoding="utf-8",
-                                errors="replace",
-                                creationflags=creation_flags,
-                            )
+                        if ready_to_retry:
                             with self.lock:
-                                self.tunnel_proc = new_tp
-                                self.tunnel_mode = cf_mode
-                                if cf_mode == "quick":
-                                    self.tunnel_url = None
-                                    self.tunnel_status = "connecting"
-                                elif initial_url:
-                                    self.tunnel_url = initial_url
-                                    self.tunnel_status = "online"
-                            threading.Thread(
-                                target=self._stream_pipe, args=(new_tp, "CF", True), daemon=True
-                            ).start()
+                                self.tunnel_rate_limited = False
+                            self._launch_tunnel(force_http2=True)
 
                     alive = self._poll_local_worker()
                     if alive and (now - last_hb >= 8.0):
@@ -1116,7 +1362,15 @@ class StudioSupervisor:
                 "tunnel": {
                     "status": self.tunnel_status,
                     "mode": self.tunnel_mode,
+                    "protocol": getattr(self, "tunnel_protocol", "auto"),
                     "url": self.tunnel_url,
+                    "lastError": getattr(self, "tunnel_error", None),
+                    "retryInSec": max(
+                        0,
+                        int(round(float(getattr(self, "tunnel_next_retry_at", 0.0)) - time.monotonic())),
+                    )
+                    if getattr(self, "tunnel_retry_scheduled", False)
+                    else 0,
                 },
                 "sync": {
                     "supabaseSynced": self.supabase_synced,
@@ -1134,6 +1388,10 @@ class StudioSupervisor:
                     "readySongs": self.queue_counts.get("ready", 0),
                     "readyVoices": ready_voices,
                     "totalVoices": len(voices_list),
+                },
+                "localCache": {
+                    **dict(getattr(self, "local_cache_stats", None) or {"stemBytes": 0, "stemMb": 0.0, "stemFolders": 0}),
+                    "autoCleanup": self.env_cfg.get("KEEP_LOCAL_STEM_CACHE", "false").strip().lower() != "true",
                 },
                 "vercelUrl": self.vercel_url,
                 "updateInfo": dict(getattr(self, "update_info", {}) or {}),
@@ -1223,6 +1481,14 @@ def _make_handler(supervisor: StudioSupervisor, server_ref: list[ThreadingHTTPSe
             if self.path == "/api/pull-voices":
                 res = supervisor.pull_voices_from_drive()
                 self._send_json(res, code=200 if res.get("ok") else 502)
+                return
+            if self.path == "/api/purge-local-cache":
+                res = supervisor.purge_local_stem_cache()
+                self._send_json(res, code=200 if res.get("ok") else 502)
+                return
+            if self.path == "/api/reconnect-tunnel":
+                res = supervisor.reconnect_tunnel()
+                self._send_json(res, code=200 if res.get("ok") else 400)
                 return
             if self.path == "/api/node-config":
                 length = int(self.headers.get("Content-Length") or 0)

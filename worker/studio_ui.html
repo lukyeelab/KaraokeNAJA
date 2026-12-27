@@ -478,7 +478,9 @@
         <div class="url-box">
           <span id="tunnelUrl" class="url-text mono">กำลังสร้างลิงก์เชื่อมต่ออัตโนมัติ...</span>
           <button id="btnCopyUrl" class="btn-xs" type="button" onclick="copyTunnelUrl()" disabled>คัดลอก</button>
+          <button id="btnReconnectTunnel" class="btn-xs" type="button" onclick="reconnectTunnel()" title="บังคับเชื่อมต่อ Cloudflare Tunnel ใหม่ด้วยโหมด HTTP/2 (TCP 443 + IPv4)">↻ เชื่อมใหม่</button>
         </div>
+        <div id="tunnelErrLine" style="display:none;font-size:12px;color:#fbbf24;line-height:1.4"></div>
         <div class="stat-row">
           <span>ซิงก์สถานะขึ้น Vercel: <strong id="syncText">กำลังเช็ก...</strong></span>
           <span id="hbText" class="mono">--:--:--</span>
@@ -519,6 +521,12 @@
             <div id="cntVoices" class="mini-num mono">0</div>
             <div class="mini-lbl">โมเดลเสียง RVC</div>
           </div>
+        </div>
+        <div class="stat-row" style="margin-top:6px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.06)">
+          <span id="localCacheText" style="font-size:12px;color:#94a3b8">แคชเสียงในเครื่อง: <strong id="localCacheMb" class="mono" style="color:#e2e8f0">0 MB</strong></span>
+          <button id="btnPurgeCache" class="btn-xs" type="button" onclick="purgeLocalCache()" title="ลบไฟล์เพลงในเครื่องที่อัปโหลดขึ้น Google Drive 5TB เรียบร้อยแล้วเพื่อคืนพื้นที่ฮาร์ดดิสก์">
+            🧹 ล้างแคชที่ขึ้น Drive แล้ว
+          </button>
         </div>
       </article>
     </div>
@@ -575,6 +583,24 @@
       }
     }
 
+    async function reconnectTunnel() {
+      if (actionBusy) return;
+      actionBusy = true;
+      updateButtons();
+      showToast('กำลังเชื่อม Cloudflare Tunnel ใหม่ด้วย HTTP/2 (TCP 443)...');
+      try {
+        const res = await fetch('/api/reconnect-tunnel', { method: 'POST' });
+        const data = await res.json();
+        if (data.state) render(data.state);
+        showToast(data.ok ? 'เริ่มเชื่อมต่อ Tunnel โหมด HTTP/2 แล้ว รอ ~5-10 วิครับ' : (data.error || 'เชื่อมใหม่ไม่สำเร็จ'));
+      } catch {
+        showToast('ส่งคำสั่งเชื่อม Tunnel ใหม่ไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
     async function updateApp() {
       if (actionBusy) return;
       const u = latestState?.updateInfo || {};
@@ -616,6 +642,24 @@
         showToast(data.ok ? (data.message || 'ดึงโมเดลเสียงจาก Drive เสร็จแล้ว ✓') : (data.error || 'ดึงโมเดลเสียงไม่สำเร็จ'));
       } catch {
         showToast('ดึงโมเดลเสียงจาก Drive ไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
+    async function purgeLocalCache() {
+      if (actionBusy) return;
+      actionBusy = true;
+      updateButtons();
+      showToast('กำลังตรวจสอบ Google Drive/Supabase และล้างแคชเพลงที่อัปโหลดแล้ว...');
+      try {
+        const res = await fetch('/api/purge-local-cache', { method: 'POST' });
+        const data = await res.json();
+        if (data.state) render(data.state);
+        showToast(data.ok ? (data.message || 'ล้างแคชเรียบร้อยแล้ว ✓') : (data.error || 'ล้างแคชไม่สำเร็จ'));
+      } catch {
+        showToast('ล้างแคชไม่สำเร็จ');
       } finally {
         actionBusy = false;
         updateButtons();
@@ -743,6 +787,8 @@
       const btnShutdown = document.getElementById('btnShutdown');
       const btnAutoConfig = document.getElementById('btnAutoConfig');
       const btnPullVoices = document.getElementById('btnPullVoices');
+      const btnPurgeCache = document.getElementById('btnPurgeCache');
+      const btnReconnectTunnel = document.getElementById('btnReconnectTunnel');
       const btnInstallRvc = document.getElementById('btnInstallRvc');
       const btnUpdateApp = document.getElementById('btnUpdateApp');
       btnToggle.disabled = actionBusy;
@@ -750,6 +796,8 @@
       btnShutdown.disabled = actionBusy;
       if (btnAutoConfig) btnAutoConfig.disabled = actionBusy;
       if (btnPullVoices) btnPullVoices.disabled = actionBusy || (latestState && latestState.status === 'offline');
+      if (btnPurgeCache) btnPurgeCache.disabled = actionBusy || (latestState && latestState.status === 'offline');
+      if (btnReconnectTunnel) btnReconnectTunnel.disabled = actionBusy || (latestState && latestState.status === 'offline');
       if (btnInstallRvc) btnInstallRvc.disabled = actionBusy;
       if (btnUpdateApp) btnUpdateApp.disabled = actionBusy;
       if (!latestState) return;
@@ -865,22 +913,47 @@
       // Tunnel & Vercel Sync
       const tPill = document.getElementById('tunnelPill');
       const tUrlEl = document.getElementById('tunnelUrl');
+      const tErrEl = document.getElementById('tunnelErrLine');
       const btnCopy = document.getElementById('btnCopyUrl');
       if (s.tunnel.status === 'online' && s.tunnel.url) {
         tPill.className = 'pill pill-ok';
-        tPill.textContent = 'เชื่อมต่อแล้ว ✓';
+        tPill.textContent = s.tunnel.protocol === 'http2' ? 'เชื่อมต่อแล้ว (HTTP/2) ✓' : 'เชื่อมต่อแล้ว ✓';
         tUrlEl.textContent = s.tunnel.url;
         btnCopy.disabled = false;
+        if (tErrEl) { tErrEl.style.display = 'none'; tErrEl.textContent = ''; }
       } else if (s.tunnel.status === 'connecting') {
         tPill.className = 'pill pill-warn';
-        tPill.textContent = 'กำลังเชื่อมต่อ...';
-        tUrlEl.textContent = 'กำลังเปิดช่องทาง Cloudflare HTTPS...';
+        const retrySec = Number(s.tunnel.retryInSec || 0);
+        tPill.textContent = retrySec > 0 ? `รอเชื่อมใหม่ (${retrySec} วิ)` : 'กำลังเชื่อมต่อ...';
+        tUrlEl.textContent = retrySec > 0
+          ? `กำลังรอเชื่อมใหม่ด้วย HTTP/2 ใน ${retrySec} วินาที...`
+          : 'กำลังเปิดช่องทาง Cloudflare HTTPS...';
         btnCopy.disabled = true;
+        if (tErrEl) {
+          if (s.tunnel.lastError) {
+            tErrEl.style.display = 'block';
+            tErrEl.textContent = `⚠ ${s.tunnel.lastError}`;
+          } else {
+            tErrEl.style.display = 'none';
+            tErrEl.textContent = '';
+          }
+        }
       } else {
         tPill.className = 'pill pill-off';
-        tPill.textContent = 'ตัดการเชื่อมต่อ';
-        tUrlEl.textContent = 'ออฟไลน์ — ปิดการเชื่อมต่อภายนอกอยู่';
+        tPill.textContent = s.tunnel.status === 'unavailable' ? 'เปิด Tunnel ไม่ได้' : 'ตัดการเชื่อมต่อ';
+        tUrlEl.textContent = s.tunnel.status === 'unavailable'
+          ? 'ไม่พบ cloudflared.exe หรือถูกบล็อก — กดปุ่มเชื่อมใหม่ได้'
+          : 'ออฟไลน์ — ปิดการเชื่อมต่อภายนอกอยู่';
         btnCopy.disabled = true;
+        if (tErrEl) {
+          if (s.tunnel.lastError && s.status !== 'offline') {
+            tErrEl.style.display = 'block';
+            tErrEl.textContent = `⚠ ${s.tunnel.lastError}`;
+          } else {
+            tErrEl.style.display = 'none';
+            tErrEl.textContent = '';
+          }
+        }
       }
       document.getElementById('syncText').textContent = s.sync.supabaseSynced
         ? 'ซิงก์อัตโนมัติ ✓'
@@ -938,13 +1011,22 @@
         taskMeta.textContent = 'เช็กคิวเพลงอัตโนมัติทุก 4 วิ • เปิด RVC Studio จากเว็บ Vercel ได้ทันที';
       }
 
-      // Counts
+      // Counts & Local Cache
       document.getElementById('cntPending').textContent = String(s.counts.pendingSongs ?? 0);
       document.getElementById('cntReady').textContent = String(s.counts.readySongs ?? 0);
       document.getElementById('cntVoices').textContent = String(s.counts.readyVoices ?? 0);
       const dPill = document.getElementById('drivePill');
       dPill.className = s.sync.driveConfigured ? 'pill pill-ok' : 'pill pill-warn';
       dPill.textContent = s.sync.driveConfigured ? 'Drive 5TB ✓' : 'ยังไม่ได้ตั้งค่า Drive';
+      const lc = s.localCache || {};
+      const lcMbEl = document.getElementById('localCacheMb');
+      const lcTextEl = document.getElementById('localCacheText');
+      if (lcMbEl && lcTextEl) {
+        const mb = Number(lc.stemMb || 0);
+        const formatted = mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+        const autoTag = lc.autoCleanup !== false ? ' • ลบอัตโนมัติหลังขึ้น Drive ✓' : '';
+        lcTextEl.innerHTML = `แคชเสียงในเครื่อง: <strong id="localCacheMb" class="mono" style="color:#e2e8f0">${formatted}</strong><span style="color:#64748b">${autoTag}</span>`;
+      }
 
       // Activity feed (latest 5)
       const list = document.getElementById('activityList');

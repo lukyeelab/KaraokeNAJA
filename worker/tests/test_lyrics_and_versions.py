@@ -938,6 +938,313 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
                 self.assertFalse(ok2)
                 self.assertEqual(owner2, "pc-rtx3060")
 
+    def test_has_all_drive_stem_ids_and_base_stem_cleanup_preserves_voice_covers(self) -> None:
+        from dataclasses import replace
+
+        import main as worker_main
+
+        complete = {
+            "vocals": {"fileId": "fid_v"},
+            "guitar": {"fileId": "fid_g"},
+            "drums": {"fileId": "fid_d"},
+            "others": {"fileId": "fid_o"},
+        }
+        self.assertTrue(worker_main._has_all_drive_stem_ids(complete))
+        self.assertFalse(
+            worker_main._has_all_drive_stem_ids({**complete, "others": {"fileId": ""}})
+        )
+        self.assertFalse(
+            worker_main._has_all_drive_stem_ids(
+                {**complete, "vocals": {"fileId": "fid_v", "localOnly": True}}
+            )
+        )
+        self.assertFalse(worker_main._has_all_drive_stem_ids({"vocals": {"fileId": "fid_v"}}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stems_root = Path(tmp) / "stems"
+            fmt_dir = stems_root / "yt_abc12345678" / "flac"
+            fmt_dir.mkdir(parents=True, exist_ok=True)
+            for s in ("vocals", "guitar", "drums", "others"):
+                (fmt_dir / f"{s}.flac").write_bytes(b"x" * 1024)
+            # Unsynced voice cover in the SAME folder MUST survive base stem cleanup!
+            voice_cover = fmt_dir / "vocals_voice_me__v1.flac"
+            voice_cover.write_bytes(b"v" * 2048)
+
+            cfg = replace(worker_main.config, stems_cache_dir=stems_root)
+            deleted, freed = worker_main._cleanup_local_base_stems(
+                "yt_abc12345678", "flac", remove_subtitles=False, cfg=cfg
+            )
+            self.assertEqual(deleted, 4)
+            self.assertEqual(freed, 4096)
+            for s in ("vocals", "guitar", "drums", "others"):
+                self.assertFalse((fmt_dir / f"{s}.flac").exists())
+            self.assertTrue(voice_cover.exists())
+
+    def test_purge_drive_backed_local_stems_only_deletes_confirmed_drive_songs(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        import main as worker_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stems_root = Path(tmp) / "stems"
+
+            # 1. Fully synced song on Drive + synced voice cover + unsynced voice cover
+            synced_dir = stems_root / "yt_synced11111" / "flac"
+            synced_dir.mkdir(parents=True, exist_ok=True)
+            for s in ("vocals", "guitar", "drums", "others"):
+                (synced_dir / f"{s}.flac").write_bytes(b"a" * 2048)
+            (synced_dir / "vocals_voice_v1__v1.flac").write_bytes(b"b" * 1024)
+            (synced_dir / "vocals_voice_local__v1.flac").write_bytes(b"c" * 1024)
+            (stems_root / "yt_synced11111" / "exports").mkdir(parents=True, exist_ok=True)
+            (stems_root / "yt_synced11111" / "exports" / "cover.mp3").write_bytes(b"m" * 512)
+            (stems_root / "yt_synced11111" / "lyrics_synced.json").write_text("[]", encoding="utf-8")
+
+            # 2. Local-only song (Drive upload failed -> fileId="") MUST BE KEPT!
+            local_only_dir = stems_root / "yt_localonly22" / "flac"
+            local_only_dir.mkdir(parents=True, exist_ok=True)
+            for s in ("vocals", "guitar", "drums", "others"):
+                (local_only_dir / f"{s}.flac").write_bytes(b"z" * 2048)
+
+            # 3. Active song currently processing MUST BE KEPT!
+            active_dir = stems_root / "yt_active33333" / "flac"
+            active_dir.mkdir(parents=True, exist_ok=True)
+            for s in ("vocals", "guitar", "drums", "others"):
+                (active_dir / f"{s}.flac").write_bytes(b"w" * 2048)
+
+            fake_rows = [
+                {
+                    "id": "song-synced",
+                    "canonical_key": "yt_synced11111",
+                    "status": "ready",
+                    "audio_format": "flac",
+                    "drive_files": {
+                        "localCached": True,
+                        "formats": {
+                            "flac": {
+                                "vocals": {"fileId": "fv"},
+                                "guitar": {"fileId": "fg"},
+                                "drums": {"fileId": "fd"},
+                                "others": {"fileId": "fo"},
+                            }
+                        },
+                        "subtitles": {"jsonFileId": "fsub"},
+                        "voiceCovers": {
+                            "v1__v1": {"fileId": "fcov1", "localCached": True, "localOnly": False},
+                            "local__v1": {"fileId": "", "localCached": True, "localOnly": True},
+                        },
+                    },
+                },
+                {
+                    "id": "song-local",
+                    "canonical_key": "yt_localonly22",
+                    "status": "ready",
+                    "audio_format": "flac",
+                    "drive_files": {
+                        "localCached": True,
+                        "formats": {
+                            "flac": {
+                                "vocals": {"fileId": "", "localOnly": True},
+                                "guitar": {"fileId": "", "localOnly": True},
+                                "drums": {"fileId": "", "localOnly": True},
+                                "others": {"fileId": "", "localOnly": True},
+                            }
+                        },
+                    },
+                },
+                {
+                    "id": "song-active",
+                    "canonical_key": "yt_active33333",
+                    "status": "ready",
+                    "audio_format": "flac",
+                    "drive_files": {
+                        "localCached": True,
+                        "formats": {
+                            "flac": {
+                                "vocals": {"fileId": "av"},
+                                "guitar": {"fileId": "ag"},
+                                "drums": {"fileId": "ad"},
+                                "others": {"fileId": "ao"},
+                            }
+                        },
+                    },
+                },
+            ]
+
+            patched_payloads: list[tuple[str, dict]] = []
+
+            class _FakeGetResp:
+                status_code = 200
+
+                def raise_for_status(self):
+                    return None
+
+                def json(self):
+                    return fake_rows
+
+            def _fake_patch(url, headers=None, json=None, timeout=15):
+                patched_payloads.append((url, json))
+                return _FakeGetResp()
+
+            cfg = replace(
+                worker_main.config,
+                stems_cache_dir=stems_root,
+                supabase_url="https://example.supabase.co",
+                supabase_service_key="sb_secret_test",
+            )
+            with mock.patch.object(worker_main.requests, "get", return_value=_FakeGetResp()), mock.patch.object(
+                worker_main.requests, "patch", side_effect=_fake_patch
+            ):
+                res = worker_main.purge_drive_backed_local_stems(
+                    cfg=cfg, active_canonical_keys={"yt_active33333"}
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["scannedFolders"], 3)
+            self.assertEqual(res["purgedSongs"], 1)
+            self.assertEqual(res["keptUnsynced"], 2)
+            # Base stems + synced cover + export + subtitles removed
+            self.assertFalse((synced_dir / "vocals.flac").exists())
+            self.assertFalse((synced_dir / "vocals_voice_v1__v1.flac").exists())
+            self.assertFalse((stems_root / "yt_synced11111" / "exports").exists())
+            self.assertFalse((stems_root / "yt_synced11111" / "lyrics_synced.json").exists())
+            # Local-only voice cover, local-only song, and active song MUST remain intact!
+            self.assertTrue((synced_dir / "vocals_voice_local__v1.flac").exists())
+            self.assertTrue((local_only_dir / "vocals.flac").exists())
+            self.assertTrue((active_dir / "vocals.flac").exists())
+            # Supabase drive_files patched to localCached=False for song & synced cover
+            self.assertEqual(len(patched_payloads), 1)
+            patched_df = patched_payloads[0][1]["drive_files"]
+            self.assertFalse(patched_df["localCached"])
+            self.assertFalse(patched_df["voiceCovers"]["v1__v1"]["localCached"])
+            self.assertTrue(patched_df["voiceCovers"]["local__v1"]["localCached"])
+
+    def test_check_and_restore_already_separated_song_checks_supabase_then_drive(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        import main as worker_main
+
+        cfg = replace(
+            worker_main.config,
+            gas_webapp_url="https://script.google.com/macros/s/fake/exec",
+            gas_shared_secret="secret",
+            keep_local_stem_cache=False,
+        )
+
+        # Case 1: Supabase already has all 4 fileIds -> hits Supabase with ZERO Drive API calls
+        supa_row = {
+            "id": "song-1",
+            "canonical_key": "yt_11111111111",
+            "status": "ready",
+            "audio_format": "flac",
+            "drive_files": {
+                "formats": {
+                    "flac": {
+                        "vocals": {"fileId": "v1"},
+                        "guitar": {"fileId": "g1"},
+                        "drums": {"fileId": "d1"},
+                        "others": {"fileId": "o1"},
+                    }
+                }
+            },
+        }
+        with mock.patch.object(worker_main, "config", cfg), mock.patch.object(
+            worker_main, "_get_song_row", return_value=supa_row
+        ), mock.patch.object(
+            worker_main, "find_existing_stems_on_drive"
+        ) as mock_drive_find, mock.patch.object(
+            worker_main, "_update_supabase_job"
+        ) as mock_job_upd, mock.patch.object(
+            worker_main, "_cleanup_local_base_stems"
+        ):
+            hit = worker_main._check_and_restore_already_separated_song(
+                "song-1", "yt_11111111111", "flac", False
+            )
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["source"], "supabase")
+            mock_drive_find.assert_not_called()
+            mock_job_upd.assert_called_once_with("song-1", "done", None)
+
+        # Case 2: Supabase lacks fileIds, but Google Drive has all 4 stems -> backfills Supabase cleanly!
+        empty_row = {
+            "id": "song-2",
+            "canonical_key": "yt_22222222222",
+            "status": "pending",
+            "audio_format": "flac",
+            "drive_files": {},
+        }
+        drive_hit = {
+            "folderId": "folder-2",
+            "stems": {
+                "vocals": {"fileId": "dv", "name": "vocals.flac", "bytes": 100, "mimeType": "audio/flac"},
+                "guitar": {"fileId": "dg", "name": "guitar.flac", "bytes": 100, "mimeType": "audio/flac"},
+                "drums": {"fileId": "dd", "name": "drums.flac", "bytes": 100, "mimeType": "audio/flac"},
+                "others": {"fileId": "do", "name": "others.flac", "bytes": 100, "mimeType": "audio/flac"},
+            },
+            "subtitles": {"jsonFileId": "djson", "lrcFileId": "dlrc"},
+        }
+        with mock.patch.object(worker_main, "config", cfg), mock.patch.object(
+            worker_main, "_get_song_row", return_value=empty_row
+        ), mock.patch.object(
+            worker_main, "find_existing_stems_on_drive", return_value=drive_hit
+        ), mock.patch.object(
+            worker_main, "_update_supabase_song"
+        ) as mock_song_upd, mock.patch.object(
+            worker_main, "_update_supabase_job"
+        ) as mock_job_upd, mock.patch.object(
+            worker_main, "_cleanup_local_base_stems"
+        ):
+            hit2 = worker_main._check_and_restore_already_separated_song(
+                "song-2", "yt_22222222222", "flac", False
+            )
+            self.assertIsNotNone(hit2)
+            self.assertEqual(hit2["source"], "google_drive")
+            mock_song_upd.assert_called_once()
+            saved_payload = mock_song_upd.call_args[0][1]
+            self.assertEqual(saved_payload["status"], "ready")
+            self.assertFalse(saved_payload["drive_files"]["localCached"])
+            self.assertEqual(saved_payload["drive_files"]["subtitles"]["jsonFileId"], "djson")
+            mock_job_upd.assert_called_once_with("song-2", "done", None)
+
+    def test_cloudflared_http2_fallback_cmd_and_error_classifier(self) -> None:
+        import studio_app
+
+        sup = studio_app.StudioSupervisor.__new__(studio_app.StudioSupervisor)
+        sup.node_cfg = {"workerId": "pc-rtx3060", "role": "helper"}
+        sup.env_cfg = {"CLOUDFLARE_TUNNEL_TOKEN": "should-never-use-for-helper"}
+
+        cmd_auto, mode_auto, _ = sup._build_cloudflared_cmd(Path("cloudflared.exe"))
+        self.assertEqual(mode_auto, "quick")
+        self.assertNotIn("--protocol", cmd_auto)
+
+        cmd_h2, mode_h2, _ = sup._build_cloudflared_cmd(
+            Path("cloudflared.exe"), protocol="http2", edge_ip="4"
+        )
+        self.assertEqual(mode_h2, "quick")
+        self.assertIn("--protocol", cmd_h2)
+        self.assertIn("http2", cmd_h2)
+        self.assertIn("--edge-ip-version", cmd_h2)
+        self.assertIn("4", cmd_h2)
+
+        msg_429, is_rl = studio_app._classify_tunnel_error(
+            "ERR failed to request quick Tunnel: status 429 Too Many Requests"
+        )
+        self.assertTrue(is_rl)
+        self.assertIsNotNone(msg_429)
+
+        msg_quic, is_rl_q = studio_app._classify_tunnel_error(
+            "ERR Failed to dial a quic connection error=\"timeout: no recent network activity\""
+        )
+        self.assertFalse(is_rl_q)
+        self.assertIsNotNone(msg_quic)
+
+        msg_ok, is_rl_ok = studio_app._classify_tunnel_error(
+            "INF Registered tunnel connection location=sin14"
+        )
+        self.assertFalse(is_rl_ok)
+        self.assertIsNone(msg_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

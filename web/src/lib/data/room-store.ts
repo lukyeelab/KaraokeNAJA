@@ -69,6 +69,43 @@ const SLIM_SONG_COLUMNS =
 
 const HOST_QUEUE_SONG_COLUMNS = `${SLIM_SONG_COLUMNS}, drive_files, lyrics_source, error_message`;
 
+const REQUIRED_DRIVE_STEMS = ['vocals', 'guitar', 'drums', 'others'] as const;
+
+function hasAllFourDriveIds(
+  map?: Partial<Record<(typeof REQUIRED_DRIVE_STEMS)[number], { fileId?: string; localOnly?: boolean }>> | null
+): boolean {
+  if (!map || typeof map !== 'object') return false;
+  return REQUIRED_DRIVE_STEMS.every((stem) => {
+    const entry = map[stem];
+    return Boolean(entry && !entry.localOnly && typeof entry.fileId === 'string' && entry.fileId.trim().length > 0);
+  });
+}
+
+/**
+ * Checks whether all 4 separated stems (`vocals`, `guitar`, `drums`, `others`) have valid
+ * Google Drive `fileId`s in `songs_cache.drive_files` (independent of whether local PC cache still exists).
+ */
+export function hasCompleteDriveStems(
+  driveFiles?: DriveFilesMap | null,
+  format?: AudioFormat
+): boolean {
+  if (!driveFiles || typeof driveFiles !== 'object') return false;
+  if (format) {
+    const fmtMap = driveFiles.formats?.[format];
+    if (hasAllFourDriveIds(fmtMap)) return true;
+    // Fallback to top-level stem entries only when `formats` doesn't have another explicit format mismatch
+    if (!driveFiles.formats || Object.keys(driveFiles.formats).length === 0) {
+      return hasAllFourDriveIds(driveFiles);
+    }
+    return false;
+  }
+  if (hasAllFourDriveIds(driveFiles)) return true;
+  if (driveFiles.formats) {
+    return Object.values(driveFiles.formats).some((fmtMap) => hasAllFourDriveIds(fmtMap));
+  }
+  return false;
+}
+
 function sanitizePostgrestIlike(raw: string): string {
   return raw.replace(/[,()%*\\]/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -530,14 +567,21 @@ export async function addSongToQueue(
 
     if (existingRow) {
       song = mapSupabaseSong(existingRow as Record<string, unknown>);
+      const hasDriveFormat =
+        hasCompleteDriveStems(song.driveFiles, desiredFormat) ||
+        (song.audioFormat === desiredFormat && hasCompleteDriveStems(song.driveFiles));
+      const hasAnyDrive = hasCompleteDriveStems(song.driveFiles);
+      const hasPlayableLocal = Boolean(
+        song.driveFiles?.localCached || song.driveFiles?.vocals?.localOnly
+      );
+      const hasPlayableSource = hasDriveFormat || hasAnyDrive || hasPlayableLocal;
       const hasFormatAlready =
-        song.audioFormat === desiredFormat ||
-        Boolean(song.driveFiles?.formats?.[desiredFormat]?.vocals?.fileId);
+        hasDriveFormat || (song.audioFormat === desiredFormat && hasPlayableLocal);
       if (mode === 'karaoke_direct') {
         deduplicatedCacheHit = true;
-      } else if (song.status === 'ready' && hasFormatAlready) {
+      } else if (song.status === 'ready' && hasPlayableSource && hasFormatAlready) {
         deduplicatedCacheHit = true;
-      } else if (song.status === 'ready' && !replaceExisting) {
+      } else if (song.status === 'ready' && hasPlayableSource && !replaceExisting) {
         deduplicatedCacheHit = true;
       } else {
         needsProcessing = true;

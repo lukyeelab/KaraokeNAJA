@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyHostToken } from '@/lib/data/room-store';
-import { resolveHomePcWorker } from '@/lib/worker-registry';
+import { resolveAllHomePcWorkers, resolveHomePcWorker } from '@/lib/worker-registry';
 
 const OFFLINE_MSG =
   'AI แยกเสียง & RVC บนคอมที่บ้านปิดอยู่ (OFFLINE) — เปิดแอป BandBox AI Studio บนคอมแล้วกดเริ่มทำงานครับ';
@@ -62,16 +62,75 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const worker = await resolveHomePcWorker('voice');
-  if (!worker.online || !worker.url) {
-    return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
-  }
-
   const sp = req.nextUrl.searchParams;
   const modeParam = sp.get('mode');
   const roomCode = (sp.get('roomCode') || '').trim().toUpperCase();
   if (!(await authorizeHost(req, roomCode))) {
     return NextResponse.json({ ok: false, error: 'Host authorization required' }, { status: 403 });
+  }
+
+  if (modeParam === 'pull-drive') {
+    const force = sp.get('force') === 'true';
+    const cluster = await resolveAllHomePcWorkers();
+    const targets = cluster.nodes.filter((n) => n.online && n.url && n.rvcReady !== false);
+    if (targets.length === 0) {
+      return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
+    }
+    try {
+      const results = await Promise.all(
+        targets.map(async (node) => {
+          try {
+            const target = `${node.url}/voices/pull-drive${force ? '?force=true' : ''}`;
+            const res = await fetch(target, {
+              method: 'POST',
+              headers: workerHeaders(),
+              signal: AbortSignal.timeout(120000),
+            });
+            const data = (await res.json().catch(() => ({ ok: false }))) as {
+              ok?: boolean;
+              downloaded?: string[];
+              alreadyLocal?: string[];
+              error?: string;
+            };
+            return { workerId: node.workerId, ok: res.ok && Boolean(data.ok), data };
+          } catch (err) {
+            return {
+              workerId: node.workerId,
+              ok: false,
+              data: { error: err instanceof Error ? err.message : 'pull failed' },
+            };
+          }
+        })
+      );
+      const downloadedSet = new Set<string>();
+      const alreadyLocalSet = new Set<string>();
+      let anyOk = false;
+      for (const r of results) {
+        if (r.ok) anyOk = true;
+        for (const id of r.data.downloaded || []) downloadedSet.add(id);
+        for (const id of r.data.alreadyLocal || []) alreadyLocalSet.add(id);
+      }
+      return NextResponse.json(
+        {
+          ok: anyOk,
+          downloaded: Array.from(downloadedSet),
+          alreadyLocal: Array.from(alreadyLocalSet),
+          syncedNodes: results.map((r) => ({ workerId: r.workerId, ok: r.ok })),
+        },
+        { status: anyOk ? 200 : 502 }
+      );
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'ดึงโมเดลเสียงจาก Google Drive ไม่สำเร็จ' },
+        { status: 502 }
+      );
+    }
+  }
+
+  const routingPurpose = modeParam === 'sync-drive' ? 'voice' : 'voice_work';
+  const worker = await resolveHomePcWorker(routingPurpose);
+  if (!worker.online || !worker.url) {
+    return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
   }
 
   if (modeParam === 'resume') {
@@ -92,25 +151,6 @@ export async function POST(req: NextRequest) {
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'สั่งเทรนต่อไม่สำเร็จ' },
-        { status: 502 }
-      );
-    }
-  }
-
-  if (modeParam === 'pull-drive') {
-    const force = sp.get('force') === 'true';
-    try {
-      const target = `${worker.url}/voices/pull-drive${force ? '?force=true' : ''}`;
-      const res = await fetch(target, {
-        method: 'POST',
-        headers: workerHeaders(),
-        signal: AbortSignal.timeout(120000),
-      });
-      const data = await res.json().catch(() => ({ ok: false, error: 'Worker Drive pull failed' }));
-      return NextResponse.json(data, { status: res.status });
-    } catch (err) {
-      return NextResponse.json(
-        { ok: false, error: err instanceof Error ? err.message : 'ดึงโมเดลเสียงจาก Google Drive ไม่สำเร็จ' },
         { status: 502 }
       );
     }
@@ -160,11 +200,6 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const worker = await resolveHomePcWorker('voice');
-  if (!worker.online || !worker.url) {
-    return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
-  }
-
   const sp = req.nextUrl.searchParams;
   const voiceId = (sp.get('voiceId') || '').trim();
   const roomCode = (sp.get('roomCode') || '').trim().toUpperCase();
@@ -175,14 +210,34 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Host authorization required' }, { status: 403 });
   }
 
+  const cluster = await resolveAllHomePcWorkers();
+  const targets = cluster.nodes.filter((n) => n.online && n.url && n.rvcReady !== false);
+  if (targets.length === 0) {
+    return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
+  }
+
   try {
-    const res = await fetch(`${worker.url}/voices/${encodeURIComponent(voiceId)}`, {
-      method: 'DELETE',
-      headers: workerHeaders(),
-      signal: AbortSignal.timeout(15000),
-    });
-    const data = await res.json().catch(() => ({ ok: false }));
-    return NextResponse.json(data, { status: res.status });
+    const results = await Promise.all(
+      targets.map(async (node) => {
+        try {
+          const res = await fetch(`${node.url}/voices/${encodeURIComponent(voiceId)}`, {
+            method: 'DELETE',
+            headers: workerHeaders(),
+            signal: AbortSignal.timeout(15000),
+          });
+          const data = (await res.json().catch(() => ({ ok: false }))) as Record<string, unknown>;
+          return { status: res.status, ok: res.ok, data };
+        } catch {
+          return { status: 502, ok: false, data: { ok: false } };
+        }
+      })
+    );
+    const firstOk = results.find((r) => r.ok);
+    if (firstOk) {
+      return NextResponse.json(firstOk.data, { status: firstOk.status });
+    }
+    const first = results[0];
+    return NextResponse.json(first?.data || { ok: false }, { status: first?.status || 502 });
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : 'ลบโมเดลไม่สำเร็จ' },

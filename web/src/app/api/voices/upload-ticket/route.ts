@@ -19,7 +19,7 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const worker = await resolveHomePcWorker('voice');
+  const worker = await resolveHomePcWorker('voice_work');
   if (!worker.online) {
     return NextResponse.json(
       {

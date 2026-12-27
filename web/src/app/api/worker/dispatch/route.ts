@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { hasCompleteDriveStems } from '@/lib/data/room-store';
 import { getSupabaseServerClient } from '@/lib/data/supabase-client';
+import type { DriveFilesMap } from '@/lib/types';
 import {
   rankIdleDispatchWorkers,
   resolveAllHomePcWorkers,
@@ -24,10 +26,32 @@ export async function POST(req: NextRequest) {
     headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
   }
 
-  // Prevent duplicate dispatches when another PC has ALREADY claimed this song in background_jobs
+  // Prevent duplicate dispatches when song is ALREADY separated on Google Drive 5TB
+  // OR another PC has already claimed this song in background_jobs
   const sbPre = getSupabaseServerClient();
   if (sbPre && body.song_id && !body.replace_existing) {
     try {
+      const requestedFormat = body.audio_format ?? 'flac';
+      const { data: songRow } = await sbPre
+        .from('songs_cache')
+        .select('status, audio_format, drive_files')
+        .eq('id', body.song_id)
+        .maybeSingle();
+      if (songRow?.status === 'ready') {
+        const df = songRow.drive_files as DriveFilesMap | null | undefined;
+        const formatMatches =
+          hasCompleteDriveStems(df, requestedFormat) ||
+          (songRow.audio_format === requestedFormat && hasCompleteDriveStems(df));
+        if (formatMatches) {
+          return NextResponse.json({
+            ok: true,
+            tier: 'already_on_drive',
+            lane,
+            note: 'เพลงนี้แยก 4 แทร็กและอยู่บน Google Drive 5TB เรียบร้อยแล้ว',
+          });
+        }
+      }
+
       const { data: existingJob } = await sbPre
         .from('background_jobs')
         .select('status, worker_id')

@@ -20,6 +20,7 @@ import {
   createRoom,
   getDevJobsForTests,
   getRoomQueue,
+  hasCompleteDriveStems,
   listReadySongsLibrary,
   mutateQueueItem,
   patchSongDriveFiles,
@@ -638,17 +639,18 @@ describe('multi-PC N-worker cluster routing (1 primary + unlimited helpers)', ()
     ...overrides,
   });
 
-  it('pins voice operations to primary while load-balancing stem dispatch across 5 PCs by VRAM & idle status', () => {
+  it('routes voice operations to strongest idle RVC GPU (breaking equal-VRAM ties to primary) while load-balancing stem dispatch across 5 PCs', () => {
     const cluster: ResolvedWorkerNode[] = [
-      makeNode({ workerId: 'pc-main', role: 'primary', gpu: 'RTX 3060 12GB', vramGb: 12, busyLane1: false }),
-      makeNode({ workerId: 'pc-2', role: 'helper', gpu: 'GTX 1060 6GB', vramGb: 6, busyLane1: false }),
-      makeNode({ workerId: 'pc-3', role: 'helper', gpu: 'RTX 4070 12GB', vramGb: 12, busyLane1: false }),
-      makeNode({ workerId: 'pc-4', role: 'helper', gpu: 'RTX 4090 24GB', vramGb: 24, busyLane1: true }),
-      makeNode({ workerId: 'pc-5', role: 'helper', gpu: 'RTX 3080 10GB', vramGb: 10, online: false, url: null }),
+      makeNode({ workerId: 'pc-main', role: 'primary', gpu: 'RTX 3060 12GB', vramGb: 12, rvcReady: true, voiceCount: 2, busyLane1: false }),
+      makeNode({ workerId: 'pc-2', role: 'helper', gpu: 'GTX 1060 6GB', vramGb: 6, rvcReady: true, voiceCount: 2, busyLane1: false }),
+      makeNode({ workerId: 'pc-3', role: 'helper', gpu: 'RTX 4070 12GB', vramGb: 12, rvcReady: true, voiceCount: 2, busyLane1: false }),
+      makeNode({ workerId: 'pc-4', role: 'helper', gpu: 'RTX 4090 24GB', vramGb: 24, rvcReady: true, voiceCount: 2, busyLane1: true }),
+      makeNode({ workerId: 'pc-5', role: 'helper', gpu: 'RTX 3080 10GB', vramGb: 10, rvcReady: true, voiceCount: 2, online: false, url: null }),
     ];
 
-    // Voice cloning/listing MUST stay pinned to primary
+    // Voice cloning/listing picks strongest idle RVC GPU, breaking 12GB tie in favor of primary (pc-main)
     expect(selectBestWorkerNode(cluster, 'voice')?.workerId).toBe('pc-main');
+    expect(selectBestWorkerNode(cluster, 'voice_work')?.workerId).toBe('pc-main');
 
     // Stem dispatch picks idle strongest GPU, breaking 12GB tie in favor of helper (pc-3) to keep primary free for RVC
     const ranked = rankIdleDispatchWorkers(cluster);
@@ -658,8 +660,47 @@ describe('multi-PC N-worker cluster routing (1 primary + unlimited helpers)', ()
     // When ALL online PCs are busy, dispatch returns null so Supabase central queue balances them
     const allBusy = cluster.map((n) => ({ ...n, busyLane1: true }));
     expect(selectBestWorkerNode(allBusy, 'dispatch')).toBeNull();
-    // Voice operations still locate the online primary even while busy
-    expect(selectBestWorkerNode(allBusy, 'voice')?.workerId).toBe('pc-main');
+    // Voice operations still locate the strongest RVC GPU (pc-4 24GB) even when all are busy
+    expect(selectBestWorkerNode(allBusy, 'voice')?.workerId).toBe('pc-4');
+  });
+
+  it('prefers faster RTX 3060 helper over GTX 1060 primary when both have RVC ready, locks status polling onto active converter, and balances concurrent jobs', () => {
+    const idleBoth: ResolvedWorkerNode[] = [
+      makeNode({
+        workerId: 'home-pc-gtx1060-6gb',
+        role: 'primary',
+        gpu: 'NVIDIA GeForce GTX 1060 6GB',
+        vramGb: 6,
+        rvcReady: true,
+        voiceCount: 2,
+      }),
+      makeNode({
+        workerId: 'pc-desktop-rtx3060',
+        role: 'helper',
+        gpu: 'NVIDIA GeForce RTX 3060',
+        vramGb: 12,
+        rvcReady: true,
+        voiceCount: 2,
+      }),
+    ];
+
+    // Both idle & RVC ready -> RTX 3060 12GB wins for BOTH voice listing and voice work!
+    expect(selectBestWorkerNode(idleBoth, 'voice')?.workerId).toBe('pc-desktop-rtx3060');
+    expect(selectBestWorkerNode(idleBoth, 'voice_work')?.workerId).toBe('pc-desktop-rtx3060');
+
+    // RTX 3060 actively converting a song -> status polling ('voice') stays locked on RTX 3060 for live progress,
+    // while new work ('voice_work') routes to idle GTX 1060 so both GPUs can work in parallel!
+    const rtxConverting = idleBoth.map((n) =>
+      n.workerId === 'pc-desktop-rtx3060' ? { ...n, convertingSongId: 'song-abc' } : n
+    );
+    expect(selectBestWorkerNode(rtxConverting, 'voice')?.workerId).toBe('pc-desktop-rtx3060');
+    expect(selectBestWorkerNode(rtxConverting, 'voice_work')?.workerId).toBe('home-pc-gtx1060-6gb');
+
+    // RTX 3060 busy separating stems with Demucs (no voice job) -> RVC work goes immediately to idle GTX 1060!
+    const rtxDemucsBusy = idleBoth.map((n) =>
+      n.workerId === 'pc-desktop-rtx3060' ? { ...n, busyLane1: true } : n
+    );
+    expect(selectBestWorkerNode(rtxDemucsBusy, 'voice_work')?.workerId).toBe('home-pc-gtx1060-6gb');
   });
 
   it('routes voice cloning to whichever online PC has rvcReady=true even if primary lacks RVC/Applio', () => {
@@ -684,6 +725,7 @@ describe('multi-PC N-worker cluster routing (1 primary + unlimited helpers)', ()
 
     // Voice cloning MUST pick the GTX 1060 helper that actually has RVC/Applio + voices
     expect(selectBestWorkerNode(cluster, 'voice')?.workerId).toBe('home-pc-gtx1060-6gb');
+    expect(selectBestWorkerNode(cluster, 'voice_work')?.workerId).toBe('home-pc-gtx1060-6gb');
     // Stem separation dispatch still picks the faster RTX 3060 12GB first
     expect(selectBestWorkerNode(cluster, 'dispatch')?.workerId).toBe('pc-desktop-rtx3060');
   });
@@ -828,5 +870,45 @@ describe('MV playback sync & 2-3s intro loop prevention (Tablet & PC)', () => {
       state: activeState,
     });
     expect(loopBreakerDecision).toEqual({ action: 'noop' });
+  });
+});
+
+describe('hasCompleteDriveStems (Drive-backed deduplication after local purge)', () => {
+  it('returns true when all 4 stems have valid Google Drive fileIds even if localCached is false', () => {
+    const driveBacked = {
+      localCached: false,
+      formats: {
+        flac: {
+          vocals: { fileId: 'fv', name: 'vocals.flac', bytes: 10, mimeType: 'audio/flac' },
+          guitar: { fileId: 'fg', name: 'guitar.flac', bytes: 10, mimeType: 'audio/flac' },
+          drums: { fileId: 'fd', name: 'drums.flac', bytes: 10, mimeType: 'audio/flac' },
+          others: { fileId: 'fo', name: 'others.flac', bytes: 10, mimeType: 'audio/flac' },
+        },
+      },
+    };
+    expect(hasCompleteDriveStems(driveBacked, 'flac')).toBe(true);
+    expect(hasCompleteDriveStems(driveBacked)).toBe(true);
+    expect(hasCompleteDriveStems(driveBacked, 'opus')).toBe(false);
+  });
+
+  it('returns false when any stem is missing, empty, or marked localOnly', () => {
+    expect(
+      hasCompleteDriveStems(
+        {
+          localCached: true,
+          formats: {
+            flac: {
+              vocals: { fileId: '', name: 'vocals.flac', bytes: 10, mimeType: 'audio/flac', localOnly: true },
+              guitar: { fileId: 'fg', name: 'guitar.flac', bytes: 10, mimeType: 'audio/flac' },
+              drums: { fileId: 'fd', name: 'drums.flac', bytes: 10, mimeType: 'audio/flac' },
+              others: { fileId: 'fo', name: 'others.flac', bytes: 10, mimeType: 'audio/flac' },
+            },
+          },
+        },
+        'flac'
+      )
+    ).toBe(false);
+    expect(hasCompleteDriveStems({ localCached: false })).toBe(false);
+    expect(hasCompleteDriveStems(undefined)).toBe(false);
   });
 });

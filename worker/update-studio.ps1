@@ -223,10 +223,9 @@ if (Test-Path $VenvPython) {
 }
 
 $freedBytes = 0
-$pipDirs = @(
-    (if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'pip' } else { $null }),
-    (if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cache\pip' } else { $null })
-)
+$pipDirs = @()
+if ($env:LOCALAPPDATA) { $pipDirs += (Join-Path $env:LOCALAPPDATA 'pip') }
+if ($env:USERPROFILE) { $pipDirs += (Join-Path $env:USERPROFILE '.cache\pip') }
 foreach ($pipDir in $pipDirs) {
     if ($pipDir -and (Test-Path $pipDir)) {
         try {

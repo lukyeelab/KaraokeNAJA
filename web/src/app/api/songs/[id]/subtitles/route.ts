@@ -44,10 +44,11 @@ export async function GET(
   }
 
   const subMeta = song.driveFiles?.subtitles;
+  const driveFileId = format === 'lrc' ? subMeta?.lrcFileId : subMeta?.jsonFileId;
 
-  // Priority 1: Home PC Worker local subtitle cache (0 Supabase Egress!)
-  const worker = await resolveHomePcWorker();
-  if (worker.online && worker.url) {
+  const tryHomePcSubtitles = async (): Promise<NextResponse | null> => {
+    const worker = await resolveHomePcWorker();
+    if (!worker.online || !worker.url) return null;
     try {
       const headers: Record<string, string> = {};
       if (process.env.WORKER_AUTH_TOKEN) {
@@ -94,61 +95,74 @@ export async function GET(
         }
       }
     } catch {
-      // Fall through to Google Drive 5TB
+      // Fall through to next source
     }
-  }
+    return null;
+  };
 
-  // Priority 2: Google Drive 5TB permanent subtitle file (0 Supabase Egress!)
-  const driveFileId = format === 'lrc' ? subMeta?.lrcFileId : subMeta?.jsonFileId;
-  if (driveFileId) {
+  const tryGoogleDriveSubtitles = async (): Promise<NextResponse | null> => {
+    if (!driveFileId) return null;
     try {
       const token = await getServerDriveAccessToken();
-      if (token) {
-        const dRes = await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media`,
-          {
-            method: 'GET',
-            headers: { Authorization: `Bearer ${token}` },
-            redirect: 'follow',
-            signal: AbortSignal.timeout(15000),
-          }
-        );
-        if (dRes.ok) {
-          if (format === 'lrc') {
-            const text = await dRes.text();
-            return new NextResponse(text, {
-              status: 200,
+      if (!token) return null;
+      const dRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(15000),
+        }
+      );
+      if (dRes.ok) {
+        if (format === 'lrc') {
+          const text = await dRes.text();
+          return new NextResponse(text, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Content-Disposition': `attachment; filename="lyrics.lrc"`,
+              'Cache-Control': 'private, max-age=300',
+              'X-Subtitles-Source': 'google_drive',
+            },
+          });
+        }
+        const lines = (await dRes.json()) as SyncedLine[];
+        if (Array.isArray(lines)) {
+          return NextResponse.json(
+            {
+              ok: true,
+              lines,
+              source: 'google_drive',
+              mode: subMeta?.mode ?? null,
+              updatedAt: subMeta?.updatedAt ?? null,
+            },
+            {
               headers: {
-                'Content-Type': 'text/plain; charset=utf-8',
-                'Content-Disposition': `attachment; filename="lyrics.lrc"`,
                 'Cache-Control': 'private, max-age=300',
                 'X-Subtitles-Source': 'google_drive',
               },
-            });
-          }
-          const lines = (await dRes.json()) as SyncedLine[];
-          if (Array.isArray(lines)) {
-            return NextResponse.json(
-              {
-                ok: true,
-                lines,
-                source: 'google_drive',
-                mode: subMeta?.mode ?? null,
-                updatedAt: subMeta?.updatedAt ?? null,
-              },
-              {
-                headers: {
-                  'Cache-Control': 'private, max-age=300',
-                  'X-Subtitles-Source': 'google_drive',
-                },
-              }
-            );
-          }
+            }
+          );
         }
       }
     } catch {
-      // Fall through to Supabase legacy fallback
+      // Fall through to next source
     }
+    return null;
+  };
+
+  // Prefer Google Drive 5TB directly when Drive fileId exists and local cache was purged
+  if (driveFileId && !song.driveFiles?.localCached) {
+    const driveHit = await tryGoogleDriveSubtitles();
+    if (driveHit) return driveHit;
+    const homeHit = await tryHomePcSubtitles();
+    if (homeHit) return homeHit;
+  } else {
+    const homeHit = await tryHomePcSubtitles();
+    if (homeHit) return homeHit;
+    const driveHit = await tryGoogleDriveSubtitles();
+    if (driveHit) return driveHit;
   }
 
   // Priority 3: Legacy Supabase `songs_cache.lyrics_synced` fallback

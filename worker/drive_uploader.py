@@ -477,6 +477,120 @@ def download_song_stem_from_drive(
     return download_drive_file_by_id(token, file_id, dest_path)
 
 
+def find_existing_stems_on_drive(
+    config: WorkerConfig,
+    canonical_key: str,
+    audio_format: str,
+) -> dict[str, Any] | None:
+    """Checks Google Drive directly for an existing 4-stem folder matching `[canonical_key]`.
+
+    Returns `{"folderId", "stems": {vocals/guitar/drums/others}, "subtitles": ...}` ONLY when
+    all 4 base stems for `audio_format` exist with non-zero size, otherwise `None`.
+    """
+    if not config.gas_webapp_url or not config.gas_shared_secret:
+        return None
+    if audio_format not in FORMAT_SPEC:
+        return None
+
+    clean_key = re.sub(r"[^a-zA-Z0-9._-]", "_", str(canonical_key or "").strip())[:80]
+    if not clean_key:
+        return None
+
+    root_id, token = _get_drive_context(config)
+    headers = {"Authorization": f"Bearer {token}"}
+    escaped_tag = _escape_drive_query(f"[{clean_key}]")
+    q_folder = (
+        f"mimeType='application/vnd.google-apps.folder' and '{root_id}' in parents "
+        f"and name contains '{escaped_tag}' and trashed=false"
+    )
+    folder_res = requests.get(
+        "https://www.googleapis.com/drive/v3/files",
+        params={
+            "q": q_folder,
+            "fields": "files(id,name)",
+            "pageSize": 5,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        },
+        headers=headers,
+        timeout=20,
+    )
+    if folder_res.status_code != 200:
+        return None
+    folders = folder_res.json().get("files") or []
+    if not folders:
+        return None
+
+    ext = FORMAT_SPEC[audio_format]["ext"]
+    default_mime = FORMAT_SPEC[audio_format]["mime"]
+    required_names = {stem: f"{stem}.{ext}" for stem in ("vocals", "guitar", "drums", "others")}
+
+    for folder in folders:
+        folder_id = str(folder.get("id") or "").strip()
+        if not folder_id:
+            continue
+        files_res = requests.get(
+            "https://www.googleapis.com/drive/v3/files",
+            params={
+                "q": f"'{folder_id}' in parents and trashed=false",
+                "fields": "files(id,name,size,mimeType)",
+                "pageSize": 50,
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+            headers=headers,
+            timeout=20,
+        )
+        if files_res.status_code != 200:
+            continue
+        children = files_res.json().get("files") or []
+        by_name: dict[str, dict[str, Any]] = {}
+        for f in children:
+            fname = str(f.get("name") or "").strip()
+            fid = str(f.get("id") or "").strip()
+            if fname and fid:
+                by_name[fname.lower()] = f
+
+        stems_found: dict[str, dict[str, Any]] = {}
+        all_present = True
+        for stem_name, expected_fname in required_names.items():
+            f = by_name.get(expected_fname.lower())
+            if not f:
+                all_present = False
+                break
+            fsize = int(f.get("size") or 0)
+            if fsize <= 0:
+                all_present = False
+                break
+            stems_found[stem_name] = {
+                "fileId": str(f["id"]),
+                "name": str(f.get("name") or expected_fname),
+                "bytes": fsize,
+                "mimeType": str(f.get("mimeType") or default_mime),
+            }
+
+        if not all_present:
+            continue
+
+        json_f = by_name.get("lyrics_synced.json")
+        lrc_f = by_name.get("lyrics.lrc")
+        subtitles = (
+            {
+                "jsonFileId": str(json_f["id"]) if json_f else "",
+                "lrcFileId": str(lrc_f["id"]) if lrc_f else "",
+            }
+            if (json_f or lrc_f)
+            else None
+        )
+        return {
+            "folderId": folder_id,
+            "stems": stems_found,
+            "subtitles": subtitles,
+        }
+
+    return None
+
+
 def _find_drive_folder_readonly(
     access_token: str,
     folder_name: str,

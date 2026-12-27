@@ -7,7 +7,7 @@ const WORKER_NODE_PREFIX = '__WORKER_NODE__';
 const ONLINE_HEARTBEAT_TTL_MS = 45_000;
 const EXPLICIT_OFFLINE_TTL_MS = 24 * 60 * 60 * 1000;
 
-export type WorkerRoutingPurpose = 'general' | 'voice' | 'dispatch';
+export type WorkerRoutingPurpose = 'general' | 'voice' | 'voice_work' | 'dispatch';
 
 export interface ResolvedWorkerNode {
   workerId: string;
@@ -113,23 +113,47 @@ export function selectBestWorkerNode(
     return idleCandidates[0] ?? null;
   }
 
-  if (purpose === 'voice') {
+  if (purpose === 'voice' || purpose === 'voice_work') {
+    const hasActiveVoiceJob = (n: ResolvedWorkerNode): number =>
+      n.trainingVoiceId || n.convertingSongId ? 1 : 0;
+
     const sorted = [...onlineNodes].sort((a, b) => {
       // Priority 1: Always route voice cloning to an online PC that actually has RVC/Applio installed!
       const aRvc = a.rvcReady === true ? 2 : a.rvcReady === false ? 0 : 1;
       const bRvc = b.rvcReady === true ? 2 : b.rvcReady === false ? 0 : 1;
       if (aRvc !== bRvc) return bRvc - aRvc;
+
+      // Priority 2: Must have a reachable URL
       const aHasUrl = a.url ? 1 : 0;
       const bHasUrl = b.url ? 1 : 0;
       if (aHasUrl !== bHasUrl) return bHasUrl - aHasUrl;
-      if (a.role !== b.role) return a.role === 'primary' ? -1 : 1;
-      const vcDiff = (b.voiceCount ?? 0) - (a.voiceCount ?? 0);
-      if (vcDiff !== 0) return vcDiff;
+
+      // Priority 3 (status polling only): stay locked on whichever PC is actively converting/training
+      // so the VoiceCloneDialog live progress bar never vanishes when another PC is idle!
+      if (purpose === 'voice') {
+        const aAct = hasActiveVoiceJob(a);
+        const bAct = hasActiveVoiceJob(b);
+        if (aAct !== bAct) return bAct - aAct;
+      }
+
+      // Priority 4: Prefer idle PCs over busy PCs so 2+ GPUs share RVC & Demucs load automatically
       const aBusy = isWorkerNodeBusy(a) ? 1 : 0;
       const bBusy = isWorkerNodeBusy(b) ? 1 : 0;
       if (aBusy !== bBusy) return aBusy - bBusy;
+
+      // Priority 5: Prefer PCs that already have voice models loaded (>0) over an empty fresh node
+      const aHasVoices = (a.voiceCount ?? 0) > 0 ? 1 : 0;
+      const bHasVoices = (b.voiceCount ?? 0) > 0 ? 1 : 0;
+      if (aHasVoices !== bHasVoices) return bHasVoices - aHasVoices;
+
+      // Priority 6: Strongest GPU first (highest VRAM, e.g. RTX 3060 12GB before GTX 1060 6GB!)
       const vramDiff = (b.vramGb ?? 0) - (a.vramGb ?? 0);
       if (Math.abs(vramDiff) >= 0.5) return vramDiff;
+
+      // Tie-breakers: more voice models -> primary role -> freshest heartbeat
+      const vcDiff = (b.voiceCount ?? 0) - (a.voiceCount ?? 0);
+      if (vcDiff !== 0) return vcDiff;
+      if (a.role !== b.role) return a.role === 'primary' ? -1 : 1;
       return b.heartbeatMs - a.heartbeatMs;
     });
     return sorted[0] ?? null;
@@ -416,13 +440,11 @@ export async function resolveHomePcWorker(
   const { configured, explicitlyOffline, nodes } = await resolveAllHomePcWorkers();
   let onlineNodes = nodes.filter((n) => n.online);
 
-  // For RVC voice cloning: if no online PC already advertised `rvcReady: true` in its heartbeat
-  // (e.g., primary PC is a fast Helper-pack RTX without Applio while another online PC has Applio/RVC),
-  // probe unverified online PCs in parallel (cached 15s) so voice routes ALWAYS find the RVC-ready PC!
+  // For RVC voice cloning: probe any unverified online PC in parallel (cached 15s)
+  // so faster GPUs (e.g. RTX 3060) with RVC installed are ALWAYS discovered even if heartbeat lacked `rvcReady`.
   if (
-    purpose === 'voice' &&
+    (purpose === 'voice' || purpose === 'voice_work') &&
     onlineNodes.length > 0 &&
-    !onlineNodes.some((n) => n.rvcReady === true) &&
     onlineNodes.some((n) => Boolean(n.url) && n.rvcReady === undefined)
   ) {
     onlineNodes = await Promise.all(

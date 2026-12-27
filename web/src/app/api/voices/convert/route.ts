@@ -3,7 +3,7 @@ import { verifyHostToken } from '@/lib/data/room-store';
 import { resolveHomePcWorker } from '@/lib/worker-registry';
 
 export async function POST(req: NextRequest) {
-  const worker = await resolveHomePcWorker('voice');
+  const worker = await resolveHomePcWorker('voice_work');
   if (!worker.online || !worker.url) {
     return NextResponse.json(
       {
@@ -45,8 +45,19 @@ export async function POST(req: NextRequest) {
       body: JSON.stringify(workerPayload),
       signal: AbortSignal.timeout(15000),
     });
-    const data = await res.json().catch(() => ({ ok: false, error: 'Worker convert failed' }));
-    return NextResponse.json(data, { status: res.status });
+    const data = (await res.json().catch(() => ({ ok: false, error: 'Worker convert failed' }))) as Record<string, unknown>;
+    const payload =
+      res.ok && data && typeof data === 'object'
+        ? {
+            ...data,
+            workerMeta: {
+              workerId: worker.workerId,
+              role: worker.role,
+              gpu: worker.gpu,
+            },
+          }
+        : data;
+    return NextResponse.json(payload, { status: res.status });
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : 'ส่งคำสั่งแปลงเสียงไม่สำเร็จ' },

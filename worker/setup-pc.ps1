@@ -281,10 +281,10 @@ if ($cfReady) {
 }
 
 # Clean any leftover pip cache on Drive C: directly (pip cache purge is disabled when PIP_NO_CACHE_DIR=1)
-foreach ($pipDir in @(
-    (if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'pip' } else { $null }),
-    (if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cache\pip' } else { $null })
-)) {
+$pipDirs = @()
+if ($env:LOCALAPPDATA) { $pipDirs += (Join-Path $env:LOCALAPPDATA 'pip') }
+if ($env:USERPROFILE) { $pipDirs += (Join-Path $env:USERPROFILE '.cache\pip') }
+foreach ($pipDir in $pipDirs) {
     if ($pipDir -and (Test-Path $pipDir)) {
         Remove-Item -Recurse -Force $pipDir -ErrorAction SilentlyContinue
     }

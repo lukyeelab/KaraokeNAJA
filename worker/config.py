@@ -89,6 +89,7 @@ class WorkerConfig:
     stems_cache_dir: Path
     applio_dir: Path
     voices_dir: Path
+    keep_local_stem_cache: bool = False
 
     @property
     def cache_dir(self) -> Path:
@@ -370,4 +371,5 @@ def load_config() -> WorkerConfig:
         stems_cache_dir=stems_cache,
         applio_dir=applio_dir,
         voices_dir=voices_dir,
+        keep_local_stem_cache=os.getenv("KEEP_LOCAL_STEM_CACHE", "false").strip().lower() == "true",
     )
