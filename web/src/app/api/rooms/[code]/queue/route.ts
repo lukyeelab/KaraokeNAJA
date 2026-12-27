@@ -169,7 +169,8 @@ export async function PATCH(
     }
 
     const hostOnlyActions = new Set(['set_playing', 'skip', 'reprocess_format']);
-    const isHost = body.hostToken ? await verifyHostToken(code, body.hostToken) : false;
+    const hostToken = req.headers.get('x-host-token') || body.hostToken;
+    const isHost = hostToken ? await verifyHostToken(code, hostToken) : false;
 
     if (hostOnlyActions.has(body.action) && !isHost) {
       return NextResponse.json({ error: 'Host authorization required' }, { status: 403 });
@@ -215,6 +216,7 @@ export async function PATCH(
       playing: updatedQueue.playing,
       queued: updatedQueue.queued,
       wishlistCount: updatedQueue.wishlistCount,
+      wishlist: isHost ? updatedQueue.wishlist : [],
     });
   } catch (err) {
     if (err instanceof PriorityJumpLimitError) {

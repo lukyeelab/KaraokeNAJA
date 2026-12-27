@@ -55,6 +55,9 @@ function statusMeta(
   isPrefetching: boolean,
   isPreloadedRam: boolean
 ) {
+  if (item.id.startsWith('opt_')) {
+    return { text: 'กำลังเพิ่มเข้าคิว...', dot: 'bg-[#ff7a2f] animate-pulse', cls: 'text-[#ff8c52]' };
+  }
   if (item.mode === 'karaoke_direct') {
     return { text: 'Direct', dot: 'bg-emerald-400', cls: 'text-emerald-300' };
   }
@@ -253,10 +256,10 @@ export const QueuePanel = memo(function QueuePanel({
         </div>
 
         {/* Track List */}
-        <div className="studio-scroll flex-1 divide-y divide-white/6 overflow-y-auto">
+        <div className="studio-scroll flex-1 space-y-1 overflow-y-auto p-2">
           {/* Currently Playing Row */}
           {playing && (
-            <div className="flex items-center gap-3 bg-[#1a1d27] px-4 py-3">
+            <div className="flex items-center gap-3 rounded-xl bg-[#1a1d27] px-3 py-2.5">
               <div className="relative h-10 w-14 shrink-0 overflow-hidden rounded-md bg-black">
                 {playing.song.thumbnailUrl ? (
                   /* eslint-disable-next-line @next/next/no-img-element */
@@ -306,12 +309,14 @@ export const QueuePanel = memo(function QueuePanel({
             </div>
           ) : (
             queued.map((item, idx) => {
+              const isOptimistic = item.id.startsWith('opt_');
               const inIdb = cachedKeys.has(item.song.canonicalKey);
               const isPrefetching = prefetchingKey === item.song.canonicalKey;
               const isPreloadedRam = preloadedReadyKey === item.song.canonicalKey;
               const status = statusMeta(item, inIdb, isPrefetching, isPreloadedRam);
               const dur = formatClock(item.song.durationSec);
               const formatDiffers =
+                !isOptimistic &&
                 item.mode === 'stem_ai' &&
                 item.song.status === 'ready' &&
                 item.song.audioFormat !== roomAudioFormat;
@@ -319,15 +324,16 @@ export const QueuePanel = memo(function QueuePanel({
               return (
                 <div
                   key={item.id}
-                  className="card-deferred group flex items-center gap-2.5 px-3.5 py-2.5 transition hover:bg-white/[0.04]"
+                  className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 transition hover:bg-white/[0.04]"
                 >
                   {/* Thumbnail with 1-Click Play Overlay (YouTube Music style!) */}
                   <button
                     type="button"
+                    disabled={isOptimistic}
                     onClick={() => onPlayItem(item.id)}
-                    title={`เล่น "${item.song.title}" ทันที`}
+                    title={isOptimistic ? 'กำลังบันทึกเข้าคิว...' : `เล่น "${item.song.title}" ทันที`}
                     aria-label={`เล่น ${item.song.title} ทันที`}
-                    className="relative h-10 min-h-[40px] w-14 min-w-[56px] shrink-0 overflow-hidden rounded-md bg-black focus-visible:outline-2 focus-visible:outline-[#ff5a1f]"
+                    className="relative h-10 min-h-[40px] w-14 min-w-[56px] shrink-0 overflow-hidden rounded-md bg-black focus-visible:outline-2 focus-visible:outline-[#ff5a1f] disabled:cursor-wait"
                   >
                     {item.song.thumbnailUrl ? (
                       /* eslint-disable-next-line @next/next/no-img-element */
@@ -353,8 +359,9 @@ export const QueuePanel = memo(function QueuePanel({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
+                        disabled={isOptimistic}
                         onClick={() => onPlayItem(item.id)}
-                        className="min-w-0 truncate text-left text-sm font-medium text-white hover:text-[#ff8c3a]"
+                        className="min-w-0 truncate text-left text-sm font-medium text-white hover:text-[#ff8c3a] disabled:cursor-wait"
                       >
                         {item.song.title}
                       </button>
@@ -382,7 +389,7 @@ export const QueuePanel = memo(function QueuePanel({
                         {dur}
                       </span>
                     )}
-                    {idx > 0 && (
+                    {idx > 0 && !isOptimistic && (
                       <button
                         type="button"
                         onClick={() => onPlayNext(item.id)}
@@ -406,7 +413,7 @@ export const QueuePanel = memo(function QueuePanel({
                     )}
                     <button
                       type="button"
-                      disabled={idx === 0}
+                      disabled={isOptimistic || idx === 0}
                       onClick={() => onMove(item.id, 'move_up')}
                       aria-label="เลื่อนขึ้น"
                       className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-white active:scale-95 disabled:opacity-25 [@media(pointer:fine)]:min-h-[32px] [@media(pointer:fine)]:min-w-[32px]"
@@ -415,7 +422,7 @@ export const QueuePanel = memo(function QueuePanel({
                     </button>
                     <button
                       type="button"
-                      disabled={idx === queued.length - 1}
+                      disabled={isOptimistic || idx === queued.length - 1}
                       onClick={() => onMove(item.id, 'move_down')}
                       aria-label="เลื่อนลง"
                       className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-white active:scale-95 disabled:opacity-25 [@media(pointer:fine)]:min-h-[32px] [@media(pointer:fine)]:min-w-[32px]"
@@ -424,10 +431,11 @@ export const QueuePanel = memo(function QueuePanel({
                     </button>
                     <button
                       type="button"
+                      disabled={isOptimistic}
                       onClick={() => onRemove(item.id)}
                       title="ลบจากคิว (คอมที่บ้านจะยังแอบแยกเก็บเผื่อเรียกใหม่)"
                       aria-label="ลบจากคิว"
-                      className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300 active:scale-95 [@media(pointer:fine)]:min-h-[32px] [@media(pointer:fine)]:min-w-[32px]"
+                      className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300 active:scale-95 disabled:opacity-25 [@media(pointer:fine)]:min-h-[32px] [@media(pointer:fine)]:min-w-[32px]"
                     >
                       <Trash2 className="h-4 w-4 [@media(pointer:fine)]:h-3.5 [@media(pointer:fine)]:w-3.5" />
                     </button>
@@ -466,7 +474,7 @@ export const QueuePanel = memo(function QueuePanel({
           <div className="border-b border-white/8 px-4 py-3 text-xs text-slate-400">
             เพลงที่ลบออกจากคิวจะถูกเก็บไว้ตรงนี้ เพื่อให้การ์ดจอคอมที่บ้านแอบแยกเก็บลง Google Drive 5TB ยามว่าง
           </div>
-          <div className="studio-scroll flex-1 divide-y divide-white/6 overflow-y-auto">
+          <div className="studio-scroll flex-1 space-y-1 overflow-y-auto p-2">
             {wishlist.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center text-xs text-slate-400">
                 <HardDrive className="h-6 w-6 text-slate-500" />
@@ -474,7 +482,7 @@ export const QueuePanel = memo(function QueuePanel({
               </div>
             ) : (
               wishlist.map((w) => (
-                <div key={w.id} className="card-deferred flex items-center justify-between gap-3 px-4 py-2.5">
+                <div key={w.id} className="flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 hover:bg-white/[0.03]">
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium text-slate-200">{w.song.title}</p>
                     <p className="truncate text-xs text-slate-400">

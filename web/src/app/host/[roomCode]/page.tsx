@@ -27,6 +27,7 @@ import {
 } from '@/lib/ai/tablet-capability';
 import { GoogleDriveGasAdapter } from '@/lib/storage/drive-client';
 import { getSupabaseBrowserClient } from '@/lib/data/supabase-client';
+import { canonicalizeSource } from '@/lib/karaoke-detect';
 import {
   DEFAULT_ROOM_SETTINGS,
   STEM_NAMES,
@@ -221,6 +222,9 @@ export default function HostStagePage() {
   const [isSwappingVoice, setIsSwappingVoice] = useState(false);
   const voiceFetchInFlightRef = useRef<Map<string, Promise<Blob>>>(new Map());
   const voiceSwapSeqRef = useRef(0);
+  const pendingOptimisticItemsRef = useRef<Map<string, QueueItem>>(new Map());
+  const pendingDeletedIdsRef = useRef<Set<string>>(new Set());
+  const optimisticSeqRef = useRef(0);
   const [localhostUpgradeUrl, setLocalhostUpgradeUrl] = useState<string | null>(null);
   const [workerStatus, setWorkerStatus] = useState<WorkerHealthStatus | null>(null);
   const [tabletCapability, setTabletCapability] = useState<TabletCapabilityReport | null>(null);
@@ -368,7 +372,29 @@ export default function HostStagePage() {
       lastQueueFingerprintRef.current = fp;
       setRoom(data.room);
       setPlaying(data.playing);
-      setQueued(data.queued);
+      // Exclude items currently mid-delete and preserve still-in-flight optimistic inserts
+      const visibleServerQueued =
+        pendingDeletedIdsRef.current.size > 0
+          ? data.queued.filter((item) => !pendingDeletedIdsRef.current.has(item.id))
+          : data.queued;
+      if (pendingOptimisticItemsRef.current.size > 0) {
+        const serverKeys = new Set<string>();
+        if (data.playing) serverKeys.add(data.playing.song.canonicalKey);
+        for (const item of visibleServerQueued) serverKeys.add(item.song.canonicalKey);
+        const remainingOpt: QueueItem[] = [];
+        for (const opt of pendingOptimisticItemsRef.current.values()) {
+          if (!serverKeys.has(opt.song.canonicalKey)) {
+            remainingOpt.push(opt);
+          }
+        }
+        setQueued(
+          remainingOpt.length > 0
+            ? [...visibleServerQueued, ...remainingOpt].sort((a, b) => a.position - b.position)
+            : visibleServerQueued
+        );
+      } else {
+        setQueued(visibleServerQueued);
+      }
       setWishlistCount(data.wishlistCount);
       setWishlist(data.wishlist);
     } catch {
@@ -380,13 +406,41 @@ export default function HostStagePage() {
     autoPlayNextRef.current = true;
     await engineRef.current?.pause();
     syncEngineSnapshot();
-    await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'skip', hostToken }),
-    });
-    await fetchHostQueue(true);
-  }, [roomCode, hostToken, fetchHostQueue, syncEngineSnapshot]);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(hostToken ? { 'x-host-token': hostToken } : {}),
+        },
+        body: JSON.stringify({ action: 'skip', hostToken }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(err.error || 'ข้ามเพลงไม่สำเร็จ');
+        return;
+      }
+      const updated = (await res.json().catch(() => null)) as {
+        playing?: QueueItem | null;
+        queued?: QueueItem[];
+        wishlistCount?: number;
+        wishlist?: QueueItem[];
+      } | null;
+      lastQueueFingerprintRef.current = '';
+      if (updated && Array.isArray(updated.queued)) {
+        setPlaying(updated.playing ?? null);
+        setQueued(
+          updated.queued.filter((item) => !pendingDeletedIdsRef.current.has(item.id))
+        );
+        if (typeof updated.wishlistCount === 'number') setWishlistCount(updated.wishlistCount);
+        if (Array.isArray(updated.wishlist)) setWishlist(updated.wishlist);
+      } else {
+        await fetchHostQueue(true);
+      }
+    } catch {
+      showToast('ข้ามเพลงไม่สำเร็จ กรุณาลองใหม่');
+    }
+  }, [roomCode, hostToken, fetchHostQueue, syncEngineSnapshot, showToast]);
   handleSkipNextRef.current = handleSkipNext;
 
   // Mount StemMixerEngine STRICTLY ONCE (hostToken hydration NEVER recreates AudioContext!)
@@ -1033,6 +1087,7 @@ export default function HostStagePage() {
     candidates.push(...queued.slice(0, 3));
 
     for (const item of candidates) {
+      if (item.id.startsWith('opt_')) continue;
       if (item.mode !== 'stem_ai') continue;
       const song = item.song as SongRecord;
       if (
@@ -1286,26 +1341,132 @@ export default function HostStagePage() {
       action: 'play_next' | 'move_up' | 'move_down' | 'set_playing' | 'remove' | 'reprocess_format',
       queueItemId: string
     ) => {
+      if (queueItemId.startsWith('opt_')) return;
+
+      let prevQueuedSnapshot: QueueItem[] = [];
+      const prevWishlistCountSnapshot = wishlistCount;
+
       if (action === 'set_playing') {
         autoPlayNextRef.current = true;
+      } else if (action === 'remove') {
+        pendingDeletedIdsRef.current.add(queueItemId);
+        setQueued((prev) => {
+          prevQueuedSnapshot = prev;
+          return prev.filter((item) => item.id !== queueItemId);
+        });
+        setWishlistCount((c) => c + 1);
+      } else if (action === 'move_up' || action === 'move_down') {
+        setQueued((prev) => {
+          prevQueuedSnapshot = prev;
+          const idx = prev.findIndex((item) => item.id === queueItemId);
+          const swapIdx = action === 'move_up' ? idx - 1 : idx + 1;
+          if (idx < 0 || swapIdx < 0 || swapIdx >= prev.length) return prev;
+          const next = [...prev];
+          const a = next[idx];
+          const b = next[swapIdx];
+          next[idx] = { ...b, position: a.position };
+          next[swapIdx] = { ...a, position: b.position };
+          return next;
+        });
+      } else if (action === 'play_next') {
+        setQueued((prev) => {
+          prevQueuedSnapshot = prev;
+          const idx = prev.findIndex((item) => item.id === queueItemId);
+          if (idx <= 0) return prev;
+          const target = prev[idx];
+          const topPos = prev[0].position;
+          const rest = prev.filter((item) => item.id !== queueItemId);
+          return [{ ...target, position: topPos - 10 }, ...rest];
+        });
       }
-      await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action,
-          queueItemId,
-          hostToken,
-          audioFormat: room?.settings.audioFormat,
-          replaceExisting: room?.settings.replaceExistingFormat ?? true,
-        }),
-      });
-      if (action === 'remove') {
-        showToast('ย้ายออกจากคิวไป Lane 2 แล้ว (คอมที่บ้านจะแอบแยกเก็บเผื่อเรียกใหม่)');
+
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(hostToken ? { 'x-host-token': hostToken } : {}),
+          },
+          body: JSON.stringify({
+            action,
+            queueItemId,
+            hostToken,
+            audioFormat: room?.settings.audioFormat,
+            replaceExisting: room?.settings.replaceExistingFormat ?? true,
+          }),
+        });
+
+        const payload = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          playing?: QueueItem | null;
+          queued?: QueueItem[];
+          wishlistCount?: number;
+          wishlist?: QueueItem[];
+        };
+
+        if (!res.ok) {
+          if (prevQueuedSnapshot.length > 0 || action === 'remove') {
+            setQueued(prevQueuedSnapshot);
+            setWishlistCount(prevWishlistCountSnapshot);
+          }
+          showToast(payload.error || 'อัปเดตคิวไม่สำเร็จ — กรุณารีเฟรชหน้าเว็บ');
+          return;
+        }
+
+        lastQueueFingerprintRef.current = '';
+        if (action === 'remove') {
+          pendingDeletedIdsRef.current.delete(queueItemId);
+          showToast('ลบเพลงออกจากคิวแล้ว');
+        }
+
+        if (Array.isArray(payload.queued)) {
+          const filteredServer = payload.queued.filter(
+            (item) => !pendingDeletedIdsRef.current.has(item.id)
+          );
+          if (pendingOptimisticItemsRef.current.size > 0) {
+            const serverKeys = new Set<string>();
+            if (payload.playing) serverKeys.add(payload.playing.song.canonicalKey);
+            for (const item of filteredServer) serverKeys.add(item.song.canonicalKey);
+            const remainingOpt: QueueItem[] = [];
+            for (const opt of pendingOptimisticItemsRef.current.values()) {
+              if (!serverKeys.has(opt.song.canonicalKey)) remainingOpt.push(opt);
+            }
+            setQueued(
+              remainingOpt.length > 0
+                ? [...filteredServer, ...remainingOpt].sort((a, b) => a.position - b.position)
+                : filteredServer
+            );
+          } else {
+            setQueued(filteredServer);
+          }
+          if (payload.playing !== undefined) setPlaying(payload.playing);
+          if (typeof payload.wishlistCount === 'number') setWishlistCount(payload.wishlistCount);
+          if (Array.isArray(payload.wishlist)) setWishlist(payload.wishlist);
+        } else {
+          void fetchHostQueue(true);
+        }
+      } catch {
+        if (prevQueuedSnapshot.length > 0 || action === 'remove') {
+          setQueued(prevQueuedSnapshot);
+          setWishlistCount(prevWishlistCountSnapshot);
+        }
+        showToast('เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ กรุณาลองใหม่');
+      } finally {
+        if (action === 'remove') {
+          pendingDeletedIdsRef.current.delete(queueItemId);
+        }
       }
-      await fetchHostQueue(true);
     },
-    [roomCode, hostToken, room?.settings.audioFormat, room?.settings.replaceExistingFormat, showToast, fetchHostQueue]
+    [
+      roomCode,
+      hostToken,
+      wishlistCount,
+      room?.settings.audioFormat,
+      room?.settings.replaceExistingFormat,
+      showToast,
+      fetchHostQueue,
+    ]
   );
 
   const fetchVoiceCoverBlob = useCallback(
@@ -1743,44 +1904,127 @@ export default function HostStagePage() {
       void engineRef.current?.unlockAudio();
       const wasIdle = !playingRef.current;
 
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, hostToken }),
-      });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(err.error || 'เพิ่มเพลงไม่สำเร็จ');
-      }
-      const added = (await res.json()) as {
-        queueItem?: QueueItem;
-        deduplicatedCacheHit?: boolean;
-        enqueuedLane?: 1 | 2 | null;
+      // 0ms Optimistic Insert: song jumps straight into QueuePanel immediately (no spinner in search!)
+      const canonical = canonicalizeSource(payload.sourceInput);
+      const tempId = `opt_${++optimisticSeqRef.current}_${Date.now()}`;
+      const nowIso = new Date().toISOString();
+      const optSong: SongRecord = {
+        id: tempId,
+        canonicalKey: canonical.canonicalKey,
+        sourceUrl: canonical.sourceUrl,
+        sourceType: canonical.youtubeId ? 'youtube' : 'upload',
+        youtubeId: canonical.youtubeId,
+        title: payload.title?.trim() || payload.sourceInput.trim(),
+        artist: payload.artist?.trim() || '',
+        durationSec: payload.durationSec ?? 0,
+        thumbnailUrl: payload.thumbnailUrl ?? canonical.thumbnailUrl,
+        isKaraokeDirect: payload.modeOverride === 'karaoke_direct',
+        audioFormat: payload.audioFormatOverride,
+        driveFiles: {},
+        lyricsSynced: [],
+        lyricsSource: 'none',
+        status: payload.modeOverride === 'karaoke_direct' ? 'ready' : 'pending',
+        processingTier: payload.modeOverride === 'karaoke_direct' ? 'direct' : null,
+        errorMessage: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
-      const startedPlaying = wasIdle || added.queueItem?.status === 'playing';
-      if (startedPlaying) {
+
+      const optItemBase: QueueItem = {
+        id: tempId,
+        roomId: room?.id || roomCode,
+        songId: tempId,
+        position: 0,
+        requestedBy: (payload.requestedBy || requestedBy || 'Host').slice(0, 40),
+        requestedDeviceId: null,
+        isPriorityJump: false,
+        mode: payload.modeOverride,
+        status: 'queued',
+        createdAt: nowIso,
+        song: optSong,
+      };
+
+      setQueued((prev) => {
+        const position =
+          payload.playNext && prev.length > 0
+            ? prev[0].position - 10
+            : prev.reduce((maxP, item) => Math.max(maxP, item.position), 0) + 100;
+        const optItem: QueueItem = { ...optItemBase, position };
+        pendingOptimisticItemsRef.current.set(tempId, optItem);
+        return [...prev, optItem].sort((a, b) => a.position - b.position);
+      });
+
+      if (wasIdle) {
         autoPlayNextRef.current = true;
         setSearchViewOpen(false);
-        showToast(
-          added.deduplicatedCacheHit
-            ? 'เจอเพลงในคลังแล้ว — เริ่มเล่นทันที!'
-            : added.enqueuedLane === 1
-              ? 'เริ่มเล่นทันที และส่งเข้า Lane 1 แยกเสียงพื้นหลังแล้ว'
-              : 'เริ่มเล่นเพลงแรกทันที!'
-        );
-      } else {
-        showToast(
-          added.deduplicatedCacheHit
-            ? 'เจอเพลงในคลังแล้ว — ข้ามการประมวลผล AI!'
-            : added.enqueuedLane === 1
-              ? 'ส่งเข้า Lane 1 ด่วนแล้ว'
-              : 'เพิ่มเข้าคิวเรียบร้อย'
-        );
       }
-      await fetchHostQueue(true);
-      return { startedPlaying };
+
+      try {
+        const { thumbnailUrl: _thumb, ...requestPayload } = payload;
+        void _thumb;
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...requestPayload, hostToken }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error || 'เพิ่มเพลงไม่สำเร็จ');
+        }
+        const added = (await res.json()) as {
+          queueItem?: QueueItem;
+          deduplicatedCacheHit?: boolean;
+          enqueuedLane?: 1 | 2 | null;
+        };
+
+        pendingOptimisticItemsRef.current.delete(tempId);
+        lastQueueFingerprintRef.current = '';
+
+        const startedPlaying = wasIdle || added.queueItem?.status === 'playing';
+        if (added.queueItem) {
+          const realItem = added.queueItem;
+          if (realItem.status === 'playing') {
+            autoPlayNextRef.current = true;
+            setSearchViewOpen(false);
+            setQueued((prev) => prev.filter((item) => item.id !== tempId && item.id !== realItem.id));
+            setPlaying(realItem);
+          } else {
+            setQueued((prev) => {
+              const cleaned = prev.filter((item) => item.id !== tempId && item.id !== realItem.id);
+              return [...cleaned, realItem].sort((a, b) => a.position - b.position);
+            });
+          }
+        } else {
+          setQueued((prev) => prev.filter((item) => item.id !== tempId));
+          void fetchHostQueue(true);
+        }
+
+        if (startedPlaying) {
+          showToast(
+            added.deduplicatedCacheHit
+              ? 'เจอเพลงในคลังแล้ว — เริ่มเล่นทันที!'
+              : added.enqueuedLane === 1
+                ? 'เริ่มเล่นทันที และส่งเข้า Lane 1 แยกเสียงพื้นหลังแล้ว'
+                : 'เริ่มเล่นเพลงแรกทันที!'
+          );
+        } else {
+          showToast(
+            added.deduplicatedCacheHit
+              ? 'เจอเพลงในคลังแล้ว — ข้ามการประมวลผล AI!'
+              : added.enqueuedLane === 1
+                ? 'ส่งเข้า Lane 1 ด่วนแล้ว'
+                : 'เพิ่มเข้าคิวเรียบร้อย'
+          );
+        }
+        return { startedPlaying };
+      } catch (err) {
+        pendingOptimisticItemsRef.current.delete(tempId);
+        setQueued((prev) => prev.filter((item) => item.id !== tempId));
+        showToast(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
+        throw err;
+      }
     },
-    [roomCode, hostToken, showToast, fetchHostQueue]
+    [room?.id, roomCode, hostToken, requestedBy, showToast, fetchHostQueue]
   );
 
   const handleAddSongSubmit = useCallback(

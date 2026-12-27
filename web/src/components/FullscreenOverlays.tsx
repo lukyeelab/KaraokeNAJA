@@ -767,7 +767,7 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
   const [libraryHasMore, setLibraryHasMore] = useState(false);
   const [loadingLibrary, setLoadingLibrary] = useState(false);
 
-  const [addingKeys, setAddingKeys] = useState<Set<string>>(() => new Set());
+  const cooldownKeysRef = useRef<Map<string, number>>(new Map());
   const [addedKeys, setAddedKeys] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
 
@@ -884,38 +884,31 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
 
   const handleQueue = useCallback(
     async (key: string, payload: SongSubmitPayload) => {
-      let alreadyAdding = false;
-      setAddingKeys((prev) => {
-        if (prev.has(key)) {
-          alreadyAdding = true;
-          return prev;
-        }
-        const next = new Set(prev);
-        next.add(key);
-        return next;
-      });
-      if (alreadyAdding) return;
+      const now = Date.now();
+      const lastTap = cooldownKeysRef.current.get(key) ?? 0;
+      if (now - lastTap < 500) return;
+      cooldownKeysRef.current.set(key, now);
 
       setError(null);
+      setAddedKeys((prev) => ({ ...prev, [key]: true }));
       try {
         await onSubmitSong(payload);
-        setAddedKeys((prev) => ({ ...prev, [key]: true }));
         setTimeout(() => {
           setAddedKeys((prev) => {
+            if (!prev[key]) return prev;
             const next = { ...prev };
             delete next[key];
             return next;
           });
-        }, 2800);
+        }, 2200);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
-      } finally {
-        setAddingKeys((prev) => {
-          if (!prev.has(key)) return prev;
-          const next = new Set(prev);
-          next.delete(key);
+        setAddedKeys((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
           return next;
         });
+        setError(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
       }
     },
     [onSubmitSong]
@@ -1030,8 +1023,6 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                   {librarySongs.map((song) => {
                     const key = `fs_lib_${song.id}`;
                     const jumpKey = `${key}_next`;
-                    const isAdding = addingKeys.has(key);
-                    const isJumping = addingKeys.has(jumpKey);
                     const isAdded = Boolean(addedKeys[key]);
                     const isJumped = Boolean(addedKeys[jumpKey]);
                     const sourceUrl = song.youtubeId
@@ -1045,13 +1036,13 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                       >
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleQueue(key, {
                               sourceInput: sourceUrl,
                               title: song.title,
                               artist: song.artist,
                               durationSec: song.durationSec,
+                              thumbnailUrl: song.thumbnailUrl,
                               requestedBy,
                               modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                               audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -1102,13 +1093,13 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                         <div className="px-2.5 pb-2.5">
                           <button
                             type="button"
-                            disabled={isAdding || isJumping}
                             onClick={() =>
                               void handleQueue(jumpKey, {
                                 sourceInput: sourceUrl,
                                 title: song.title,
                                 artist: song.artist,
                                 durationSec: song.durationSec,
+                                thumbnailUrl: song.thumbnailUrl,
                                 requestedBy,
                                 modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                                 audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -1122,9 +1113,7 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                                 : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                             }`}
                           >
-                            {isJumping ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : isJumped ? (
+                            {isJumped ? (
                               <Check className="h-3 w-3" />
                             ) : (
                               <CornerDownRight className="h-3 w-3" />
@@ -1173,13 +1162,13 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
               </div>
               <button
                 type="button"
-                disabled={addingKeys.has('fs_probe')}
                 onClick={() =>
                   void handleQueue('fs_probe', {
                     sourceInput: youtubeProbe.sourceUrl,
                     title: youtubeProbe.title,
                     artist: youtubeProbe.artist,
                     durationSec: youtubeProbe.durationSec,
+                    thumbnailUrl: youtubeProbe.thumbnailUrl,
                     requestedBy,
                     modeOverride: youtubeProbe.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                     audioFormatOverride: defaultAudioFormat,
@@ -1189,8 +1178,12 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                 }
                 className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-full bg-[#ff5a1f] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#ff6d38] active:scale-[0.98]"
               >
-                <Plus className="h-3.5 w-3.5" />
-                เพิ่มลิงก์นี้
+                {addedKeys['fs_probe'] ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                {addedKeys['fs_probe'] ? 'เข้าคิวแล้ว' : 'เพิ่มลิงก์นี้'}
               </button>
             </div>
           )}
@@ -1207,8 +1200,6 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                     {cachedResults.map((song) => {
                       const key = `fs_c_${song.id}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKeys.has(key);
-                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const sourceUrl = song.youtubeId
@@ -1222,13 +1213,13 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                         >
                           <button
                             type="button"
-                            disabled={isAdding || isJumping}
                             onClick={() =>
                               void handleQueue(key, {
                                 sourceInput: sourceUrl,
                                 title: song.title,
                                 artist: song.artist,
                                 durationSec: song.durationSec,
+                                thumbnailUrl: song.thumbnailUrl,
                                 requestedBy,
                                 modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                                 audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -1259,13 +1250,13 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                           </button>
                           <button
                             type="button"
-                            disabled={isAdding || isJumping}
                             onClick={() =>
                               void handleQueue(jumpKey, {
                                 sourceInput: sourceUrl,
                                 title: song.title,
                                 artist: song.artist,
                                 durationSec: song.durationSec,
+                                thumbnailUrl: song.thumbnailUrl,
                                 requestedBy,
                                 modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                                 audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -1309,8 +1300,6 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                     {youtubeResults.map((yt) => {
                       const key = `fs_yt_${yt.youtubeId}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKeys.has(key);
-                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const isReadyCached = yt.cachedSong?.status === 'ready';
@@ -1322,13 +1311,13 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                         >
                           <button
                             type="button"
-                            disabled={isAdding || isJumping}
                             onClick={() =>
                               void handleQueue(key, {
                                 sourceInput: yt.sourceUrl,
                                 title: yt.title,
                                 artist: yt.artist,
                                 durationSec: yt.durationSec,
+                                thumbnailUrl: yt.thumbnailUrl,
                                 requestedBy,
                                 modeOverride: yt.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                                 audioFormatOverride: defaultAudioFormat,
@@ -1377,13 +1366,13 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                           <div className="px-2.5 pb-2.5">
                             <button
                               type="button"
-                              disabled={isAdding || isJumping}
                               onClick={() =>
                                 void handleQueue(jumpKey, {
                                   sourceInput: yt.sourceUrl,
                                   title: yt.title,
                                   artist: yt.artist,
                                   durationSec: yt.durationSec,
+                                  thumbnailUrl: yt.thumbnailUrl,
                                   requestedBy,
                                   modeOverride: yt.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                                   audioFormatOverride: defaultAudioFormat,
@@ -1397,9 +1386,7 @@ export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
                                   : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                               }`}
                             >
-                              {isJumping ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : isJumped ? (
+                              {isJumped ? (
                                 <Check className="h-3 w-3" />
                               ) : (
                                 <CornerDownRight className="h-3 w-3" />

@@ -76,7 +76,7 @@ input[type="range"] {
   content: "";
   position: absolute;
   inset: auto 0 0;
-  border-block-end: 2px solid #ffffff;
+  border-block-end: 2px solid var(--jbl-orange);
 }
 
 /* ============================================================================
@@ -344,6 +344,11 @@ dialog.studio-dialog::backdrop {
   backdrop-filter: blur(8px);
   overflow: hidden;
   overscroll-behavior: contain;
+}
+
+.studio-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #2a2f3d transparent;
 }
 
 @supports not (scrollbar-color: auto) {

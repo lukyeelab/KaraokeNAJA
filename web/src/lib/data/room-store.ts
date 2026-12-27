@@ -902,7 +902,7 @@ export async function mutateQueueItem(
   if (sb) {
     const { data: items } = await sb
       .from('queue_items')
-      .select('id, song_id, position, status, mode, requested_by, requested_device_id, song:songs_cache(title)')
+      .select('id, song_id, position, status, mode, requested_by, requested_device_id, song:songs_cache(title, status)')
       .eq('room_id', room.id)
       .in('status', ['playing', 'queued'])
       .order('position', { ascending: true });
@@ -1012,9 +1012,17 @@ export async function mutateQueueItem(
       ) {
         throw new Error('คุณสามารถลบได้เฉพาะเพลงที่คุณขอเองเท่านั้น');
       }
-      // Soft-remove into Lane 2 wishlist so Home PC can still silently cache it when idle!
-      await sb.from('queue_items').update({ status: 'removed_to_wishlist' }).eq('id', target.id);
-      if (target.mode === 'stem_ai') {
+      // Soft-remove into Lane 2 wishlist; only enqueue Lane 2 GPU work if the song is NOT already ready!
+      const { error: rmErr } = await sb
+        .from('queue_items')
+        .update({ status: 'removed_to_wishlist' })
+        .eq('id', target.id);
+      if (rmErr) {
+        throw new Error(rmErr.message || 'ลบเพลงออกจากคิวไม่สำเร็จ');
+      }
+      const songObj = Array.isArray(target.song) ? target.song[0] : target.song;
+      const songStatus = String((songObj as { status?: string } | null)?.status || '');
+      if (target.mode === 'stem_ai' && songStatus !== 'ready') {
         await sb
           .from('background_jobs')
           .upsert(

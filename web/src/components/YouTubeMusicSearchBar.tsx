@@ -23,6 +23,7 @@ export interface SongSubmitPayload {
   title?: string;
   artist?: string;
   durationSec?: number;
+  thumbnailUrl?: string | null;
   requestedBy?: string;
   modeOverride: QueueMode;
   audioFormatOverride: AudioFormat;
@@ -131,7 +132,7 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
   );
   const [loadingQuick, setLoadingQuick] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(-1);
-  const [addingKeys, setAddingKeys] = useState<Set<string>>(() => new Set());
+  const cooldownKeysRef = useRef<Map<string, number>>(new Map());
   const [addedKeys, setAddedKeys] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -292,38 +293,34 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
 
   const handleInstantAdd = useCallback(
     async (key: string, payload: SongSubmitPayload) => {
-      let alreadyAdding = false;
-      setAddingKeys((prev) => {
-        if (prev.has(key)) {
-          alreadyAdding = true;
-          return prev;
-        }
-        const next = new Set(prev);
-        next.add(key);
-        return next;
-      });
-      if (alreadyAdding) return;
+      const now = Date.now();
+      const lastTap = cooldownKeysRef.current.get(key) ?? 0;
+      if (now - lastTap < 500) return;
+      cooldownKeysRef.current.set(key, now);
+
+      // Immediate 0ms checkmark feedback — song jumps straight into the QueuePanel without spinning here!
+      setAddedKeys((prev) => ({ ...prev, [key]: true }));
 
       try {
         const res = await onQuickAddSong(payload);
         invalidateLibraryQuickCache();
-        setAddedKeys((prev) => ({ ...prev, [key]: true }));
         if (res?.startedPlaying) {
           setOpen(false);
           inputRef.current?.blur();
         }
         setTimeout(() => {
           setAddedKeys((prev) => {
+            if (!prev[key]) return prev;
             const next = { ...prev };
             delete next[key];
             return next;
           });
-        }, 2500);
-      } finally {
-        setAddingKeys((prev) => {
-          if (!prev.has(key)) return prev;
-          const next = new Set(prev);
-          next.delete(key);
+        }, 2200);
+      } catch {
+        setAddedKeys((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
           return next;
         });
       }
@@ -466,8 +463,6 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                   {librarySongs.slice(0, 5).map((song) => {
                     const key = `lib_${song.id}`;
                     const jumpKey = `${key}_next`;
-                    const isAdding = addingKeys.has(key);
-                    const isJumping = addingKeys.has(jumpKey);
                     const isAdded = Boolean(addedKeys[key]);
                     const isJumped = Boolean(addedKeys[jumpKey]);
                     const sourceUrl = song.youtubeId
@@ -481,13 +476,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                       >
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleInstantAdd(key, {
                               sourceInput: sourceUrl,
                               title: song.title,
                               artist: song.artist,
                               durationSec: song.durationSec,
+                              thumbnailUrl: song.thumbnailUrl,
                               requestedBy,
                               modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                               audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -496,7 +491,7 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                             })
                           }
                           title="กดเพื่อเพิ่มเข้าคิวทันที"
-                          className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left transition active:scale-[0.98] disabled:opacity-60"
+                          className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left transition active:scale-[0.98]"
                         >
                           <div className="relative h-9 w-14 shrink-0 overflow-hidden rounded bg-white/8">
                             {song.thumbnailUrl ? (
@@ -520,9 +515,6 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                               <p className="truncate text-sm font-medium text-white group-hover:text-[#ff8c52]">
                                 {song.title}
                               </p>
-                              {isAdding && (
-                                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#ff7a2f]" />
-                              )}
                               {isAdded && (
                                 <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
                                   <Check className="h-3 w-3" />
@@ -546,13 +538,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
 
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleInstantAdd(jumpKey, {
                               sourceInput: sourceUrl,
                               title: song.title,
                               artist: song.artist,
                               durationSec: song.durationSec,
+                              thumbnailUrl: song.thumbnailUrl,
                               requestedBy,
                               modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                               audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -566,9 +558,7 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                               : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                           }`}
                         >
-                          {isJumping ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : isJumped ? (
+                          {isJumped ? (
                             <Check className="h-3.5 w-3.5" />
                           ) : (
                             <CornerDownRight className="h-3.5 w-3.5" />
@@ -623,13 +613,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                   <div className="flex items-center gap-2.5">
                     <button
                       type="button"
-                      disabled={addingKeys.has('probe') || addingKeys.has('probe_next')}
                       onClick={() =>
                         void handleInstantAdd('probe', {
                           sourceInput: youtubeProbe.sourceUrl,
                           title: youtubeProbe.title,
                           artist: youtubeProbe.artist,
                           durationSec: youtubeProbe.durationSec,
+                          thumbnailUrl: youtubeProbe.thumbnailUrl,
                           requestedBy,
                           modeOverride: youtubeProbe.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                           audioFormatOverride: defaultAudioFormat,
@@ -650,9 +640,17 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                         />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-semibold text-white group-hover:text-[#ff8c52]">
-                          {youtubeProbe.title}
-                        </p>
+                        <div className="flex items-center gap-1.5">
+                          <p className="truncate text-sm font-semibold text-white group-hover:text-[#ff8c52]">
+                            {youtubeProbe.title}
+                          </p>
+                          {addedKeys['probe'] && (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                              <Check className="h-3 w-3" />
+                              เข้าคิวแล้ว
+                            </span>
+                          )}
+                        </div>
                         <p className="truncate text-xs text-slate-300">
                           {youtubeProbe.artist || youtubeProbe.channel} • กดเพื่อเพิ่มคิว
                         </p>
@@ -660,13 +658,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                     </button>
                     <button
                       type="button"
-                      disabled={addingKeys.has('probe') || addingKeys.has('probe_next')}
                       onClick={() =>
                         void handleInstantAdd('probe_next', {
                           sourceInput: youtubeProbe.sourceUrl,
                           title: youtubeProbe.title,
                           artist: youtubeProbe.artist,
                           durationSec: youtubeProbe.durationSec,
+                          thumbnailUrl: youtubeProbe.thumbnailUrl,
                           requestedBy,
                           modeOverride: youtubeProbe.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                           audioFormatOverride: defaultAudioFormat,
@@ -674,10 +672,18 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                           playNext: true,
                         })
                       }
-                      className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/20 px-3 text-xs font-bold text-amber-200 transition hover:bg-amber-500 hover:text-slate-950 active:scale-[0.98]"
+                      className={`inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full border px-3 text-xs font-bold transition active:scale-[0.98] ${
+                        addedKeys['probe_next']
+                          ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
+                          : 'border-amber-400/35 bg-amber-500/20 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
+                      }`}
                     >
-                      <CornerDownRight className="h-3.5 w-3.5" />
-                      ลัดคิว
+                      {addedKeys['probe_next'] ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <CornerDownRight className="h-3.5 w-3.5" />
+                      )}
+                      {addedKeys['probe_next'] ? 'ลัดคิวแล้ว' : 'ลัดคิว'}
                     </button>
                   </div>
                 </div>
@@ -689,8 +695,6 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                   {quickCached.map((song) => {
                     const key = `qc_${song.id}`;
                     const jumpKey = `${key}_next`;
-                    const isAdding = addingKeys.has(key);
-                    const isJumping = addingKeys.has(jumpKey);
                     const isAdded = Boolean(addedKeys[key]);
                     const isJumped = Boolean(addedKeys[jumpKey]);
                     const sourceUrl = song.youtubeId
@@ -704,13 +708,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                       >
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleInstantAdd(key, {
                               sourceInput: sourceUrl,
                               title: song.title,
                               artist: song.artist,
                               durationSec: song.durationSec,
+                              thumbnailUrl: song.thumbnailUrl,
                               requestedBy,
                               modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                               audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -719,7 +723,7 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                             })
                           }
                           title="กดเพื่อเพิ่มเข้าคิวทันที"
-                          className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left transition active:scale-[0.98] disabled:opacity-60"
+                          className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left transition active:scale-[0.98]"
                         >
                           <div className="h-10 w-14 shrink-0 overflow-hidden rounded bg-white/8">
                             {song.thumbnailUrl ? (
@@ -742,9 +746,6 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                               <p className="truncate text-sm font-medium text-white group-hover:text-[#ff8c52]">
                                 {song.title}
                               </p>
-                              {isAdding && (
-                                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#ff7a2f]" />
-                              )}
                               {isAdded && (
                                 <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
                                   <Check className="h-3 w-3" />
@@ -762,13 +763,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                         </button>
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleInstantAdd(jumpKey, {
                               sourceInput: sourceUrl,
                               title: song.title,
                               artist: song.artist,
                               durationSec: song.durationSec,
+                              thumbnailUrl: song.thumbnailUrl,
                               requestedBy,
                               modeOverride: song.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                               audioFormatOverride: song.audioFormat || defaultAudioFormat,
@@ -782,9 +783,7 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                               : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                           }`}
                         >
-                          {isJumping ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : isJumped ? (
+                          {isJumped ? (
                             <Check className="h-3.5 w-3.5" />
                           ) : (
                             <CornerDownRight className="h-3.5 w-3.5" />
@@ -798,8 +797,6 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                   {filteredYoutube.map((yt) => {
                     const key = `yt_${yt.youtubeId}`;
                     const jumpKey = `${key}_next`;
-                    const isAdding = addingKeys.has(key);
-                    const isJumping = addingKeys.has(jumpKey);
                     const isAdded = Boolean(addedKeys[key]);
                     const isJumped = Boolean(addedKeys[jumpKey]);
 
@@ -810,13 +807,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                       >
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleInstantAdd(key, {
                               sourceInput: yt.sourceUrl,
                               title: yt.title,
                               artist: yt.artist,
                               durationSec: yt.durationSec,
+                              thumbnailUrl: yt.thumbnailUrl,
                               requestedBy,
                               modeOverride: yt.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                               audioFormatOverride: defaultAudioFormat,
@@ -825,7 +822,7 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                             })
                           }
                           title="กดเพื่อเพิ่มเข้าคิวทันที"
-                          className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left transition active:scale-[0.98] disabled:opacity-60"
+                          className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left transition active:scale-[0.98]"
                         >
                           <div className="relative h-10 w-14 shrink-0 overflow-hidden rounded bg-white/8">
                             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -842,9 +839,6 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                               <p className="truncate text-sm font-medium text-white group-hover:text-[#ff8c52]">
                                 {yt.title}
                               </p>
-                              {isAdding && (
-                                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#ff7a2f]" />
-                              )}
                               {isAdded && (
                                 <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
                                   <Check className="h-3 w-3" />
@@ -861,13 +855,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                         </button>
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleInstantAdd(jumpKey, {
                               sourceInput: yt.sourceUrl,
                               title: yt.title,
                               artist: yt.artist,
                               durationSec: yt.durationSec,
+                              thumbnailUrl: yt.thumbnailUrl,
                               requestedBy,
                               modeOverride: yt.isKaraokeDirect ? 'karaoke_direct' : 'stem_ai',
                               audioFormatOverride: defaultAudioFormat,
@@ -881,9 +875,7 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
                               : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                           }`}
                         >
-                          {isJumping ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : isJumped ? (
+                          {isJumped ? (
                             <Check className="h-3.5 w-3.5" />
                           ) : (
                             <CornerDownRight className="h-3.5 w-3.5" />

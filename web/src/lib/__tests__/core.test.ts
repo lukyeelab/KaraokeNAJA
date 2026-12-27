@@ -591,5 +591,17 @@ describe('auto-play first song when room is idle', () => {
     q = await getRoomQueue('AUTO01', 'host');
     expect(q.playing?.id).toBe(third.queueItem.id);
     expect(q.queued).toHaveLength(0);
+
+    // 4. Removing an already-ready song removes it from queue without enqueueing a Lane 2 GPU job
+    const readyQueued = await addSongToQueue('AUTO01', {
+      sourceInput: 'https://youtu.be/ddddddddddd',
+      title: 'Ready Karaoke Song (คาราโอเกะ)',
+      requestedBy: 'Host',
+    });
+    expect(readyQueued.song.status).toBe('ready');
+    await mutateQueueItem('AUTO01', 'remove', readyQueued.queueItem.id);
+    q = await getRoomQueue('AUTO01', 'host');
+    expect(q.queued).toHaveLength(0);
+    expect(getDevJobsForTests().some((j) => j.songId === readyQueued.song.id)).toBe(false);
   });
 });

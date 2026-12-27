@@ -34,6 +34,7 @@ import {
 } from '@/lib/cache/guest-profile-idb';
 import type { QueueItem, QueueMode, RoomRecord, SlimQueueSong } from '@/lib/types';
 import type { YouTubeSearchItem } from '@/lib/youtube-search';
+import { canonicalizeSource } from '@/lib/karaoke-detect';
 
 const useIsomorphicLayoutEffect =
   typeof window !== 'undefined' ? useLayoutEffect : useEffect;
@@ -108,6 +109,12 @@ function getFriendlySongStatus(item: QueueItem): {
   label: string;
   className: string;
 } {
+  if (item.id.startsWith('opt_')) {
+    return {
+      label: 'กำลังเพิ่มเข้าคิว...',
+      className: 'border-orange-500/35 bg-orange-500/15 text-orange-300',
+    };
+  }
   const rawStatus = String(item.song.status || '').toLowerCase();
   if (
     item.mode === 'karaoke_direct' ||
@@ -161,6 +168,7 @@ export default function GuestJoinPage() {
   const pendingActionRef = useRef<PendingGuestAction>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const confirmDeleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const optimisticSeqRef = useRef<number>(0);
 
   // Live room & queue state
   const [room, setRoom] = useState<RoomRecord | null>(null);
@@ -598,7 +606,56 @@ export default function GuestJoinPage() {
         return;
       }
 
+      if (addingKeys[payload.songKey]) return;
       setAddingKeys((prev) => ({ ...prev, [payload.songKey]: true }));
+
+      // 0ms Optimistic Insert: song immediately appears in queue without waiting for round-trip!
+      const canonical = canonicalizeSource(payload.sourceUrl);
+      const tempId = `opt_${++optimisticSeqRef.current}_${Date.now()}`;
+      const nowIso = new Date().toISOString();
+      const wasIdle = !playing && queued.length === 0;
+      const optimisticSong: SlimQueueSong = {
+        id: tempId,
+        canonicalKey: canonical.canonicalKey,
+        youtubeId: canonical.youtubeId,
+        title: payload.songTitle?.trim() || payload.sourceUrl.trim(),
+        artist: payload.songArtist?.trim() || '',
+        durationSec: payload.durationSec ?? 0,
+        thumbnailUrl: canonical.thumbnailUrl,
+        isKaraokeDirect: payload.songMode === 'karaoke_direct',
+        audioFormat: room?.settings.audioFormat || 'flac',
+        status: payload.songMode === 'karaoke_direct' ? 'ready' : 'pending',
+        processingTier: payload.songMode === 'karaoke_direct' ? 'direct' : null,
+      };
+      const optimisticItem: QueueItem = {
+        id: tempId,
+        roomId: room?.id || roomCode,
+        songId: tempId,
+        position:
+          payload.jumpQueue && queued.length > 0
+            ? queued[0].position - 10
+            : queued.reduce((m, item) => Math.max(m, item.position), 0) + 100,
+        requestedBy: activeName.slice(0, 40),
+        requestedDeviceId: activeDeviceId || null,
+        isPriorityJump: Boolean(payload.jumpQueue && queued.length > 0),
+        mode: payload.songMode,
+        status: wasIdle ? 'playing' : 'queued',
+        createdAt: nowIso,
+        song: optimisticSong,
+      };
+
+      lastMutationAtRef.current = Date.now();
+      setAddedKeys((prev) => ({ ...prev, [payload.songKey]: true }));
+      if (wasIdle) {
+        setPlaying(optimisticItem);
+      } else {
+        setQueued((prev) => [...prev, optimisticItem].sort((a, b) => a.position - b.position));
+      }
+      if (payload.clearInputAfter) {
+        setSourceInput('');
+        setYoutubeProbe(null);
+      }
+
       try {
         const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
           method: 'POST',
@@ -625,36 +682,33 @@ export default function GuestJoinPage() {
           throw new Error(data.error || 'เพิ่มเพลงไม่สำเร็จ');
         }
 
-        // Optimistically merge returned queueItem immediately so user never waits for 2-7s CDN cache
+        // Replace temporary optimistic row with confirmed server queueItem
         let rankNumber = queued.length + 1;
-        let startedImmediately = false;
+        let startedImmediately = wasIdle;
         if (data.queueItem) {
           const created = data.queueItem;
           lastMutationAtRef.current = Date.now();
           if (created.status === 'playing') {
             startedImmediately = true;
+            setQueued((prev) => prev.filter((item) => item.id !== tempId && item.id !== created.id));
             setPlaying(created);
           } else {
+            startedImmediately = false;
+            setPlaying((prev) => (prev?.id === tempId ? null : prev));
             setQueued((prev) => {
-              const withoutDup = prev.filter((item) => item.id !== created.id);
-              const merged = [...withoutDup, created].sort((a, b) => a.position - b.position);
+              const withoutTemp = prev.filter((item) => item.id !== tempId && item.id !== created.id);
+              const merged = [...withoutTemp, created].sort((a, b) => a.position - b.position);
               const idx = merged.findIndex((item) => item.id === created.id);
               if (idx >= 0) rankNumber = idx + 1;
               return merged;
             });
-            // Re-check rank outside updater for deterministic toast message
-            const optimisticNext = [...queued.filter((i) => i.id !== created.id), created].sort(
-              (a, b) => a.position - b.position
-            );
+            const optimisticNext = [
+              ...queued.filter((i) => i.id !== tempId && i.id !== created.id),
+              created,
+            ].sort((a, b) => a.position - b.position);
             const foundIdx = optimisticNext.findIndex((i) => i.id === created.id);
             if (foundIdx >= 0) rankNumber = foundIdx + 1;
           }
-        }
-
-        setAddedKeys((prev) => ({ ...prev, [payload.songKey]: true }));
-        if (payload.clearInputAfter) {
-          setSourceInput('');
-          setYoutubeProbe(null);
         }
 
         const displayTitle =
@@ -669,6 +723,14 @@ export default function GuestJoinPage() {
           true
         );
       } catch (err) {
+        // Roll back optimistic row on error (e.g. 409 priority jump limit)
+        setPlaying((prev) => (prev?.id === tempId ? null : prev));
+        setQueued((prev) => prev.filter((item) => item.id !== tempId));
+        setAddedKeys((prev) => {
+          const next = { ...prev };
+          delete next[payload.songKey];
+          return next;
+        });
         showToast(
           err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ กรุณาลองใหม่',
           'error',
@@ -682,7 +744,7 @@ export default function GuestJoinPage() {
         });
       }
     },
-    [nickname, deviceId, roomCode, queued, openNicknameModal, showToast]
+    [nickname, deviceId, roomCode, room, playing, queued, addingKeys, openNicknameModal, showToast]
   );
 
   // Execute Queue Mutate (Jump own song or 2-tap safe delete own song)
@@ -1165,15 +1227,17 @@ export default function GuestJoinPage() {
               ) : (
                 <ul className="studio-scroll space-y-2 lg:max-h-[calc(100vh-340px)] lg:overflow-y-auto lg:pr-1">
                   {queued.map((item, idx) => {
+                    const isOptimistic = item.id.startsWith('opt_');
                     const own = isOwnItem(item);
                     const statusBadge = getFriendlySongStatus(item);
                     const showJumpBtn =
+                      !isOptimistic &&
                       own &&
                       idx > 0 &&
                       allowGuestReorder &&
                       !activeMyJumpSong &&
                       !item.isPriorityJump;
-                    const isConfirmingDelete = confirmDeleteId === item.id;
+                    const isConfirmingDelete = !isOptimistic && confirmDeleteId === item.id;
                     const isMutating = mutatingItemId === item.id;
 
                     return (
@@ -1181,8 +1245,8 @@ export default function GuestJoinPage() {
                         key={item.id}
                         className={`rounded-xl border p-2.5 transition-colors ${
                           own
-                            ? 'border-white/[0.1] border-l-2 border-l-orange-500 bg-orange-500/[0.06]'
-                            : 'border-white/[0.07] bg-[#18181f]'
+                            ? 'border-orange-500/25 border-l-2 border-l-orange-500 bg-orange-500/[0.06]'
+                            : 'border-white/[0.05] bg-[#18181f]'
                         }`}
                       >
                         <div className="flex items-center gap-2.5 sm:gap-3">
@@ -1266,7 +1330,7 @@ export default function GuestJoinPage() {
 
                               <button
                                 type="button"
-                                disabled={isMutating}
+                                disabled={isOptimistic || isMutating}
                                 onClick={() => handleRequestDeleteTap(item.id)}
                                 className={`inline-flex min-h-[44px] items-center justify-center gap-1 rounded-xl border px-2.5 text-xs font-bold transition-colors disabled:opacity-40 ${
                                   isConfirmingDelete
@@ -1452,14 +1516,16 @@ export default function GuestJoinPage() {
                         clearInputAfter: true,
                       })
                     }
-                    className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#f97316] px-4 text-sm font-bold text-white shadow-sm shadow-orange-500/20 hover:bg-[#fb923c] disabled:opacity-50"
+                    className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#f97316] px-4 text-sm font-bold text-white shadow-sm shadow-orange-500/20 hover:bg-[#fb923c] disabled:opacity-70"
                   >
-                    {addingKeys[`url:${directUrl}`] ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
+                    {addedKeys[`url:${directUrl}`] ? (
+                      <Check className="h-4 w-4" />
                     ) : (
                       <Plus className="h-4 w-4" />
                     )}
-                    <span>เพิ่มลิงก์นี้เข้าคิว</span>
+                    <span>
+                      {addedKeys[`url:${directUrl}`] ? 'เข้าคิวแล้ว' : 'เพิ่มลิงก์นี้เข้าคิว'}
+                    </span>
                   </button>
 
                   {canPriorityJumpNow && (
@@ -1623,9 +1689,7 @@ export default function GuestJoinPage() {
                                   : 'bg-[#f97316] text-white shadow-sm shadow-orange-500/20 hover:bg-[#fb923c] active:bg-[#ea580c]'
                               }`}
                             >
-                              {isAdding ? (
-                                <Loader2 className="h-4 w-4 animate-spin" />
-                              ) : isAdded ? (
+                              {isAdded ? (
                                 <>
                                   <Check className="h-4 w-4" />
                                   <span>เข้าคิวแล้ว</span>
@@ -1799,9 +1863,7 @@ export default function GuestJoinPage() {
                                   : 'bg-[#f97316] text-white shadow-sm shadow-orange-500/20 hover:bg-[#fb923c] active:bg-[#ea580c]'
                               }`}
                             >
-                              {isAdding ? (
-                                <Loader2 className="h-4 w-4 animate-spin" />
-                              ) : isAdded ? (
+                              {isAdded ? (
                                 <>
                                   <Check className="h-4 w-4" />
                                   <span>เข้าคิวแล้ว</span>

@@ -102,8 +102,8 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
   const [loadingLibrary, setLoadingLibrary] = useState(false);
   const [loadingMoreLibrary, setLoadingMoreLibrary] = useState(false);
 
-  // Per-card concurrent add feedback (Set allows rapid multi-song tapping!)
-  const [addingKeys, setAddingKeys] = useState<Set<string>>(() => new Set());
+  // Per-card instant feedback with short accidental double-tap cooldown (no spinner in search!)
+  const cooldownKeysRef = useRef<Map<string, number>>(new Map());
   const [addedKeys, setAddedKeys] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -214,40 +214,33 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
 
   const handleQueueSong = useCallback(
     async (key: string, payload: SongSubmitPayload) => {
-      let alreadyAdding = false;
-      setAddingKeys((prev) => {
-        if (prev.has(key)) {
-          alreadyAdding = true;
-          return prev;
-        }
-        const next = new Set(prev);
-        next.add(key);
-        return next;
-      });
-      if (alreadyAdding) return;
+      const now = Date.now();
+      const lastTap = cooldownKeysRef.current.get(key) ?? 0;
+      if (now - lastTap < 500) return;
+      cooldownKeysRef.current.set(key, now);
 
       setError(null);
+      setAddedKeys((prev) => ({ ...prev, [key]: true }));
       try {
         await onSubmitSong(payload);
         fullLibraryCache = null;
         invalidateLibraryQuickCache();
-        setAddedKeys((prev) => ({ ...prev, [key]: true }));
         setTimeout(() => {
           setAddedKeys((prev) => {
+            if (!prev[key]) return prev;
             const next = { ...prev };
             delete next[key];
             return next;
           });
-        }, 3000);
+        }, 2200);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
-      } finally {
-        setAddingKeys((prev) => {
-          if (!prev.has(key)) return prev;
-          const next = new Set(prev);
-          next.delete(key);
+        setAddedKeys((prev) => {
+          if (!prev[key]) return prev;
+          const next = { ...prev };
+          delete next[key];
           return next;
         });
+        setError(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
       }
     },
     [onSubmitSong]
@@ -381,13 +374,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={addingKeys.has('probe_full')}
                   onClick={() =>
                     void handleQueueSong('probe_full', {
                       sourceInput: youtubeProbe.sourceUrl,
                       title: probeTitle || youtubeProbe.title,
                       artist: probeArtist || youtubeProbe.artist,
                       durationSec: youtubeProbe.durationSec,
+                      thumbnailUrl: youtubeProbe.thumbnailUrl,
                       requestedBy: requestedBy.trim() || 'Host',
                       modeOverride:
                         karaokeDirectOnly || youtubeProbe.isKaraokeDirect
@@ -400,9 +393,7 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                   }
                   className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-[#ff5a1f] px-4 py-2 text-xs font-bold text-white transition hover:bg-[#ff6d38] active:scale-[0.98]"
                 >
-                  {addingKeys.has('probe_full') ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : addedKeys['probe_full'] ? (
+                  {addedKeys['probe_full'] ? (
                     <Check className="h-3.5 w-3.5" />
                   ) : (
                     <Plus className="h-3.5 w-3.5" />
@@ -411,13 +402,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                 </button>
                 <button
                   type="button"
-                  disabled={addingKeys.has('probe_full_next')}
                   onClick={() =>
                     void handleQueueSong('probe_full_next', {
                       sourceInput: youtubeProbe.sourceUrl,
                       title: probeTitle || youtubeProbe.title,
                       artist: probeArtist || youtubeProbe.artist,
                       durationSec: youtubeProbe.durationSec,
+                      thumbnailUrl: youtubeProbe.thumbnailUrl,
                       requestedBy: requestedBy.trim() || 'Host',
                       modeOverride:
                         karaokeDirectOnly || youtubeProbe.isKaraokeDirect
@@ -457,8 +448,6 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                 {readyLibrary.map((song) => {
                   const key = `full_lib_${song.id}`;
                   const jumpKey = `${key}_next`;
-                  const isAdding = addingKeys.has(key);
-                  const isJumping = addingKeys.has(jumpKey);
                   const isAdded = Boolean(addedKeys[key]);
                   const isJumped = Boolean(addedKeys[jumpKey]);
                   const sourceUrl = song.youtubeId
@@ -472,13 +461,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                     >
                       <button
                         type="button"
-                        disabled={isAdding || isJumping}
                         onClick={() =>
                           void handleQueueSong(key, {
                             sourceInput: sourceUrl,
                             title: song.title,
                             artist: song.artist,
                             durationSec: song.durationSec,
+                            thumbnailUrl: song.thumbnailUrl,
                             requestedBy: requestedBy.trim() || 'Host',
                             modeOverride:
                               karaokeDirectOnly || song.isKaraokeDirect
@@ -490,7 +479,7 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                           })
                         }
                         title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
-                        className="flex flex-1 flex-col text-left transition active:scale-[0.98] disabled:opacity-60"
+                        className="flex flex-1 flex-col text-left transition active:scale-[0.98]"
                       >
                         <div className="relative aspect-video w-full overflow-hidden bg-black">
                           {song.thumbnailUrl ? (
@@ -528,9 +517,6 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                             <p className="line-clamp-1 text-sm font-bold text-white group-hover:text-emerald-300">
                               {song.title}
                             </p>
-                            {isAdding && (
-                              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-300" />
-                            )}
                           </div>
                           <p className="mt-0.5 line-clamp-1 text-xs text-slate-400">
                             {song.artist}
@@ -553,13 +539,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                       <div className="px-3.5 pb-3.5 pt-1">
                         <button
                           type="button"
-                          disabled={isAdding || isJumping}
                           onClick={() =>
                             void handleQueueSong(jumpKey, {
                               sourceInput: sourceUrl,
                               title: song.title,
                               artist: song.artist,
                               durationSec: song.durationSec,
+                              thumbnailUrl: song.thumbnailUrl,
                               requestedBy: requestedBy.trim() || 'Host',
                               modeOverride:
                                 karaokeDirectOnly || song.isKaraokeDirect
@@ -576,9 +562,7 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                               : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                           }`}
                         >
-                          {isJumping ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : isJumped ? (
+                          {isJumped ? (
                             <Check className="h-3.5 w-3.5" />
                           ) : (
                             <CornerDownRight className="h-3.5 w-3.5" />
@@ -634,8 +618,6 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                     {cachedResults.map((song) => {
                       const key = `match_${song.id}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKeys.has(key);
-                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const sourceUrl = song.youtubeId
@@ -649,13 +631,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                         >
                           <button
                             type="button"
-                            disabled={isAdding || isJumping}
                             onClick={() =>
                               void handleQueueSong(key, {
                                 sourceInput: sourceUrl,
                                 title: song.title,
                                 artist: song.artist,
                                 durationSec: song.durationSec,
+                                thumbnailUrl: song.thumbnailUrl,
                                 requestedBy: requestedBy.trim() || 'Host',
                                 modeOverride:
                                   karaokeDirectOnly || song.isKaraokeDirect
@@ -700,13 +682,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                           </button>
                           <button
                             type="button"
-                            disabled={isAdding || isJumping}
                             onClick={() =>
                               void handleQueueSong(jumpKey, {
                                 sourceInput: sourceUrl,
                                 title: song.title,
                                 artist: song.artist,
                                 durationSec: song.durationSec,
+                                thumbnailUrl: song.thumbnailUrl,
                                 requestedBy: requestedBy.trim() || 'Host',
                                 modeOverride:
                                   karaokeDirectOnly || song.isKaraokeDirect
@@ -723,9 +705,7 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                                 : 'border-amber-400/35 bg-amber-500/18 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                             }`}
                           >
-                            {isJumping ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : isJumped ? (
+                            {isJumped ? (
                               <Check className="h-3.5 w-3.5" />
                             ) : (
                               <CornerDownRight className="h-3.5 w-3.5" />
@@ -755,8 +735,6 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                     {youtubeResults.map((yt) => {
                       const key = `yt_full_${yt.youtubeId}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKeys.has(key);
-                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const isReadyCached = yt.cachedSong?.status === 'ready';
@@ -768,13 +746,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                         >
                           <button
                             type="button"
-                            disabled={isAdding || isJumping}
                             onClick={() =>
                               void handleQueueSong(key, {
                                 sourceInput: yt.sourceUrl,
                                 title: yt.title,
                                 artist: yt.artist,
                                 durationSec: yt.durationSec,
+                                thumbnailUrl: yt.thumbnailUrl,
                                 requestedBy: requestedBy.trim() || 'Host',
                                 modeOverride:
                                   karaokeDirectOnly || yt.isKaraokeDirect
@@ -786,7 +764,7 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                               })
                             }
                             title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
-                            className="flex flex-1 flex-col text-left transition active:scale-[0.98] disabled:opacity-60"
+                            className="flex flex-1 flex-col text-left transition active:scale-[0.98]"
                           >
                             <div className="relative aspect-video w-full overflow-hidden bg-black">
                               {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -825,9 +803,6 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                                 <p className="line-clamp-2 flex-1 text-sm font-bold leading-snug text-white group-hover:text-[#ff8c52]">
                                   {yt.title}
                                 </p>
-                                {isAdding && (
-                                  <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[#ff7a2f]" />
-                                )}
                               </div>
                               <p className="mt-1 truncate text-xs text-slate-400">
                                 {yt.artist || yt.channel}
@@ -839,13 +814,13 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                           <div className="px-3.5 pb-3.5 pt-1">
                             <button
                               type="button"
-                              disabled={isAdding || isJumping}
                               onClick={() =>
                                 void handleQueueSong(jumpKey, {
                                   sourceInput: yt.sourceUrl,
                                   title: yt.title,
                                   artist: yt.artist,
                                   durationSec: yt.durationSec,
+                                  thumbnailUrl: yt.thumbnailUrl,
                                   requestedBy: requestedBy.trim() || 'Host',
                                   modeOverride:
                                     karaokeDirectOnly || yt.isKaraokeDirect
@@ -862,9 +837,7 @@ export const InlineSearchResultsView = memo(function InlineSearchResultsView({
                                   : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
                               }`}
                             >
-                              {isJumping ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : isJumped ? (
+                              {isJumped ? (
                                 <Check className="h-3.5 w-3.5" />
                               ) : (
                                 <CornerDownRight className="h-3.5 w-3.5" />
