@@ -100,8 +100,6 @@ export async function GET(req: NextRequest) {
           const aRvc = a.rvcReady === true ? 2 : a.rvcReady === false ? 0 : 1;
           const bRvc = b.rvcReady === true ? 2 : b.rvcReady === false ? 0 : 1;
           if (aRvc !== bRvc) return bRvc - aRvc;
-          const vramDiff = (b.vramGb ?? 0) - (a.vramGb ?? 0);
-          if (Math.abs(vramDiff) >= 0.5) return vramDiff;
         }
         if (a.role !== b.role) return a.role === 'primary' ? -1 : 1;
         return (b.vramGb ?? 0) - (a.vramGb ?? 0);

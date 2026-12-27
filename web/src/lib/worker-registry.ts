@@ -141,19 +141,21 @@ export function selectBestWorkerNode(
       const bBusy = isWorkerNodeBusy(b) ? 1 : 0;
       if (aBusy !== bBusy) return aBusy - bBusy;
 
-      // Priority 5: Prefer PCs that already have voice models loaded (>0) over an empty fresh node
+      // Priority 5: Always prefer Primary PC first (so whichever PC is designated Primary owns RVC)
+      if (a.role !== b.role) return a.role === 'primary' ? -1 : 1;
+
+      // Priority 6: Prefer PCs that already have voice models loaded (>0) over an empty fresh node
       const aHasVoices = (a.voiceCount ?? 0) > 0 ? 1 : 0;
       const bHasVoices = (b.voiceCount ?? 0) > 0 ? 1 : 0;
       if (aHasVoices !== bHasVoices) return bHasVoices - aHasVoices;
 
-      // Priority 6: Strongest GPU first (highest VRAM, e.g. RTX 3060 12GB before GTX 1060 6GB!)
+      // Priority 7: Strongest GPU first among peers/helpers (highest VRAM)
       const vramDiff = (b.vramGb ?? 0) - (a.vramGb ?? 0);
       if (Math.abs(vramDiff) >= 0.5) return vramDiff;
 
-      // Tie-breakers: more voice models -> primary role -> freshest heartbeat
+      // Tie-breakers: more voice models -> freshest heartbeat
       const vcDiff = (b.voiceCount ?? 0) - (a.voiceCount ?? 0);
       if (vcDiff !== 0) return vcDiff;
-      if (a.role !== b.role) return a.role === 'primary' ? -1 : 1;
       return b.heartbeatMs - a.heartbeatMs;
     });
     return sorted[0] ?? null;

@@ -660,11 +660,11 @@ describe('multi-PC N-worker cluster routing (1 primary + unlimited helpers)', ()
     // When ALL online PCs are busy, dispatch returns null so Supabase central queue balances them
     const allBusy = cluster.map((n) => ({ ...n, busyLane1: true }));
     expect(selectBestWorkerNode(allBusy, 'dispatch')).toBeNull();
-    // Voice operations still locate the strongest RVC GPU (pc-4 24GB) even when all are busy
-    expect(selectBestWorkerNode(allBusy, 'voice')?.workerId).toBe('pc-4');
+    // Voice operations still locate the Primary PC first even when all are busy
+    expect(selectBestWorkerNode(allBusy, 'voice')?.workerId).toBe('pc-main');
   });
 
-  it('prefers faster RTX 3060 helper over GTX 1060 primary when both have RVC ready, locks status polling onto active converter, and balances concurrent jobs', () => {
+  it('prioritizes Primary PC for RVC first even if Helper has higher VRAM, while failing over to Helper when Primary is busy or lacks RVC/Tunnel', () => {
     const idleBoth: ResolvedWorkerNode[] = [
       makeNode({
         workerId: 'home-pc-gtx1060-6gb',
@@ -684,23 +684,30 @@ describe('multi-PC N-worker cluster routing (1 primary + unlimited helpers)', ()
       }),
     ];
 
-    // Both idle & RVC ready -> RTX 3060 12GB wins for BOTH voice listing and voice work!
-    expect(selectBestWorkerNode(idleBoth, 'voice')?.workerId).toBe('pc-desktop-rtx3060');
-    expect(selectBestWorkerNode(idleBoth, 'voice_work')?.workerId).toBe('pc-desktop-rtx3060');
+    // Both idle & RVC ready -> Primary PC wins first for BOTH voice listing and voice work!
+    expect(selectBestWorkerNode(idleBoth, 'voice')?.workerId).toBe('home-pc-gtx1060-6gb');
+    expect(selectBestWorkerNode(idleBoth, 'voice_work')?.workerId).toBe('home-pc-gtx1060-6gb');
 
-    // RTX 3060 actively converting a song -> status polling ('voice') stays locked on RTX 3060 for live progress,
-    // while new work ('voice_work') routes to idle GTX 1060 so both GPUs can work in parallel!
-    const rtxConverting = idleBoth.map((n) =>
-      n.workerId === 'pc-desktop-rtx3060' ? { ...n, convertingSongId: 'song-abc' } : n
+    // Primary actively converting a song -> status polling ('voice') stays locked on Primary for live progress,
+    // while concurrent work ('voice_work') spills over to idle Helper!
+    const primaryConverting = idleBoth.map((n) =>
+      n.workerId === 'home-pc-gtx1060-6gb' ? { ...n, convertingSongId: 'song-abc' } : n
     );
-    expect(selectBestWorkerNode(rtxConverting, 'voice')?.workerId).toBe('pc-desktop-rtx3060');
-    expect(selectBestWorkerNode(rtxConverting, 'voice_work')?.workerId).toBe('home-pc-gtx1060-6gb');
+    expect(selectBestWorkerNode(primaryConverting, 'voice')?.workerId).toBe('home-pc-gtx1060-6gb');
+    expect(selectBestWorkerNode(primaryConverting, 'voice_work')?.workerId).toBe('pc-desktop-rtx3060');
 
-    // RTX 3060 busy separating stems with Demucs (no voice job) -> RVC work goes immediately to idle GTX 1060!
-    const rtxDemucsBusy = idleBoth.map((n) =>
-      n.workerId === 'pc-desktop-rtx3060' ? { ...n, busyLane1: true } : n
+    // Primary busy separating stems with Demucs (no voice job) -> RVC work goes immediately to idle Helper!
+    const primaryDemucsBusy = idleBoth.map((n) =>
+      n.workerId === 'home-pc-gtx1060-6gb' ? { ...n, busyLane1: true } : n
     );
-    expect(selectBestWorkerNode(rtxDemucsBusy, 'voice_work')?.workerId).toBe('home-pc-gtx1060-6gb');
+    expect(selectBestWorkerNode(primaryDemucsBusy, 'voice_work')?.workerId).toBe('pc-desktop-rtx3060');
+
+    // Primary Tunnel down (url: null) -> falls back cleanly to RVC-ready Helper with active Tunnel URL!
+    const primaryNoTunnel = idleBoth.map((n) =>
+      n.workerId === 'home-pc-gtx1060-6gb' ? { ...n, url: null, publicUrl: null, tunnelConnected: false } : n
+    );
+    expect(selectBestWorkerNode(primaryNoTunnel, 'voice')?.workerId).toBe('pc-desktop-rtx3060');
+    expect(selectBestWorkerNode(primaryNoTunnel, 'voice_work')?.workerId).toBe('pc-desktop-rtx3060');
   });
 
   it('routes voice cloning to whichever online PC has rvcReady=true even if primary lacks RVC/Applio', () => {
