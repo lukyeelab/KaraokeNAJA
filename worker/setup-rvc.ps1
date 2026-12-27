@@ -5,6 +5,18 @@ $WorkerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $VenvPython = Join-Path $WorkerDir '.venv\Scripts\python.exe'
 $ApplioDir = Join-Path $WorkerDir 'applio'
 $SetupPcPs1 = Join-Path $WorkerDir 'setup-pc.ps1'
+$CacheDir = Join-Path $WorkerDir '.cache'
+$LocalTmpDir = Join-Path $CacheDir 'tmp'
+
+foreach ($d in @($CacheDir, $LocalTmpDir, (Join-Path $CacheDir 'torch'), (Join-Path $CacheDir 'huggingface'))) {
+    $null = New-Item -ItemType Directory -Force -Path $d
+}
+$env:TMP = $LocalTmpDir
+$env:TEMP = $LocalTmpDir
+$env:TORCH_HOME = Join-Path $CacheDir 'torch'
+$env:HF_HOME = Join-Path $CacheDir 'huggingface'
+$env:XDG_CACHE_HOME = $CacheDir
+$env:PIP_NO_CACHE_DIR = '1'
 
 Write-Host '============================================================' -ForegroundColor Magenta
 Write-Host '  BandBox AI Studio - Automatic RVC v2 / Applio Setup' -ForegroundColor Magenta
@@ -84,7 +96,7 @@ $rvcPackages = @(
     'audio-separator',
     'av'
 )
-& $VenvPython -m pip install --upgrade @rvcPackages
+& $VenvPython -m pip install --no-cache-dir --upgrade @rvcPackages
 if ($LASTEXITCODE -ne 0) {
     Write-Host '  [WARN] Some optional packages returned warnings; verifying core RVC imports...' -ForegroundColor DarkYellow
 }
@@ -106,6 +118,15 @@ try {
     Write-Host "  [WARN] Prerequisites step returned warning: $($_.Exception.Message)" -ForegroundColor DarkYellow
 } finally {
     Pop-Location
+}
+
+# Clean any leftover pip cache on Drive C:
+& $VenvPython -m pip cache purge 2>$null | Out-Null
+if ($env:LOCALAPPDATA) {
+    $pipCacheC = Join-Path $env:LOCALAPPDATA 'pip\cache'
+    if (Test-Path $pipCacheC) {
+        Remove-Item -Recurse -Force $pipCacheC -ErrorAction SilentlyContinue
+    }
 }
 
 # [4/4] Restart Studio worker so RVC becomes active & voice models auto-pull from Google Drive

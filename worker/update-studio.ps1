@@ -10,8 +10,14 @@ $WorkerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $WorkerDir
 $VenvPython = Join-Path $WorkerDir '.venv\Scripts\python.exe'
 $CacheDir = Join-Path $WorkerDir '.cache'
+$LocalTmpDir = Join-Path $CacheDir 'tmp'
 $VersionFile = Join-Path $CacheDir 'installed_version.json'
 $LaunchPs1 = Join-Path $WorkerDir 'launch-studio.ps1'
+
+$null = New-Item -ItemType Directory -Force -Path $LocalTmpDir
+$env:TMP = $LocalTmpDir
+$env:TEMP = $LocalTmpDir
+$env:PIP_NO_CACHE_DIR = '1'
 
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host "  BandBox AI Studio - OTA Auto-Updater ($Repo@$Branch)" -ForegroundColor Cyan
@@ -180,16 +186,36 @@ if ($remoteShortSha) {
     )
 }
 
-# [4/5] Check if new requirements were introduced
-Write-Host '[4/5] Checking Python dependencies inside .venv...' -ForegroundColor Yellow
+# [4/5] Check if new requirements were introduced & purge Drive C: pip cache
+Write-Host '[4/5] Checking Python dependencies & cleaning Drive C: pip cache...' -ForegroundColor Yellow
 if (Test-Path $VenvPython) {
     & $VenvPython -c "import importlib.util, sys; mods=('fastapi','uvicorn','requests','dotenv','torch','torchaudio','demucs','soundfile','scipy','faster_whisper','yt_dlp','uroman'); sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in mods) else 1)" 2>$null
     if ($LASTEXITCODE -ne 0) {
-        Write-Host '  Installing newly required packages from requirements.txt...' -ForegroundColor Cyan
-        & $VenvPython -m pip install -r (Join-Path $WorkerDir 'requirements.txt') --quiet
+        Write-Host '  Installing newly required packages from requirements.txt (--no-cache-dir)...' -ForegroundColor Cyan
+        & $VenvPython -m pip install --no-cache-dir -r (Join-Path $WorkerDir 'requirements.txt') --quiet
     } else {
         Write-Host '  All Python dependencies are up to date.' -ForegroundColor Green
     }
+}
+
+$freedMb = 0.0
+$pipCacheC = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'pip\cache' } else { $null }
+if ($pipCacheC -and (Test-Path $pipCacheC)) {
+    try {
+        $bytesBefore = (Get-ChildItem -Path $pipCacheC -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+        if ($bytesBefore) { $freedMb = [math]::Round($bytesBefore / 1MB, 1) }
+    } catch {}
+}
+if (Test-Path $VenvPython) {
+    & $VenvPython -m pip cache purge 2>$null | Out-Null
+}
+if ($pipCacheC -and (Test-Path $pipCacheC)) {
+    Remove-Item -Recurse -Force $pipCacheC -ErrorAction SilentlyContinue
+}
+if ($freedMb -gt 0) {
+    Write-Host "  Cleaned Drive C: pip cache (freed $freedMb MB)." -ForegroundColor Green
+} else {
+    Write-Host '  Drive C: pip cache is clean.' -ForegroundColor Green
 }
 
 # [5/5] Relaunch BandBox AI Studio cleanly

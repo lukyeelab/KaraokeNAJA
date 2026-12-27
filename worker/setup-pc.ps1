@@ -8,8 +8,13 @@ $ReqFile = Join-Path $WorkerDir 'requirements.txt'
 $BinDir = Join-Path $WorkerDir 'bin'
 $CloudflaredExe = Join-Path $BinDir 'cloudflared.exe'
 $LaunchPs1 = Join-Path $WorkerDir 'launch-studio.ps1'
+$LocalTmpDir = Join-Path $WorkerDir '.cache\tmp'
 
 $null = New-Item -ItemType Directory -Force -Path $BinDir
+$null = New-Item -ItemType Directory -Force -Path $LocalTmpDir
+$env:TMP = $LocalTmpDir
+$env:TEMP = $LocalTmpDir
+$env:PIP_NO_CACHE_DIR = '1'
 
 function Refresh-SessionPath {
     try {
@@ -156,7 +161,7 @@ if ($venvWorks) {
         Read-Host 'Press Enter to close'
         exit 1
     }
-    & $VenvPython -m pip install --upgrade pip --quiet
+    & $VenvPython -m pip install --no-cache-dir --upgrade pip --quiet
     Write-Host '  Created local .venv successfully.' -ForegroundColor Green
 }
 
@@ -190,13 +195,13 @@ if (-not $needTorchInstall) {
     }
 } elseif ($gpuName -match 'RTX\s*50') {
     Write-Host "  Detected Blackwell GPU ($gpuName) -> Installing PyTorch CUDA 12.8..." -ForegroundColor Cyan
-    & $VenvPython -m pip install --upgrade torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+    & $VenvPython -m pip install --no-cache-dir --upgrade torch torchaudio --index-url https://download.pytorch.org/whl/cu128
 } elseif ($gpuName) {
     Write-Host "  Detected NVIDIA GPU ($gpuName) -> Installing PyTorch 2.5.1 CUDA 12.4..." -ForegroundColor Cyan
-    & $VenvPython -m pip install --force-reinstall torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+    & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
 } else {
     Write-Host '  No NVIDIA GPU detected -> Installing CPU PyTorch...' -ForegroundColor DarkYellow
-    & $VenvPython -m pip install torch torchaudio
+    & $VenvPython -m pip install --no-cache-dir torch torchaudio
 }
 
 if ($needTorchInstall -and $LASTEXITCODE -ne 0) {
@@ -214,7 +219,7 @@ if ($LASTEXITCODE -eq 0 -and $missingStr -eq '') {
     Write-Host '  All AI Python packages are already installed.' -ForegroundColor Green
 } else {
     Write-Host "  Missing packages ($missingStr) -> Installing requirements.txt..." -ForegroundColor Cyan
-    & $VenvPython -m pip install -r "$ReqFile"
+    & $VenvPython -m pip install --no-cache-dir -r "$ReqFile"
     if ($LASTEXITCODE -ne 0) {
         Write-Host '[ERROR] Failed to install worker requirements.txt.' -ForegroundColor Red
         Read-Host 'Press Enter to close'
@@ -275,6 +280,17 @@ if ($cfReady) {
         Write-Host '  Downloaded cloudflared.exe successfully.' -ForegroundColor Green
     } catch {
         Write-Host '  [WARN] Could not auto-download cloudflared.exe (worker can still run via Supabase queue).' -ForegroundColor DarkYellow
+    }
+}
+
+# Clean any leftover pip cache on Drive C:
+if (Test-Path $VenvPython) {
+    & $VenvPython -m pip cache purge 2>$null | Out-Null
+}
+if ($env:LOCALAPPDATA) {
+    $pipCacheC = Join-Path $env:LOCALAPPDATA 'pip\cache'
+    if (Test-Path $pipCacheC) {
+        Remove-Item -Recurse -Force $pipCacheC -ErrorAction SilentlyContinue
     }
 }
 
