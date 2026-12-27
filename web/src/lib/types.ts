@@ -120,6 +120,11 @@ export interface SubtitlesDriveManifest {
 
 export interface VoiceWorkerStatus {
   ok: boolean;
+  workerMeta?: {
+    workerId?: string;
+    role?: WorkerRole;
+    gpu?: string;
+  };
   rvc: {
     ready: boolean;
     applioInstalled: boolean;
@@ -253,6 +258,8 @@ export interface WorkerNodeSummary {
   role: WorkerRole;
   online: boolean;
   tunnelConnected: boolean;
+  rvcReady?: boolean;
+  voiceCount?: number;
   gpu?: string;
   vramGb?: number;
   vramProfile?: string;

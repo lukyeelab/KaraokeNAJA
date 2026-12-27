@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -32,7 +33,9 @@ from pydantic import BaseModel
 from audio_fetcher import fetch_audio_from_youtube, prepare_uploaded_audio
 from config import AudioFormat, load_config
 from drive_uploader import (
+    download_song_stem_from_drive,
     init_resumable_session,
+    sync_voice_models_from_drive,
     upload_file_in_chunks,
     upload_stems_to_drive,
     upload_subtitles_to_drive,
@@ -631,9 +634,48 @@ async def _lane2_idle_loop() -> None:
         state["supabase_poller_alive"] = False
 
 
+_drive_voice_pull_lock = threading.Lock()
+_drive_voice_pull_in_flight = False
+_last_drive_voice_pull_ts = 0.0
+
+
+def _trigger_bg_drive_voice_pull(force: bool = False) -> None:
+    """Restores missing voice models from Google Drive `_VoiceModels/` in a non-blocking daemon thread."""
+    global _drive_voice_pull_in_flight, _last_drive_voice_pull_ts
+    if not config.gas_webapp_url or not config.gas_shared_secret:
+        return
+    now = time.monotonic()
+    with _drive_voice_pull_lock:
+        if _drive_voice_pull_in_flight:
+            return
+        if not force and _last_drive_voice_pull_ts > 0 and (now - _last_drive_voice_pull_ts) < 60.0:
+            return
+        _drive_voice_pull_in_flight = True
+        _last_drive_voice_pull_ts = now
+
+    def _run() -> None:
+        global _drive_voice_pull_in_flight
+        try:
+            res = sync_voice_models_from_drive(config, force=force)
+            dl = res.get("downloaded") or []
+            if dl:
+                print(
+                    f"[drive-voices] Restored {len(dl)} voice model(s) from Google Drive: {', '.join(dl)}",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[WARN] Google Drive voice model auto-pull skipped: {exc}", file=sys.stderr, flush=True)
+        finally:
+            with _drive_voice_pull_lock:
+                _drive_voice_pull_in_flight = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     recover_interrupted_trainings(config)
+    _trigger_bg_drive_voice_pull(force=False)
     await asyncio.to_thread(_reset_stale_claimed_jobs)
     lane1_task = asyncio.create_task(_lane1_worker_loop())
     lane2_task = asyncio.create_task(_lane2_idle_loop())
@@ -716,10 +758,17 @@ def health() -> dict:
     except Exception:
         pass
 
+    rvc_ready = False
+    try:
+        rvc_ready = bool(is_rvc_available(config).get("ready"))
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "worker_id": config.worker_id,
         "worker_role": config.worker_role,
+        "rvc_ready": rvc_ready,
         "gpu": gpu_name,
         "vram_gb": vram_gb,
         "vram_profile": config.vram_profile,
@@ -916,12 +965,31 @@ def _local_voice_vocal_path(canonical_key: str, audio_format: AudioFormat, cover
 
 @app.get("/voices", dependencies=[Depends(_verify_token)])
 def get_voices() -> dict:
+    voices = list_voices(config)
+    if len(voices) == 0:
+        _trigger_bg_drive_voice_pull(force=False)
     return {
         "ok": True,
         "rvc": is_rvc_available(config),
-        "voices": list_voices(config),
+        "voices": voices,
         "active": voice_jobs_state,
     }
+
+
+@app.post("/voices/pull-drive", dependencies=[Depends(_verify_token)])
+async def pull_voices_from_drive(force: bool = Query(default=False)) -> dict:
+    try:
+        result = await asyncio.to_thread(sync_voice_models_from_drive, config, force)
+        return {
+            "ok": bool(result.get("ok", True)),
+            **result,
+            "voices": list_voices(config),
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"ดึงโมเดลเสียงจาก Google Drive ไม่สำเร็จ: {str(exc)[:300]}",
+        )
 
 
 @app.post("/voices/import", dependencies=[Depends(_verify_token)])
@@ -1168,16 +1236,43 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
 
     voice_meta = read_voice_meta(config, vid)
     if not voice_meta or voice_meta.get("status") != "ready":
+        try:
+            await asyncio.to_thread(sync_voice_models_from_drive, config, False)
+            voice_meta = read_voice_meta(config, vid)
+        except Exception:
+            pass
+    if not voice_meta or voice_meta.get("status") != "ready":
         raise HTTPException(status_code=404, detail="ไม่พบโมเดลเสียงที่พร้อมใช้งาน")
 
+    pre_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
     vocals_src = _local_stem_path(req.canonical_key, req.audio_format, "vocals")
+    if not vocals_src.exists():
+        # Cross-PC support: if another PC separated this song and uploaded vocals to Google Drive,
+        # pull vocals.<fmt> automatically onto this PC before running RVC conversion!
+        fmt_map = (pre_df.get("formats") or {}).get(req.audio_format) or {}
+        vocals_file_id = (
+            (fmt_map.get("vocals") or {}).get("fileId")
+            or (pre_df.get("vocals") or {}).get("fileId")
+        )
+        if vocals_file_id and config.gas_webapp_url and config.gas_shared_secret:
+            try:
+                await asyncio.to_thread(
+                    download_song_stem_from_drive,
+                    config,
+                    str(vocals_file_id),
+                    vocals_src,
+                )
+            except Exception as dl_exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"ดึงไฟล์เสียงร้อง (vocals) จาก Google Drive ไม่สำเร็จ: {str(dl_exc)[:240]}",
+                )
     if not vocals_src.exists():
         raise HTTPException(
             status_code=404,
             detail="ยังไม่มีไฟล์เสียงร้องแยกแทร็ก (vocals) ของเพลงนี้ในเครื่อง กรุณาแยก 4 แทร็กก่อนครับ",
         )
 
-    pre_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
     version_num, cover_id = _compute_next_voice_cover_version(
         pre_df.get("voiceCovers") or {}, vid
     )

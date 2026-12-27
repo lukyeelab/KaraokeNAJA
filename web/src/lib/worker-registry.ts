@@ -15,6 +15,8 @@ export interface ResolvedWorkerNode {
   online: boolean;
   explicitlyOffline: boolean;
   tunnelConnected: boolean;
+  rvcReady?: boolean;
+  voiceCount?: number;
   url: string | null;
   publicUrl: string | null;
   gpu?: string;
@@ -57,6 +59,8 @@ interface RegistrySettings {
   role?: string;
   status?: 'online' | 'offline';
   publicUrl?: string | null;
+  rvcReady?: boolean;
+  voiceCount?: number;
   gpu?: string;
   vramGb?: number;
   vramProfile?: string;
@@ -111,10 +115,16 @@ export function selectBestWorkerNode(
 
   if (purpose === 'voice') {
     const sorted = [...onlineNodes].sort((a, b) => {
-      if (a.role !== b.role) return a.role === 'primary' ? -1 : 1;
+      // Priority 1: Always route voice cloning to an online PC that actually has RVC/Applio installed!
+      const aRvc = a.rvcReady === true ? 2 : a.rvcReady === false ? 0 : 1;
+      const bRvc = b.rvcReady === true ? 2 : b.rvcReady === false ? 0 : 1;
+      if (aRvc !== bRvc) return bRvc - aRvc;
       const aHasUrl = a.url ? 1 : 0;
       const bHasUrl = b.url ? 1 : 0;
       if (aHasUrl !== bHasUrl) return bHasUrl - aHasUrl;
+      if (a.role !== b.role) return a.role === 'primary' ? -1 : 1;
+      const vcDiff = (b.voiceCount ?? 0) - (a.voiceCount ?? 0);
+      if (vcDiff !== 0) return vcDiff;
       const aBusy = isWorkerNodeBusy(a) ? 1 : 0;
       const bBusy = isWorkerNodeBusy(b) ? 1 : 0;
       if (aBusy !== bBusy) return aBusy - bBusy;
@@ -144,6 +154,8 @@ function toNodeSummary(node: ResolvedWorkerNode): WorkerNodeSummary {
     role: node.role,
     online: node.online,
     tunnelConnected: node.tunnelConnected,
+    rvcReady: node.rvcReady,
+    voiceCount: node.voiceCount,
     gpu: node.gpu,
     vramGb: node.vramGb,
     vramProfile: node.vramProfile,
@@ -154,10 +166,52 @@ function toNodeSummary(node: ResolvedWorkerNode): WorkerNodeSummary {
   };
 }
 
+const RVC_PROBE_CACHE_TTL_MS = 15_000;
+const rvcProbeCache = new Map<
+  string,
+  { rvcReady: boolean; voiceCount: number; checkedAt: number }
+>();
+
+async function probeWorkerRvcCapability(
+  baseUrl: string
+): Promise<{ rvcReady: boolean; voiceCount: number } | null> {
+  const key = baseUrl.replace(/\/$/, '');
+  const now = Date.now();
+  const cached = rvcProbeCache.get(key);
+  if (cached && now - cached.checkedAt < RVC_PROBE_CACHE_TTL_MS) {
+    return { rvcReady: cached.rvcReady, voiceCount: cached.voiceCount };
+  }
+  try {
+    const headers: Record<string, string> = {};
+    if (process.env.WORKER_AUTH_TOKEN) {
+      headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
+    }
+    const res = await fetch(`${key}/voices`, {
+      headers,
+      signal: AbortSignal.timeout(3500),
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      rvc?: { ready?: boolean };
+      voices?: Array<{ status?: string }>;
+    };
+    const rvcReady = Boolean(data?.rvc?.ready);
+    const voiceCount = Array.isArray(data?.voices)
+      ? data.voices.filter((v) => v?.status === 'ready').length
+      : 0;
+    rvcProbeCache.set(key, { rvcReady, voiceCount, checkedAt: now });
+    return { rvcReady, voiceCount };
+  } catch {
+    return null;
+  }
+}
+
 async function probeDirectHealth(baseUrl: string): Promise<{
   ok: boolean;
   worker_id?: string;
   worker_role?: string;
+  rvc_ready?: boolean;
   gpu?: string;
   vram_gb?: number;
   vram_profile?: string;
@@ -252,6 +306,8 @@ export async function resolveAllHomePcWorkers(): Promise<{
       online: isFreshOnline,
       explicitlyOffline,
       tunnelConnected: Boolean(isFreshOnline && regPublicUrl),
+      rvcReady: typeof reg.rvcReady === 'boolean' ? reg.rvcReady : undefined,
+      voiceCount: typeof reg.voiceCount === 'number' ? reg.voiceCount : undefined,
       url: isFreshOnline ? regPublicUrl : null,
       publicUrl: isFreshOnline ? regPublicUrl : null,
       gpu: reg.gpu,
@@ -286,6 +342,11 @@ export async function resolveAllHomePcWorkers(): Promise<{
         online: true,
         explicitlyOffline: false,
         tunnelConnected: Boolean(existing?.publicUrl),
+        rvcReady:
+          typeof localAlive.rvc_ready === 'boolean'
+            ? localAlive.rvc_ready
+            : existing?.rvcReady,
+        voiceCount: existing?.voiceCount,
         url: envUrl,
         publicUrl: existing?.publicUrl ?? null,
         gpu: localAlive.gpu ?? existing?.gpu,
@@ -316,6 +377,7 @@ export async function resolveAllHomePcWorkers(): Promise<{
           online: true,
           explicitlyOffline: false,
           tunnelConnected: Boolean(pubUrl),
+          rvcReady: typeof direct.rvc_ready === 'boolean' ? direct.rvc_ready : undefined,
           url: envUrl,
           publicUrl: pubUrl,
           gpu: direct.gpu,
@@ -352,7 +414,31 @@ export async function resolveHomePcWorker(
   purpose: WorkerRoutingPurpose = 'general'
 ): Promise<ResolvedHomePcWorker> {
   const { configured, explicitlyOffline, nodes } = await resolveAllHomePcWorkers();
-  const onlineNodes = nodes.filter((n) => n.online);
+  let onlineNodes = nodes.filter((n) => n.online);
+
+  // For RVC voice cloning: if no online PC already advertised `rvcReady: true` in its heartbeat
+  // (e.g., primary PC is a fast Helper-pack RTX without Applio while another online PC has Applio/RVC),
+  // probe unverified online PCs in parallel (cached 15s) so voice routes ALWAYS find the RVC-ready PC!
+  if (
+    purpose === 'voice' &&
+    onlineNodes.length > 0 &&
+    !onlineNodes.some((n) => n.rvcReady === true) &&
+    onlineNodes.some((n) => Boolean(n.url) && n.rvcReady === undefined)
+  ) {
+    onlineNodes = await Promise.all(
+      onlineNodes.map(async (node) => {
+        if (!node.url || node.rvcReady !== undefined) return node;
+        const probed = await probeWorkerRvcCapability(node.url);
+        if (!probed) return node;
+        return {
+          ...node,
+          rvcReady: probed.rvcReady,
+          voiceCount: probed.voiceCount,
+        };
+      })
+    );
+  }
+
   const idleNodes = onlineNodes.filter((n) => !isWorkerNodeBusy(n));
   const selected =
     selectBestWorkerNode(onlineNodes, purpose) ??

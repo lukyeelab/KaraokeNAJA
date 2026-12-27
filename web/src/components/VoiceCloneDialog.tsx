@@ -114,6 +114,7 @@ export function VoiceCloneDialog({
   const [submittingTrain, setSubmittingTrain] = useState(false);
   const [resumingVoiceId, setResumingVoiceId] = useState<string | null>(null);
   const [syncingDriveVoiceId, setSyncingDriveVoiceId] = useState<string | null>(null);
+  const [pullingFromDrive, setPullingFromDrive] = useState<boolean>(false);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
@@ -641,6 +642,41 @@ export function VoiceCloneDialog({
     }
   };
 
+  const handlePullFromDrive = useCallback(async () => {
+    setPullingFromDrive(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(
+        `/api/voices?mode=pull-drive&roomCode=${encodeURIComponent(roomCode)}`,
+        {
+          method: 'POST',
+          headers: hostToken ? { 'x-host-token': hostToken } : undefined,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        downloaded?: string[];
+        alreadyLocal?: string[];
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.detail || data.error || 'ดึงโมเดลเสียงจาก Google Drive ไม่สำเร็จ');
+      }
+      const dlCount = Array.isArray(data.downloaded) ? data.downloaded.length : 0;
+      onToastRef.current(
+        dlCount > 0
+          ? `ดึงโมเดลเสียงจาก Google Drive ลงเครื่องแล้ว ${dlCount} โมเดล!`
+          : 'โมเดลเสียงในเครื่องซิงก์ครบตรงกับ Google Drive แล้ว'
+      );
+      await fetchVoices();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'ดึงโมเดลเสียงจาก Google Drive ไม่สำเร็จ');
+    } finally {
+      setPullingFromDrive(false);
+    }
+  }, [roomCode, hostToken, fetchVoices]);
+
   const handleDeleteCover = async (coverKey: string) => {
     if (!onDeleteVoiceCover) return;
     setDeletingCoverKey(coverKey);
@@ -679,7 +715,12 @@ export function VoiceCloneDialog({
       (!playingSong || statusData.active.converting_song_id !== playingSong.id)
   );
   const isTrainingAnyVoice = Boolean(statusData?.active?.training_voice_id);
+  const workerReachable = Boolean(statusData?.ok);
   const rvcOnline = Boolean(statusData?.rvc?.ready);
+  const missingRvcPackages = statusData?.rvc?.missingPackages || [];
+  const connectedNodeLabel = statusData?.workerMeta?.gpu
+    ? `${statusData.workerMeta.gpu}${statusData.workerMeta.workerId ? ` (${statusData.workerMeta.workerId})` : ''}`
+    : statusData?.workerMeta?.workerId || 'คอมที่เชื่อมต่ออยู่';
   const hasStemsReady = Boolean(
     playingSong &&
       (playingSong.status === 'ready' ||
@@ -701,7 +742,9 @@ export function VoiceCloneDialog({
     : !playingSong
       ? 'ยังไม่ได้เปิดเพลง — เลือกเพลงจากคิวด้านขวาก่อนครับ'
       : !rvcOnline
-        ? 'AI Worker (RVC v2) บนคอมที่บ้านปิดอยู่ — เปิดแอป BandBox AI Studio บนคอมก่อนครับ'
+        ? workerReachable
+          ? `เครื่อง ${connectedNodeLabel} ออนไลน์และแยกแทร็กได้ แต่ยังไม่ได้ติดตั้ง RVC/Applio — กรุณาเปิดเครื่องที่มี RVC/Applio ออนไลน์ไว้ด้วยครับ`
+          : 'AI Worker (RVC v2) บนคอมที่บ้านปิดอยู่ — เปิดแอป BandBox AI Studio บนคอมก่อนครับ'
         : isTrainingAnyVoice
           ? 'กำลังเทรนโมเดลเสียงอยู่บน GTX 1060 กรุณารอให้เทรนเสร็จก่อนครับ'
           : isConvertingOtherSong
@@ -773,17 +816,19 @@ export function VoiceCloneDialog({
             className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono-tech font-semibold ${
               statusData?.rvc.ready
                 ? 'bg-emerald-500/20 text-emerald-300'
-                : loadingStatus
+                : loadingStatus || workerReachable
                   ? 'bg-amber-500/20 text-amber-200'
                   : 'bg-rose-500/20 text-rose-200'
             }`}
           >
             <Cpu className="h-3 w-3" />
             {statusData?.rvc.ready
-              ? 'RVC v2 READY'
+              ? `RVC v2 READY${statusData.workerMeta?.gpu ? ` • ${statusData.workerMeta.gpu.replace(/^NVIDIA\s+GeForce\s+/i, '')}` : ''}`
               : loadingStatus
                 ? 'CHECKING...'
-                : 'AI WORKER: OFFLINE'}
+                : workerReachable
+                  ? 'RVC ยังไม่ติดตั้งบนเครื่องนี้'
+                  : 'AI WORKER: OFFLINE'}
           </span>
         </div>
       </div>
@@ -793,6 +838,20 @@ export function VoiceCloneDialog({
         {errorMsg && (
           <div className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200">
             {errorMsg}
+          </div>
+        )}
+        {workerReachable && !rvcOnline && (
+          <div className="rounded-xl border border-amber-400/35 bg-amber-500/12 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100">
+            <strong className="font-bold text-amber-200">
+              AI Worker ออนไลน์อยู่ ({connectedNodeLabel}) แต่เครื่องนี้ยังไม่ได้ติดตั้งระบบโคลนเสียง RVC/Applio
+            </strong>
+            <div className="mt-1 text-amber-200/90">
+              {!statusData?.rvc.applioInstalled ? '• ยังไม่มีโฟลเดอร์ worker/applio บนเครื่องนี้ ' : ''}
+              {missingRvcPackages.length > 0 ? `• ขาดแพ็กเกจ: ${missingRvcPackages.join(', ')}` : ''}
+            </div>
+            <div className="mt-1 text-amber-100/90">
+              เครื่องนี้ช่วยแยก 4 แทร็กได้ตามปกติครับ — ส่วนการโคลนเสียง ระบบจะสลับไปใช้เครื่องที่มี RVC/Applio ให้อัตโนมัติเมื่อเครื่องนั้นออนไลน์อยู่
+            </div>
           </div>
         )}
 
@@ -1142,17 +1201,32 @@ export function VoiceCloneDialog({
 
             {/* Voice Models List */}
             <section className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-xs font-bold uppercase tracking-wider text-slate-300">
                   คลังโมเดลเสียงทั้งหมด ({voices.length})
                 </h2>
-                <button
-                  type="button"
-                  onClick={() => void fetchVoices()}
-                  className="text-xs text-cyan-300 underline hover:text-cyan-200"
-                >
-                  รีเฟรช
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={pullingFromDrive}
+                    onClick={() => void handlePullFromDrive()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/35 bg-cyan-500/12 px-2.5 py-1 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/20 disabled:opacity-50"
+                  >
+                    {pullingFromDrive ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Cloud className="h-3 w-3" />
+                    )}
+                    {pullingFromDrive ? 'กำลังดึงจาก Drive...' : 'ดึงโมเดลจาก Drive'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void fetchVoices()}
+                    className="text-xs text-cyan-300 underline hover:text-cyan-200"
+                  >
+                    รีเฟรช
+                  </button>
+                </div>
               </div>
 
               {voices.length === 0 ? (

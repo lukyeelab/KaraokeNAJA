@@ -748,6 +748,143 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
             self.assertIn("--token", cmd_primary)
             self.assertIn("tok-pc1-named", cmd_primary)
 
+    def test_sync_voice_models_from_drive_downloads_and_skips_existing(self) -> None:
+        import json
+        import tempfile
+        from dataclasses import replace
+        from unittest import mock
+
+        from config import load_config
+        import drive_uploader
+
+        base_cfg = load_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            voices_dir = Path(tmp) / "voices"
+            cfg = replace(
+                base_cfg,
+                voices_dir=voices_dir,
+                gas_webapp_url="https://script.google.com/macros/s/test/exec",
+                gas_shared_secret="secret123",
+            )
+
+            class _FakeResp:
+                def __init__(self, json_data=None, raw_bytes=b"", status_code=200):
+                    self._json = json_data
+                    self._raw = raw_bytes
+                    self.status_code = status_code
+
+                def raise_for_status(self):
+                    if self.status_code >= 400:
+                        raise RuntimeError(f"HTTP {self.status_code}")
+
+                def json(self):
+                    return self._json
+
+                def iter_content(self, chunk_size=1024):
+                    if self._raw:
+                        yield self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            download_calls: list[str] = []
+
+            def _fake_get(url, params=None, headers=None, stream=False, timeout=20):
+                if "alt=media" in url:
+                    download_calls.append(url)
+                    if "/pth_1?" in url:
+                        return _FakeResp(raw_bytes=b"FAKE_PTH_WEIGHTS")
+                    if "/idx_1?" in url:
+                        return _FakeResp(raw_bytes=b"FAKE_INDEX")
+                    if "/meta_1?" in url:
+                        return _FakeResp(
+                            raw_bytes=json.dumps(
+                                {"id": "voice_663fd0", "name": "เสียงของฉัน 2", "epochs": 250}
+                            ).encode("utf-8")
+                        )
+                q = (params or {}).get("q", "")
+                if "name='_VoiceModels'" in q:
+                    return _FakeResp(json_data={"files": [{"id": "vm_root", "name": "_VoiceModels"}]})
+                if "'vm_root' in parents" in q:
+                    return _FakeResp(
+                        json_data={"files": [{"id": "vf_1", "name": "เสียงของฉัน 2 [voice_663fd0]"}]}
+                    )
+                if "'vf_1' in parents" in q:
+                    return _FakeResp(
+                        json_data={
+                            "files": [
+                                {"id": "pth_1", "name": "model.pth", "size": "16"},
+                                {"id": "idx_1", "name": "model.index", "size": "10"},
+                                {"id": "meta_1", "name": "meta.json", "size": "64"},
+                            ]
+                        }
+                    )
+                return _FakeResp(json_data={"files": []})
+
+            with mock.patch.object(
+                drive_uploader, "_get_drive_context", return_value=("root_id", "fake_token")
+            ), mock.patch.object(drive_uploader.requests, "get", side_effect=_fake_get):
+                res1 = drive_uploader.sync_voice_models_from_drive(cfg, force=False)
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["downloaded"], ["voice_663fd0"])
+                self.assertEqual(res1["alreadyLocal"], [])
+                self.assertEqual(len(download_calls), 3)
+                self.assertEqual((voices_dir / "voice_663fd0" / "model.pth").read_bytes(), b"FAKE_PTH_WEIGHTS")
+                self.assertTrue((voices_dir / "voice_663fd0" / "model.index").exists())
+                saved_meta = json.loads((voices_dir / "voice_663fd0" / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_meta["status"], "ready")
+                self.assertEqual(saved_meta["name"], "เสียงของฉัน 2")
+                self.assertEqual(saved_meta["driveBackup"]["pthFileId"], "pth_1")
+
+                # Second call skips already-local model (0 extra downloads!)
+                download_calls.clear()
+                res2 = drive_uploader.sync_voice_models_from_drive(cfg, force=False)
+                self.assertEqual(res2["downloaded"], [])
+                self.assertEqual(res2["alreadyLocal"], ["voice_663fd0"])
+                self.assertEqual(len(download_calls), 0)
+
+    def test_studio_check_for_update_detects_new_commit_and_up_to_date(self) -> None:
+        from unittest import mock
+
+        import studio_app
+
+        sup = studio_app.StudioSupervisor.__new__(studio_app.StudioSupervisor)
+        sup.lock = studio_app.threading.RLock()
+        sup.update_info = {
+            "checked": False,
+            "hasUpdate": False,
+            "localSha": "5dd41a8",
+            "remoteSha": None,
+            "remoteMessage": None,
+            "repo": "lukyeelab/KaraokeNAJA",
+            "branch": "main",
+        }
+
+        class _FakeGhResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "sha": "abcdef1234567890",
+                    "commit": {"message": "feat: add 1-click OTA self-updater\n\ndetails"},
+                }
+
+        with mock.patch("studio_app.requests.get", return_value=_FakeGhResp()):
+            with mock.patch("studio_app._read_local_installed_version", return_value={"sha": "5dd41a8"}):
+                info = sup.check_for_update()
+                self.assertTrue(info["checked"])
+                self.assertTrue(info["hasUpdate"])
+                self.assertEqual(info["remoteSha"], "abcdef1")
+                self.assertEqual(info["remoteMessage"], "feat: add 1-click OTA self-updater")
+
+            with mock.patch("studio_app._read_local_installed_version", return_value={"sha": "abcdef1"}):
+                info2 = sup.check_for_update()
+                self.assertTrue(info2["checked"])
+                self.assertFalse(info2["hasUpdate"])
+
 
 if __name__ == "__main__":
     unittest.main()

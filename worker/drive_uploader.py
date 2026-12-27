@@ -7,6 +7,7 @@ We use 8 MiB (32 * 256 KiB = 8,388,608 bytes) per PUT chunk directly to Google D
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -430,4 +431,268 @@ def upload_voice_cover_to_drive(
         "name": upload_name,
         "bytes": res["bytes"],
         "mimeType": mime_type,
+    }
+
+
+def download_drive_file_by_id(
+    access_token: str,
+    file_id: str,
+    dest_path: Path,
+    timeout: int = 180,
+) -> Path:
+    """Streams a Google Drive file by fileId to disk atomically via a `.part` temp file."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(dest_path.name + ".part")
+    url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
+    headers = {"Authorization": f"Bearer {access_token}"}
+    try:
+        with requests.get(url, headers=headers, stream=True, timeout=timeout) as res:
+            res.raise_for_status()
+            written = 0
+            with tmp_path.open("wb") as fh:
+                for chunk in res.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        fh.write(chunk)
+                        written += len(chunk)
+        if written <= 0:
+            raise RuntimeError(f"Downloaded empty file from Drive (fileId={file_id})")
+        os.replace(tmp_path, dest_path)
+        return dest_path
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def download_song_stem_from_drive(
+    config: WorkerConfig,
+    file_id: str,
+    dest_path: Path,
+) -> Path:
+    """Downloads a single separated stem file from Google Drive onto this worker PC."""
+    _, token = _get_drive_context(config)
+    return download_drive_file_by_id(token, file_id, dest_path)
+
+
+def _find_drive_folder_readonly(
+    access_token: str,
+    folder_name: str,
+    parent_id: str,
+) -> str | None:
+    headers = {"Authorization": f"Bearer {access_token}"}
+    escaped_name = _escape_drive_query(folder_name)
+    q = (
+        f"mimeType='application/vnd.google-apps.folder' and '{parent_id}' in parents "
+        f"and name='{escaped_name}' and trashed=false"
+    )
+    res = requests.get(
+        "https://www.googleapis.com/drive/v3/files",
+        params={
+            "q": q,
+            "fields": "files(id,name)",
+            "pageSize": 1,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        },
+        headers=headers,
+        timeout=20,
+    )
+    if res.status_code != 200:
+        return None
+    files = res.json().get("files") or []
+    return str(files[0]["id"]) if files else None
+
+
+def _parse_voice_folder_tag(folder_name: str) -> tuple[str, str]:
+    """Parses `<display name> [<voice_id>]` -> (safe_voice_id, display_name)."""
+    raw = str(folder_name or "").strip()
+    m = re.search(r"^(.*?)\s*\[([a-zA-Z0-9_-]{1,64})\]\s*$", raw)
+    if m:
+        display = m.group(1).strip() or m.group(2).strip()
+        raw_id = m.group(2).strip()
+    else:
+        display = raw or "Voice Model"
+        raw_id = raw or "voice_model"
+    clean_id = re.sub(r"[^a-z0-9_-]+", "_", raw_id.lower()).strip("_-")[:48]
+    if not clean_id:
+        clean_id = "voice_model"
+    return clean_id, display
+
+
+def sync_voice_models_from_drive(
+    config: WorkerConfig,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Restores missing RVC voice models from Google Drive `_VoiceModels/` into `config.voices_dir`."""
+    if not config.gas_webapp_url or not config.gas_shared_secret:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "Google Drive is not configured",
+            "downloaded": [],
+            "alreadyLocal": [],
+            "totalRemote": 0,
+            "errors": [],
+        }
+
+    root_id, token = _get_drive_context(config)
+    models_root_id = _find_drive_folder_readonly(token, "_VoiceModels", root_id)
+    if not models_root_id:
+        return {
+            "ok": True,
+            "downloaded": [],
+            "alreadyLocal": [],
+            "totalRemote": 0,
+            "errors": [],
+        }
+
+    headers = {"Authorization": f"Bearer {token}"}
+    list_res = requests.get(
+        "https://www.googleapis.com/drive/v3/files",
+        params={
+            "q": (
+                f"mimeType='application/vnd.google-apps.folder' and '{models_root_id}' in parents "
+                f"and trashed=false"
+            ),
+            "fields": "files(id,name)",
+            "pageSize": 100,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        },
+        headers=headers,
+        timeout=25,
+    )
+    list_res.raise_for_status()
+    folders = list_res.json().get("files") or []
+
+    downloaded: list[str] = []
+    already_local: list[str] = []
+    errors: list[str] = []
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for folder in folders:
+        folder_id = str(folder.get("id") or "").strip()
+        folder_name = str(folder.get("name") or "").strip()
+        if not folder_id or not folder_name:
+            continue
+
+        voice_id, display_name = _parse_voice_folder_tag(folder_name)
+        vdir = config.voices_dir / voice_id
+        pth_local = vdir / "model.pth"
+        idx_local = vdir / "model.index"
+        meta_local = vdir / "meta.json"
+
+        if (
+            not force
+            and pth_local.exists()
+            and pth_local.stat().st_size > 0
+            and meta_local.exists()
+        ):
+            already_local.append(voice_id)
+            continue
+
+        try:
+            files_res = requests.get(
+                "https://www.googleapis.com/drive/v3/files",
+                params={
+                    "q": f"'{folder_id}' in parents and trashed=false",
+                    "fields": "files(id,name,size)",
+                    "pageSize": 50,
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                },
+                headers=headers,
+                timeout=20,
+            )
+            files_res.raise_for_status()
+            children = files_res.json().get("files") or []
+
+            pth_file = next(
+                (f for f in children if str(f.get("name", "")).lower() == "model.pth"),
+                None,
+            ) or next(
+                (f for f in children if str(f.get("name", "")).lower().endswith(".pth")),
+                None,
+            )
+            if not pth_file or not pth_file.get("id"):
+                continue
+
+            idx_file = next(
+                (f for f in children if str(f.get("name", "")).lower() == "model.index"),
+                None,
+            ) or next(
+                (f for f in children if str(f.get("name", "")).lower().endswith(".index")),
+                None,
+            )
+            meta_file = next(
+                (f for f in children if str(f.get("name", "")).lower() == "meta.json"),
+                None,
+            )
+
+            vdir.mkdir(parents=True, exist_ok=True)
+            download_drive_file_by_id(token, str(pth_file["id"]), pth_local)
+            if idx_file and idx_file.get("id"):
+                download_drive_file_by_id(token, str(idx_file["id"]), idx_local)
+
+            meta_data: dict[str, Any] = {}
+            if meta_file and meta_file.get("id"):
+                tmp_meta = vdir / "meta.drive.json"
+                try:
+                    download_drive_file_by_id(token, str(meta_file["id"]), tmp_meta, timeout=30)
+                    parsed = json.loads(tmp_meta.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        meta_data = parsed
+                except Exception:
+                    meta_data = {}
+                finally:
+                    try:
+                        if tmp_meta.exists():
+                            tmp_meta.unlink()
+                    except Exception:
+                        pass
+
+            meta_data["id"] = voice_id
+            meta_data["name"] = str(meta_data.get("name") or display_name)
+            meta_data["source"] = meta_data.get("source") or "imported"
+            meta_data["status"] = "ready"
+            meta_data["progressPct"] = 100
+            meta_data["hasPth"] = True
+            meta_data["hasIndex"] = idx_local.exists() and idx_local.stat().st_size > 0
+            meta_data["sampleRate"] = int(meta_data.get("sampleRate") or 40000)
+            meta_data["epochs"] = int(meta_data.get("epochs") or 0)
+            meta_data["datasetDurationSec"] = float(meta_data.get("datasetDurationSec") or 0.0)
+            meta_data["errorMessage"] = None
+            meta_data["createdAt"] = meta_data.get("createdAt") or now_iso
+            meta_data["updatedAt"] = now_iso
+            meta_data["stage"] = meta_data.get("stage") or "ดาวน์โหลดโมเดลเสียงจาก Google Drive พร้อมใช้งาน"
+            meta_data["driveBackup"] = {
+                "folderId": folder_id,
+                "folderName": folder_name,
+                "folderUrl": f"https://drive.google.com/drive/folders/{folder_id}",
+                "pthFileId": str(pth_file["id"]),
+                "indexFileId": str(idx_file["id"]) if idx_file and idx_file.get("id") else None,
+                "metaFileId": str(meta_file["id"]) if meta_file and meta_file.get("id") else None,
+                "syncedAt": now_iso,
+                "error": None,
+            }
+
+            tmp_out = vdir / "meta.json.part"
+            tmp_out.write_text(
+                json.dumps(meta_data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_out, meta_local)
+            downloaded.append(voice_id)
+        except Exception as exc:
+            errors.append(f"{voice_id}: {str(exc)[:180]}")
+
+    return {
+        "ok": True,
+        "downloaded": downloaded,
+        "alreadyLocal": already_local,
+        "totalRemote": len(folders),
+        "errors": errors,
     }

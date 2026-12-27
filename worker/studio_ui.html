@@ -90,6 +90,8 @@
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-danger-ghost { color: #fda4af; border-color: rgba(244, 63, 94, 0.30); background: rgba(244, 63, 94, 0.08); }
     .btn-danger-ghost:hover { background: rgba(244, 63, 94, 0.18); }
+    .btn-update-ready { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.48); background: rgba(16, 185, 129, 0.16); }
+    .btn-update-ready:hover { background: rgba(16, 185, 129, 0.26); }
 
     /* Hero Control Card */
     .hero {
@@ -385,6 +387,9 @@
         <a id="vercelLink" class="btn" href="https://karaokeforlukyee.vercel.app" target="_blank" rel="noreferrer">
           เปิดเว็บ Vercel ↗
         </a>
+        <button id="btnUpdateApp" type="button" onclick="updateApp()" title="เช็กและอัปเดตโปรแกรม BandBox AI Studio จาก GitHub อัตโนมัติ">
+          ⬆ อัปเดตโปรแกรม
+        </button>
         <button id="btnShutdown" class="btn-danger-ghost" type="button" onclick="shutdownApp()">
           ปิดโปรแกรม
         </button>
@@ -430,6 +435,12 @@
           </div>
           <button id="btnAutoConfig" class="btn-xs" type="button" onclick="autoConfigureMachine()" title="สแกนสเปคเครื่อง (GPU/VRAM/RAM/CPU) และตั้งค่าอัตโนมัติใหม่">
             ↻ เช็กสเปคใหม่
+          </button>
+          <button id="btnPullVoices" class="btn-xs" type="button" onclick="pullVoicesFromDrive()" title="ดึงโมเดลเสียง RVC ที่สำรองไว้บน Google Drive ลงเครื่องนี้">
+            ⬇ ดึงโมเดลเสียงจาก Drive
+          </button>
+          <button id="btnInstallRvc" class="btn-xs" type="button" onclick="installRvcEngine()" style="display:none;border-color:rgba(217,70,239,0.45);background:rgba(217,70,239,0.16);color:#f0abfc" title="ติดตั้ง Applio RVC v2 อัตโนมัติเพื่อให้เครื่องนี้โคลนเสียงได้">
+            ✨ ติดตั้งโคลนเสียง RVC
           </button>
         </div>
       </div>
@@ -564,6 +575,71 @@
       }
     }
 
+    async function updateApp() {
+      if (actionBusy) return;
+      const u = latestState?.updateInfo || {};
+      const detail = u.hasUpdate && u.remoteSha
+        ? `พบเวอร์ชันใหม่ (${u.remoteSha}${u.remoteMessage ? `: ${u.remoteMessage}` : ''})\n\n`
+        : 'อัปเดตโค้ด BandBox AI Studio เป็นเวอร์ชันล่าสุดจาก GitHub?\n\n';
+      if (!confirm(`${detail}• ไม่ลบ .env, .venv, โมเดล AI หรือ RVC/Applio เดิม\n• แอปจะปิดประมาณ 10 วินาทีแล้วเปิดขึ้นมาใหม่เองครับ`)) return;
+      actionBusy = true;
+      updateButtons();
+      showToast('กำลังเริ่มอัปเดตโปรแกรมจาก GitHub...');
+      try {
+        const res = await fetch('/api/update-app', { method: 'POST' });
+        const data = await res.json();
+        if (data.ok) {
+          document.getElementById('heroTitle').textContent = 'กำลังอัปเดตโปรแกรม BandBox AI Studio...';
+          document.getElementById('heroSub').textContent = 'หน้าต่างนี้จะปิดชั่วคราวและเปิดใหม่ให้อัตโนมัติภายใน ~10 วินาที';
+          setTimeout(() => window.close(), 1500);
+        } else {
+          showToast(data.error || 'อัปเดตโปรแกรมไม่สำเร็จ');
+          actionBusy = false;
+          updateButtons();
+        }
+      } catch {
+        showToast('ส่งคำสั่งอัปเดตไม่สำเร็จ');
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
+    async function pullVoicesFromDrive() {
+      if (actionBusy) return;
+      actionBusy = true;
+      updateButtons();
+      showToast('กำลังดึงโมเดลเสียงจาก Google Drive ลงเครื่องนี้...');
+      try {
+        const res = await fetch('/api/pull-voices', { method: 'POST' });
+        const data = await res.json();
+        if (data.state) render(data.state);
+        showToast(data.ok ? (data.message || 'ดึงโมเดลเสียงจาก Drive เสร็จแล้ว ✓') : (data.error || 'ดึงโมเดลเสียงไม่สำเร็จ'));
+      } catch {
+        showToast('ดึงโมเดลเสียงจาก Drive ไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
+    async function installRvcEngine() {
+      if (actionBusy) return;
+      if (!confirm('ติดตั้งระบบโคลนเสียง RVC/Applio ลงเครื่องนี้ (ใช้เวลา ~3-6 นาที และจะดึงโมเดลเสียงจาก Google Drive ให้อัตโนมัติ) ใช่ไหมครับ?')) return;
+      actionBusy = true;
+      updateButtons();
+      try {
+        const res = await fetch('/api/install-rvc', { method: 'POST' });
+        const data = await res.json();
+        if (data.state) render(data.state);
+        showToast(data.ok ? 'เปิดหน้าต่างติดตั้ง RVC/Applio แล้ว (รอสักครู่จนเสร็จครับ)' : (data.error || 'เปิดหน้าต่างติดตั้งไม่สำเร็จ'));
+      } catch {
+        showToast('เปิดหน้าต่างติดตั้ง RVC ไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
     async function autoConfigureMachine() {
       if (actionBusy) return;
       actionBusy = true;
@@ -666,10 +742,16 @@
       const btnRestart = document.getElementById('btnRestart');
       const btnShutdown = document.getElementById('btnShutdown');
       const btnAutoConfig = document.getElementById('btnAutoConfig');
+      const btnPullVoices = document.getElementById('btnPullVoices');
+      const btnInstallRvc = document.getElementById('btnInstallRvc');
+      const btnUpdateApp = document.getElementById('btnUpdateApp');
       btnToggle.disabled = actionBusy;
       btnRestart.disabled = actionBusy;
       btnShutdown.disabled = actionBusy;
       if (btnAutoConfig) btnAutoConfig.disabled = actionBusy;
+      if (btnPullVoices) btnPullVoices.disabled = actionBusy || (latestState && latestState.status === 'offline');
+      if (btnInstallRvc) btnInstallRvc.disabled = actionBusy;
+      if (btnUpdateApp) btnUpdateApp.disabled = actionBusy;
       if (!latestState) return;
 
       const isOff = latestState.status === 'offline' || !latestState.desiredRunning;
@@ -723,6 +805,11 @@
       document.getElementById('btnRoleHelper').className = role === 'helper' ? 'role-btn active-helper' : 'role-btn';
       document.getElementById('btnRolePrimary').disabled = actionBusy;
       document.getElementById('btnRoleHelper').disabled = actionBusy;
+      const btnInstallRvc = document.getElementById('btnInstallRvc');
+      if (btnInstallRvc) {
+        const showInstall = (s.status === 'online' || s.status === 'busy') && node.rvcReady === false;
+        btnInstallRvc.style.display = showInstall ? 'inline-flex' : 'none';
+      }
 
       const sp = s.machineSpecs || {};
       const autoSpecEl = document.getElementById('autoSpecLine');
@@ -801,6 +888,23 @@
       document.getElementById('hbText').textContent = s.sync.lastHeartbeatAt || '--:--:--';
       if (s.vercelUrl) {
         document.getElementById('vercelLink').href = s.vercelUrl;
+      }
+
+      // OTA Update button & badge
+      const u = s.updateInfo || {};
+      const btnUpd = document.getElementById('btnUpdateApp');
+      if (btnUpd) {
+        if (u.hasUpdate && u.remoteSha) {
+          btnUpd.className = 'btn-update-ready';
+          btnUpd.textContent = `⬆ อัปเดตใหม่ (${u.remoteSha})`;
+          btnUpd.title = `มีเวอร์ชันใหม่บน GitHub: ${u.remoteMessage || u.remoteSha} (คลิกเพื่ออัปเดตทันที)`;
+        } else {
+          btnUpd.className = '';
+          btnUpd.textContent = '⬆ อัปเดตโปรแกรม';
+          btnUpd.title = u.localSha
+            ? `เวอร์ชันปัจจุบัน: ${u.localSha} (คลิกเพื่ออัปเดตจาก GitHub ล่าสุด)`
+            : 'เช็กและอัปเดตโปรแกรม BandBox AI Studio จาก GitHub อัตโนมัติ';
+        }
       }
 
       // Active Task

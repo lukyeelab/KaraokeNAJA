@@ -33,8 +33,19 @@ export async function GET() {
       headers: workerHeaders(),
       signal: AbortSignal.timeout(10000),
     });
-    const data = await res.json().catch(() => ({ ok: false, error: 'Invalid worker response' }));
-    return NextResponse.json(data, {
+    const data = (await res.json().catch(() => ({ ok: false, error: 'Invalid worker response' }))) as Record<string, unknown>;
+    const payload =
+      res.ok && data && typeof data === 'object'
+        ? {
+            ...data,
+            workerMeta: {
+              workerId: worker.workerId,
+              role: worker.role,
+              gpu: worker.gpu,
+            },
+          }
+        : data;
+    return NextResponse.json(payload, {
       status: res.status,
       headers: { 'Cache-Control': 'no-store' },
     });
@@ -81,6 +92,25 @@ export async function POST(req: NextRequest) {
     } catch (err) {
       return NextResponse.json(
         { ok: false, error: err instanceof Error ? err.message : 'สั่งเทรนต่อไม่สำเร็จ' },
+        { status: 502 }
+      );
+    }
+  }
+
+  if (modeParam === 'pull-drive') {
+    const force = sp.get('force') === 'true';
+    try {
+      const target = `${worker.url}/voices/pull-drive${force ? '?force=true' : ''}`;
+      const res = await fetch(target, {
+        method: 'POST',
+        headers: workerHeaders(),
+        signal: AbortSignal.timeout(120000),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: 'Worker Drive pull failed' }));
+      return NextResponse.json(data, { status: res.status });
+    } catch (err) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : 'ดึงโมเดลเสียงจาก Google Drive ไม่สำเร็จ' },
         { status: 502 }
       );
     }

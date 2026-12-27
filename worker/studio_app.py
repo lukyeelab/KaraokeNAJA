@@ -43,6 +43,9 @@ ICON_PNG_PATH = ASSETS_DIR / "bandbox-studio.png"
 REGISTRY_CODE = "__WORKER_REGISTRY__"
 NODE_REGISTRY_PREFIX = "__WORKER_NODE__"
 NODE_CONFIG_PATH = CACHE_DIR / "worker_node.json"
+VERSION_META_PATH = CACHE_DIR / "installed_version.json"
+DEFAULT_UPDATE_REPO = "lukyeelab/KaraokeNAJA"
+DEFAULT_UPDATE_BRANCH = "main"
 TRYCLOUDFLARE_RE = re.compile(r"https://(?:[a-z0-9-]+\.)+trycloudflare\.com", re.IGNORECASE)
 SUPERVISOR_PORT = 8788
 
@@ -111,6 +114,37 @@ def _has_local_voice_models() -> bool:
         return any(p.is_dir() for p in voices_dir.iterdir())
     except Exception:
         return False
+
+
+def _read_local_installed_version() -> dict[str, Any]:
+    """Reads local installed commit SHA from `.git` (dev PC) or `installed_version.json` (portable PCs)."""
+    root_git = WORKER_DIR.parent / ".git"
+    if root_git.exists():
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(WORKER_DIR.parent), "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return {"sha": res.stdout.strip()[:7], "message": None, "updatedAt": None}
+        except Exception:
+            pass
+    if VERSION_META_PATH.exists():
+        try:
+            data = json.loads(VERSION_META_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sha"), str) and data["sha"].strip():
+                return {
+                    "sha": data["sha"].strip()[:7],
+                    "message": data.get("message"),
+                    "updatedAt": data.get("updatedAt"),
+                }
+        except Exception:
+            pass
+    return {"sha": None, "message": None, "updatedAt": None}
 
 
 def _now_iso() -> str:
@@ -244,11 +278,91 @@ class StudioSupervisor:
 
         self.logs: collections.deque[str] = collections.deque(maxlen=250)
         self.activity: collections.deque[dict[str, str]] = collections.deque(maxlen=20)
+        local_ver = _read_local_installed_version()
+        self.update_info: dict[str, Any] = {
+            "checked": False,
+            "hasUpdate": False,
+            "localSha": local_ver.get("sha"),
+            "remoteSha": None,
+            "remoteMessage": None,
+            "repo": self.env_cfg.get("UPDATE_GITHUB_REPO", DEFAULT_UPDATE_REPO).strip() or DEFAULT_UPDATE_REPO,
+            "branch": self.env_cfg.get("UPDATE_GITHUB_BRANCH", DEFAULT_UPDATE_BRANCH).strip() or DEFAULT_UPDATE_BRANCH,
+        }
 
         self.auto_configure_machine(force=False, restart_if_running=False)
 
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self.monitor_thread.start()
+        threading.Timer(4.0, self.check_for_update).start()
+
+    def check_for_update(self) -> dict[str, Any]:
+        """Checks GitHub main branch for a newer commit than this PC's installed version."""
+        with self.lock:
+            repo = str((getattr(self, "update_info", None) or {}).get("repo") or DEFAULT_UPDATE_REPO)
+            branch = str((getattr(self, "update_info", None) or {}).get("branch") or DEFAULT_UPDATE_BRANCH)
+        local_ver = _read_local_installed_version()
+        local_sha = local_ver.get("sha")
+        try:
+            res = requests.get(
+                f"https://api.github.com/repos/{repo}/commits/{branch}",
+                headers={"User-Agent": "BandBoxStudio/1.0"},
+                timeout=6,
+            )
+            if res.status_code != 200:
+                return dict(getattr(self, "update_info", {}) or {})
+            payload = res.json()
+            full_sha = str(payload.get("sha") or "").strip()
+            remote_sha = full_sha[:7] if len(full_sha) >= 7 else None
+            raw_msg = str(((payload.get("commit") or {}).get("message")) or "").strip()
+            remote_msg = raw_msg.splitlines()[0].strip() if raw_msg else None
+            has_update = bool(
+                remote_sha and (not local_sha or remote_sha.lower() != str(local_sha).lower())
+            )
+            info = {
+                "checked": True,
+                "hasUpdate": has_update,
+                "localSha": local_sha,
+                "remoteSha": remote_sha,
+                "remoteMessage": remote_msg,
+                "repo": repo,
+                "branch": branch,
+                "checkedAt": _now_hhmmss(),
+            }
+            with self.lock:
+                self.update_info = info
+            return info
+        except Exception:
+            return dict(getattr(self, "update_info", {}) or {})
+
+    def run_self_update(self) -> dict[str, Any]:
+        updater = WORKER_DIR / "update-studio.ps1"
+        if not updater.exists():
+            return {"ok": False, "error": "ไม่พบไฟล์ worker/update-studio.ps1"}
+        if os.name != "nt":
+            return {"ok": False, "error": "OTA self-update is supported on Windows only"}
+        with self.lock:
+            repo = str((getattr(self, "update_info", None) or {}).get("repo") or DEFAULT_UPDATE_REPO)
+            branch = str((getattr(self, "update_info", None) or {}).get("branch") or DEFAULT_UPDATE_BRANCH)
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(updater),
+                "-Repo",
+                repo,
+                "-Branch",
+                branch,
+            ],
+            cwd=str(WORKER_DIR),
+        )
+        self._add_activity(
+            f"กำลังอัปเดตโปรแกรม BandBox AI Studio จาก {repo} ({branch}) — แอปจะปิดและเปิดใหม่ให้อัตโนมัติ...",
+            "info",
+        )
+        return {"ok": True, "updating": True, "state": self.get_state()}
 
     def auto_configure_machine(
         self, force: bool = False, restart_if_running: bool = False
@@ -414,7 +528,16 @@ class StudioSupervisor:
 
         with self.lock:
             h = dict(self.health_cache)
-            v_active = (self.voices_cache.get("active") or {}) if isinstance(self.voices_cache, dict) else {}
+            v_dict = self.voices_cache if isinstance(self.voices_cache, dict) else {}
+            v_active = v_dict.get("active") or {}
+            v_rvc = v_dict.get("rvc") or {}
+            v_list = v_dict.get("voices") or []
+            rvc_ready = bool(v_rvc.get("ready")) if online else False
+            voice_count = (
+                sum(1 for item in v_list if isinstance(item, dict) and item.get("status") == "ready")
+                if online
+                else 0
+            )
             pub_url = self.tunnel_url if online else None
             gpu_name = h.get("gpu") or self.gpu_stats.get("name") or "NVIDIA GPU"
             raw_vram_mb = self.gpu_stats.get("vramTotalMb")
@@ -433,6 +556,8 @@ class StudioSupervisor:
                 "hostname": socket.gethostname(),
                 "status": "online" if online else "offline",
                 "publicUrl": pub_url,
+                "rvcReady": rvc_ready,
+                "voiceCount": voice_count,
                 "gpu": gpu_name,
                 "vramGb": vram_gb,
                 "vramProfile": vram_profile,
@@ -796,6 +921,55 @@ class StudioSupervisor:
         time.sleep(1.0)
         return self.start_services()
 
+    def install_rvc_engine(self) -> dict[str, Any]:
+        setup_rvc = WORKER_DIR / "setup-rvc.ps1"
+        if not setup_rvc.exists():
+            return {"ok": False, "error": "ไม่พบไฟล์ worker/setup-rvc.ps1"}
+        if os.name == "nt":
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(setup_rvc),
+                ],
+                cwd=str(WORKER_DIR),
+            )
+            self._add_activity(
+                "เปิดหน้าต่างติดตั้งระบบโคลนเสียง RVC/Applio อัตโนมัติแล้ว (เสร็จแล้วจะดึงโมเดลเสียงจาก Drive เอง)",
+                "info",
+            )
+            return {"ok": True, "started": True, "state": self.get_state()}
+        return {"ok": False, "error": "Auto RVC installer is supported on Windows only"}
+
+    def pull_voices_from_drive(self) -> dict[str, Any]:
+        headers = {}
+        tok = self.env_cfg.get("WORKER_AUTH_TOKEN", "")
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        try:
+            r = requests.post(
+                "http://127.0.0.1:8787/voices/pull-drive",
+                headers=headers,
+                timeout=120,
+            )
+            data = r.json() if r.content else {}
+            if r.status_code == 200 and data.get("ok"):
+                dl = data.get("downloaded") or []
+                msg = (
+                    f"ดึงโมเดลเสียงจาก Google Drive ลงเครื่องนี้แล้ว {len(dl)} โมเดล"
+                    if dl
+                    else "โมเดลเสียงในเครื่องนี้ซิงก์ครบตรงกับ Google Drive แล้ว"
+                )
+                self._add_activity(msg, "success")
+                self._poll_local_worker()
+                return {"ok": True, "downloaded": dl, "message": msg, "state": self.get_state()}
+            return {"ok": False, "error": data.get("detail") or "ดึงโมเดลเสียงจาก Drive ไม่สำเร็จ"}
+        except Exception as exc:
+            return {"ok": False, "error": f"เชื่อมต่อ AI Worker ไม่สำเร็จ: {exc}"}
+
     def _poll_local_worker(self) -> bool:
         try:
             r = requests.get("http://127.0.0.1:8787/health", timeout=3)
@@ -930,6 +1104,7 @@ class StudioSupervisor:
                     "workerId": self.node_cfg.get("workerId"),
                     "role": self.node_cfg.get("role", "primary"),
                     "roleLocked": bool(self.node_cfg.get("roleLocked")),
+                    "rvcReady": bool((v.get("rvc") or {}).get("ready")) if isinstance(v, dict) else False,
                     "vramProfile": h.get("vram_profile") or self.node_cfg.get("vramProfile") or self.env_cfg.get("VRAM_PROFILE") or "auto",
                     "whisperModel": self.node_cfg.get("whisperModel") or self.env_cfg.get("WHISPER_MODEL"),
                     "whisperCompute": self.node_cfg.get("whisperCompute") or self.env_cfg.get("WHISPER_COMPUTE_TYPE"),
@@ -961,6 +1136,7 @@ class StudioSupervisor:
                     "totalVoices": len(voices_list),
                 },
                 "vercelUrl": self.vercel_url,
+                "updateInfo": dict(getattr(self, "update_info", {}) or {}),
                 "activity": list(self.activity),
                 "logsTail": list(self.logs)[-80:],
             }
@@ -1031,6 +1207,22 @@ def _make_handler(supervisor: StudioSupervisor, server_ref: list[ThreadingHTTPSe
             if self.path == "/api/auto-configure":
                 state = supervisor.auto_configure_machine(force=True, restart_if_running=True)
                 self._send_json({"ok": True, "state": state})
+                return
+            if self.path == "/api/check-update":
+                info = supervisor.check_for_update()
+                self._send_json({"ok": True, "updateInfo": info, "state": supervisor.get_state()})
+                return
+            if self.path == "/api/update-app":
+                res = supervisor.run_self_update()
+                self._send_json(res, code=200 if res.get("ok") else 400)
+                return
+            if self.path == "/api/install-rvc":
+                res = supervisor.install_rvc_engine()
+                self._send_json(res, code=200 if res.get("ok") else 400)
+                return
+            if self.path == "/api/pull-voices":
+                res = supervisor.pull_voices_from_drive()
+                self._send_json(res, code=200 if res.get("ok") else 502)
                 return
             if self.path == "/api/node-config":
                 length = int(self.headers.get("Content-Length") or 0)

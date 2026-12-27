@@ -661,6 +661,32 @@ describe('multi-PC N-worker cluster routing (1 primary + unlimited helpers)', ()
     // Voice operations still locate the online primary even while busy
     expect(selectBestWorkerNode(allBusy, 'voice')?.workerId).toBe('pc-main');
   });
+
+  it('routes voice cloning to whichever online PC has rvcReady=true even if primary lacks RVC/Applio', () => {
+    const cluster: ResolvedWorkerNode[] = [
+      makeNode({
+        workerId: 'pc-desktop-rtx3060',
+        role: 'primary',
+        gpu: 'NVIDIA GeForce RTX 3060',
+        vramGb: 12,
+        rvcReady: false,
+        voiceCount: 0,
+      }),
+      makeNode({
+        workerId: 'home-pc-gtx1060-6gb',
+        role: 'helper',
+        gpu: 'NVIDIA GeForce GTX 1060 6GB',
+        vramGb: 6,
+        rvcReady: true,
+        voiceCount: 2,
+      }),
+    ];
+
+    // Voice cloning MUST pick the GTX 1060 helper that actually has RVC/Applio + voices
+    expect(selectBestWorkerNode(cluster, 'voice')?.workerId).toBe('home-pc-gtx1060-6gb');
+    // Stem separation dispatch still picks the faster RTX 3060 12GB first
+    expect(selectBestWorkerNode(cluster, 'dispatch')?.workerId).toBe('pc-desktop-rtx3060');
+  });
 });
 
 describe('MV playback sync & 2-3s intro loop prevention (Tablet & PC)', () => {

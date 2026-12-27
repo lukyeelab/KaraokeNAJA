@@ -41,6 +41,11 @@ def resolve_binary(name: str) -> str:
     if found:
         return found
 
+    worker_bin = Path(__file__).parent / "bin"
+    for candidate in (worker_bin / f"{name}.exe", worker_bin / name):
+        if candidate.exists():
+            return str(candidate)
+
     venv_scripts = Path(sys.executable).parent
     for candidate in (venv_scripts / f"{name}.exe", venv_scripts / name):
         if candidate.exists():

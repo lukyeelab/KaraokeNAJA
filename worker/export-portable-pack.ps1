@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$IncludeAiModels
 )
 
@@ -15,9 +15,9 @@ if (-not (Test-Path $LauncherExe)) {
     & $BuildLauncher
 }
 
-# Rebuild clean copy-ready directory
+# Rebuild clean copy-ready directory (tolerates locked Edge profile if user has Studio open from pack)
 if (Test-Path $TargetDir) {
-    Remove-Item -Recurse -Force $TargetDir
+    Remove-Item -Recurse -Force $TargetDir -ErrorAction SilentlyContinue
 }
 $null = New-Item -ItemType Directory -Force -Path $TargetWorker
 
@@ -35,6 +35,8 @@ $workerFiles = @(
     'requirements.txt',
     'launch-studio.ps1',
     'setup-pc.ps1',
+    'setup-rvc.ps1',
+    'update-studio.ps1',
     'run-studio.vbs',
     'build-launcher.ps1',
     'create-shortcut.ps1',
@@ -113,17 +115,39 @@ if (Test-Path $srcEnv) {
     [System.IO.File]::WriteAllLines($dstEnv, $outLines, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-# 7. Write concise guides (UTF-8)
+# 7. Write baseline installed_version.json (so OTA updater knows which commit this pack was built from)
+$gitCmd = Get-Command git -ErrorAction SilentlyContinue
+if ($gitCmd) {
+    $curSha = (& $gitCmd.Source -C $RootDir rev-parse --short HEAD 2>$null)
+    $curFull = (& $gitCmd.Source -C $RootDir rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $curSha) {
+        $packCacheDir = Join-Path $TargetWorker '.cache'
+        $null = New-Item -ItemType Directory -Force -Path $packCacheDir
+        $verPayload = [ordered]@{
+            sha       = $curSha.Trim()
+            fullSha   = if ($curFull) { $curFull.Trim() } else { '' }
+            repo      = 'lukyeelab/KaraokeNAJA'
+            branch    = 'main'
+            updatedAt = [DateTime]::UtcNow.ToString('o')
+        }
+        [System.IO.File]::WriteAllText(
+            (Join-Path $packCacheDir 'installed_version.json'),
+            ($verPayload | ConvertTo-Json -Depth 3),
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+    }
+}
+
+# 8. Write concise guides (UTF-8)
 $howToRun = @(
     'BandBox AI Studio - Portable Helper PC Pack (PC #2, #3, #4, #5...)',
     '==================================================================',
     '',
     '1. Copy this entire "BandBox-AI-Helper-PC" folder to ANY drive/folder on the new PC.',
-    '2. Make sure Python 3.12 is installed on the new PC (if not, run in PowerShell):',
-    '     winget install Python.Python.3.12',
-    '3. Double-click "BandBox AI Studio.exe".',
-    '   - First launch: auto-creates .venv, detects GPU, installs PyTorch + FFmpeg + AI packages.',
-    '   - Every launch: auto-detects GPU/VRAM/RAM/CPU, tunes 6GB/12GB profile, generates unique PC ID,',
+    '2. Double-click "BandBox AI Studio.exe" — ZERO manual installation needed!',
+    '   - Auto-checks & auto-installs anything missing on this PC:',
+    '     Python 3.12 -> .venv -> GPU-matched PyTorch (CUDA/CPU) -> Demucs/Whisper -> FFmpeg -> cloudflared.',
+    '   - Auto-detects GPU/VRAM/RAM/CPU, tunes 6GB/12GB profile, generates unique PC ID,',
     '     and joins as Helper PC (Quick Tunnel) to process songs in parallel with PC #1!'
 )
 [System.IO.File]::WriteAllLines(

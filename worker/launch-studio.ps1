@@ -1,9 +1,15 @@
+param(
+    [switch]$SkipPreflightSetup
+)
+
 $ErrorActionPreference = 'Continue'
 $WorkerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $VenvDir = Join-Path $WorkerDir '.venv'
 $VenvPythonw = Join-Path $VenvDir 'Scripts\pythonw.exe'
 $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 $PyVenvCfg = Join-Path $VenvDir 'pyvenv.cfg'
+$BinDir = Join-Path $WorkerDir 'bin'
+$CloudflaredExe = Join-Path $BinDir 'cloudflared.exe'
 $StudioPy = Join-Path $WorkerDir 'studio_app.py'
 $SetupPs1 = Join-Path $WorkerDir 'setup-pc.ps1'
 $ProfileDir = Join-Path $WorkerDir '.cache\studio_app_profile'
@@ -21,6 +27,41 @@ function Test-PythonRunnable {
     } catch {
         return $false
     }
+}
+
+function Test-VenvAllDeps {
+    param([string]$ExePath)
+    if (-not $ExePath -or -not (Test-Path $ExePath)) { return $false }
+    try {
+        # Ultra-fast (~4ms) spec check for all required worker packages without importing PyTorch
+        & $ExePath -c "import importlib.util, sys; mods=('fastapi','uvicorn','requests','dotenv','torch','torchaudio','demucs','soundfile','scipy','faster_whisper','yt_dlp','uroman'); sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in mods) else 1)" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Test-FfmpegPresent {
+    if (Get-Command ffmpeg -ErrorAction SilentlyContinue) { return $true }
+    if (Test-Path (Join-Path $BinDir 'ffmpeg.exe')) { return $true }
+    if (Test-Path (Join-Path $VenvDir 'Scripts\ffmpeg.exe')) { return $true }
+    if ($env:LOCALAPPDATA) {
+        if (Test-Path (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\ffmpeg.exe')) { return $true }
+        $wgPkgs = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+        if (Test-Path $wgPkgs) {
+            $match = Get-ChildItem -Path $wgPkgs -Directory -Filter '*FFmpeg*' -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-ChildItem -Path $_.FullName -Recurse -Filter 'ffmpeg.exe' -ErrorAction SilentlyContinue } |
+                Select-Object -First 1
+            if ($match) { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-CloudflaredPresent {
+    if (Test-Path $CloudflaredExe) { return $true }
+    if (Get-Command cloudflared -ErrorAction SilentlyContinue) { return $true }
+    return $false
 }
 
 function Repair-CopiedVenv {
@@ -85,14 +126,29 @@ if (-not $alive) {
         $venvReady = Repair-CopiedVenv
     }
 
-    if ($venvReady) {
-        $pyExe = if (Test-Path $VenvPythonw) { $VenvPythonw } else { $VenvPython }
-    } elseif (Test-Path $SetupPs1) {
-        # Brand-new PC without a working .venv -> run automatic first-time PC setup wizard
+    $needsAutoSetup = $false
+    if (-not $SkipPreflightSetup -and (Test-Path $SetupPs1)) {
+        if (-not $venvReady) {
+            $needsAutoSetup = $true
+        } elseif (-not (Test-VenvAllDeps -ExePath $VenvPython)) {
+            $needsAutoSetup = $true
+        } elseif (-not (Test-FfmpegPresent)) {
+            $needsAutoSetup = $true
+        } elseif (-not (Test-CloudflaredPresent)) {
+            $needsAutoSetup = $true
+        }
+    }
+
+    if ($needsAutoSetup) {
+        # Auto-install only what is missing (Python 3.12, .venv, PyTorch, requirements, FFmpeg, cloudflared)
         Start-Process -FilePath 'powershell.exe' `
             -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$SetupPs1`"") `
             -WorkingDirectory $WorkerDir
         exit 0
+    }
+
+    if ($venvReady) {
+        $pyExe = if (Test-Path $VenvPythonw) { $VenvPythonw } else { $VenvPython }
     } else {
         $sysPyw = Get-Command pythonw -ErrorAction SilentlyContinue
         $sysPy = Get-Command python -ErrorAction SilentlyContinue
