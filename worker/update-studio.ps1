@@ -197,7 +197,7 @@ if (Test-Path $VenvPython) {
         Write-Host '  All Python dependencies are up to date.' -ForegroundColor Green
     }
 
-    # Auto-heal CPU-only PyTorch on NVIDIA GPUs (e.g., if an RVC package overwrote CUDA torch from PyPI)
+    # Auto-heal CPU-only PyTorch AND upgrade Modern NVIDIA GPUs (RTX 20/30/40/50) to PyTorch 2.8+ for transformers 5.x
     $gpuName = ''
     try {
         $smi = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
@@ -206,23 +206,54 @@ if (Test-Path $VenvPython) {
         }
     } catch {}
     if ($gpuName) {
+        $isLegacyPascal = ($gpuName -match 'GTX\s*10|P100|P40|P4\b|Titan\s*X')
+        $isBlackwell = ($gpuName -match 'RTX\s*50')
+
         & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "  [FIX] NVIDIA GPU ($gpuName) detected but PyTorch is CPU-only -> restoring CUDA PyTorch (--no-cache-dir)..." -ForegroundColor Cyan
-            if ($gpuName -match 'RTX\s*50') {
-                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-            } else {
-                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+        $cudaOk = ($LASTEXITCODE -eq 0)
+
+        $modernNeedsUpgrade = $false
+        if ($cudaOk -and (-not $isLegacyPascal)) {
+            & $VenvPython -c "import sys, importlib.metadata as m; p=m.version('torch').split('+')[0].split('.')[:2]; v=tuple(int(''.join(c for c in x if c.isdigit()) or '0') for x in p); sys.exit(0 if v >= (2, 6) else 1)" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                $modernNeedsUpgrade = $true
             }
-            $recheck = & $VenvPython -c "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')" 2>$null
-            Write-Host "  PyTorch active device after restore: $recheck" -ForegroundColor Green
+        }
+
+        if ((-not $cudaOk) -or $modernNeedsUpgrade) {
+            if ($isBlackwell) {
+                Write-Host "  [UPGRADE] Installing PyTorch 2.8.0 CUDA 12.8 for $gpuName (--no-cache-dir)..." -ForegroundColor Cyan
+                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.8.0 torchaudio==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
+            } elseif ($isLegacyPascal) {
+                Write-Host "  [FIX] NVIDIA Pascal GPU ($gpuName) detected but PyTorch is CPU-only -> restoring PyTorch 2.5.1 CUDA 12.4 (--no-cache-dir)..." -ForegroundColor Cyan
+                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+            } else {
+                Write-Host "  [UPGRADE] Upgrading Modern GPU ($gpuName) to PyTorch 2.8.0 CUDA 12.6 for max speed & transformers 5.x (--no-cache-dir)..." -ForegroundColor Cyan
+                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.8.0 torchaudio==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126
+                & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "  [WARN] CUDA 12.6 unavailable on current driver -> Falling back to PyTorch 2.5.1 CUDA 12.4..." -ForegroundColor DarkYellow
+                    & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+                }
+            }
+            $recheck = & $VenvPython -c "import torch; print(f'{torch.__version__} on {torch.cuda.get_device_name(0)}' if torch.cuda.is_available() else 'CPU')" 2>$null
+            Write-Host "  PyTorch active device after setup: $recheck" -ForegroundColor Green
         } else {
-            Write-Host "  CUDA PyTorch verified on $gpuName." -ForegroundColor Green
+            $curVer = & $VenvPython -c "import torch; print(torch.__version__)" 2>$null
+            Write-Host "  CUDA PyTorch ($curVer) verified on $gpuName." -ForegroundColor Green
         }
     }
 
-    # Self-heal Applio 2026 (backend/ layout) lightweight deps & prerequisites (rmvpe.pt / contentvec) if missing
+    # Self-heal Applio RVC packages: pin transformers 4.57.6 ONLY when PyTorch < 2.6 (Legacy Pascal / fallback);
+    # Modern RTX GPUs running PyTorch 2.8+ keep full transformers 5.x!
     $applioDir = Join-Path $WorkerDir 'applio'
+    if (Test-Path (Join-Path $applioDir 'core.py')) {
+        & $VenvPython -c "import sys, importlib.metadata as m; v=lambda n: tuple(int(''.join(c for c in p if c.isdigit()) or '0') for p in m.version(n).split('+')[0].split('.')[:2]); sys.exit(1 if (v('torch') < (2, 6) and v('transformers') >= (5, 0)) else 0)" 2>$null
+        if ($LASTEXITCODE -eq 1) {
+            Write-Host '  [FIX] Downgrading transformers 5.x -> 4.57.6 for PyTorch 2.5.1 CUDA compatibility (--no-cache-dir)...' -ForegroundColor Cyan
+            & $VenvPython -m pip install --no-cache-dir transformers==4.57.6 --quiet
+        }
+    }
     if (Test-Path (Join-Path $applioDir 'backend\infer\infer.py')) {
         & $VenvPython -c "import importlib.util, sys; mods=('click','soxr','stftpitchshift','psutil'); sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in mods) else 1)" 2>$null
         if ($LASTEXITCODE -ne 0) {

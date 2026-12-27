@@ -865,7 +865,7 @@ export default function HostStagePage() {
         const okData = (await res.json().catch(() => ({}))) as { note?: string };
         showToast(
           okData.note ||
-            'ส่งเข้าการ์ดจอ GTX 1060 แยก 4 แทร็กแล้ว (~30–50 วิ เสร็จแล้วจะสลับให้อัตโนมัติ)'
+            'ส่งแยก 4 แทร็กแล้ว (~30–50 วิ เสร็จแล้วจะสลับให้อัตโนมัติ)'
         );
         await fetchHostQueue();
       } catch {

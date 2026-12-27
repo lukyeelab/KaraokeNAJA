@@ -1995,12 +1995,12 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
     if voice_jobs_state["training_voice_id"]:
         raise HTTPException(
             status_code=409,
-            detail="กำลังเทรนโมเดลเสียงอยู่บน GTX 1060 กรุณารอให้เสร็จก่อนครับ",
+            detail="กำลังเทรนโมเดลเสียงอยู่ กรุณารอให้เสร็จก่อนครับ",
         )
     if voice_jobs_state["converting_song_id"]:
         raise HTTPException(
             status_code=409,
-            detail="กำลังแปลงเสียงอีกเวอร์ชันอยู่บน GTX 1060 กรุณารอให้เสร็จก่อนครับ",
+            detail="กำลังสร้างเสียงโคลนอีกเวอร์ชันอยู่ กรุณารอให้เสร็จก่อนครับ",
         )
 
     voice_meta = read_voice_meta(config, vid)

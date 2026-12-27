@@ -183,6 +183,8 @@ if ($hasTorch) {
     $hasCudaTorch = ($LASTEXITCODE -eq 0)
 }
 
+$isLegacyPascal = ($gpuName -match 'GTX\s*10|P100|P40|P4\b|Titan\s*X')
+$isBlackwell = ($gpuName -match 'RTX\s*50')
 $needTorchInstall = (-not $hasTorch) -or ($gpuName -and (-not $hasCudaTorch))
 if (-not $needTorchInstall) {
     if ($gpuName) {
@@ -190,12 +192,20 @@ if (-not $needTorchInstall) {
     } else {
         Write-Host '  PyTorch CPU is already installed.' -ForegroundColor Green
     }
-} elseif ($gpuName -match 'RTX\s*50') {
-    Write-Host "  Detected Blackwell GPU ($gpuName) -> Installing PyTorch CUDA 12.8..." -ForegroundColor Cyan
-    & $VenvPython -m pip install --no-cache-dir --upgrade torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+} elseif ($isBlackwell) {
+    Write-Host "  Detected Blackwell GPU ($gpuName) -> Installing PyTorch 2.8.0 CUDA 12.8..." -ForegroundColor Cyan
+    & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.8.0 torchaudio==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
+} elseif ($isLegacyPascal) {
+    Write-Host "  Detected Pascal GPU ($gpuName) -> Installing PyTorch 2.5.1 CUDA 12.4..." -ForegroundColor Cyan
+    & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
 } elseif ($gpuName) {
-    Write-Host "  Detected NVIDIA GPU ($gpuName) -> Installing PyTorch 2.5.1 CUDA 12.4..." -ForegroundColor Cyan
-    & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+    Write-Host "  Detected Modern NVIDIA GPU ($gpuName) -> Installing PyTorch 2.8.0 CUDA 12.6..." -ForegroundColor Cyan
+    & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.8.0 torchaudio==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126
+    & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  [WARN] CUDA 12.6 unavailable on current driver -> Falling back to PyTorch 2.5.1 CUDA 12.4..." -ForegroundColor DarkYellow
+        & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+    }
 } else {
     Write-Host '  No NVIDIA GPU detected -> Installing CPU PyTorch...' -ForegroundColor DarkYellow
     & $VenvPython -m pip install --no-cache-dir torch torchaudio

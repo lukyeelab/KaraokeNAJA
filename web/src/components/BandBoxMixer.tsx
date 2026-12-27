@@ -332,7 +332,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
           <div className="flex items-center gap-2.5 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />
             <span>
-              กำลังแยกเสียง 4 แทร็กด้วยการ์ดจอ GTX 1060 (~30–50 วินาที)... เสร็จแล้วจะสลับมาปรับเสียงได้ทันที!
+              กำลังแยกเสียง 4 แทร็ก (~30–50 วินาที)... เสร็จแล้วจะสลับมาปรับเสียงได้ทันที!
             </span>
           </div>
         ) : hasActiveSong ? (
@@ -376,7 +376,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                 <Zap className="h-3.5 w-3.5" />
                 {workerOnline === false
                   ? 'ฝากคิวไว้แยกเมื่อเปิดคอม'
-                  : 'แยก 4 แทร็กด้วย GTX 1060 ตอนนี้'}
+                  : 'แยก 4 แทร็กตอนนี้'}
               </button>
             )}
           </div>
@@ -737,7 +737,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
             <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-amber-400/30 bg-amber-500/12 px-3 py-2 text-xs font-semibold text-amber-200">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-300" />
               <span>
-                กำลังสร้างเสียงโคลน {convertingVoiceLabel} บน GTX 1060 — เสร็จแล้วจะโหลดเข้าแทร็ก 5 ให้อัตโนมัติครับ
+                กำลังสร้างเสียงโคลน {convertingVoiceLabel} — เสร็จแล้วจะโหลดเข้าแทร็ก 5 ให้อัตโนมัติครับ
               </span>
             </div>
           ) : (

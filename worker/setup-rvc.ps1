@@ -104,25 +104,36 @@ try {
         $gpuName = ($smi | Select-Object -First 1).ToString().Trim()
     }
 } catch {}
+$isLegacyPascal = ($gpuName -match 'GTX\s*10|P100|P40|P4\b|Titan\s*X')
+$isBlackwell = ($gpuName -match 'RTX\s*50')
 
 # Pin existing CUDA PyTorch/torchaudio via constraints so torchvision/audio-separator NEVER overwrite CUDA torch with CPU PyPI torch!
 $torchPinFile = Join-Path $LocalTmpDir 'torch-constraints.txt'
 $pinLines = New-Object System.Collections.Generic.List[string]
 $extraIndexUrl = ''
+$curTorch = ''
 try {
-    $curTorch = (& $VenvPython -c "import importlib.metadata as m; print(m.version('torch'))" 2>$null | Select-Object -First 1)
+    $rawTorch = (& $VenvPython -c "import importlib.metadata as m; print(m.version('torch'))" 2>$null | Select-Object -First 1)
     $curAudio = (& $VenvPython -c "import importlib.metadata as m; print(m.version('torchaudio'))" 2>$null | Select-Object -First 1)
-    if ($curTorch) {
-        $curTorch = $curTorch.ToString().Trim()
+    if ($rawTorch) {
+        $curTorch = $rawTorch.ToString().Trim()
         if ($curTorch) {
             $pinLines.Add("torch==$curTorch")
-            if ($curTorch -like '2.5.1+cu124*') {
+            if ($curTorch -like '2.8.0+cu128*') {
+                $pinLines.Add('torchvision==0.23.0+cu128')
+                $extraIndexUrl = 'https://download.pytorch.org/whl/cu128'
+            } elseif ($curTorch -like '2.8.0+cu126*') {
+                $pinLines.Add('torchvision==0.23.0+cu126')
+                $extraIndexUrl = 'https://download.pytorch.org/whl/cu126'
+            } elseif ($curTorch -like '2.5.1+cu124*') {
                 $pinLines.Add('torchvision==0.20.1+cu124')
-                $extraIndexUrl = 'https://download.pytorch.org/whl/cu124'
-            } elseif ($curTorch -like '*+cu124*') {
                 $extraIndexUrl = 'https://download.pytorch.org/whl/cu124'
             } elseif ($curTorch -like '*+cu128*') {
                 $extraIndexUrl = 'https://download.pytorch.org/whl/cu128'
+            } elseif ($curTorch -like '*+cu126*') {
+                $extraIndexUrl = 'https://download.pytorch.org/whl/cu126'
+            } elseif ($curTorch -like '*+cu124*') {
+                $extraIndexUrl = 'https://download.pytorch.org/whl/cu124'
             }
         }
     }
@@ -133,11 +144,18 @@ try {
 } catch {}
 
 if (-not $extraIndexUrl -and $gpuName) {
-    if ($gpuName -match 'RTX\s*50') {
+    if ($isBlackwell) {
         $extraIndexUrl = 'https://download.pytorch.org/whl/cu128'
-    } else {
+    } elseif ($isLegacyPascal) {
         $extraIndexUrl = 'https://download.pytorch.org/whl/cu124'
+    } else {
+        $extraIndexUrl = 'https://download.pytorch.org/whl/cu126'
     }
+}
+
+$transformersSpec = 'transformers'
+if ($isLegacyPascal -or ($curTorch -like '2.5.*') -or ($curTorch -like '2.4.*')) {
+    $transformersSpec = 'transformers>=4.48.0,<5.0.0'
 }
 
 $rvcPackages = @(
@@ -147,7 +165,7 @@ $rvcPackages = @(
     'psutil',
     'faiss-cpu',
     'librosa',
-    'transformers',
+    $transformersSpec,
     'einops',
     'onnxruntime',
     'praat-parselmouth',
@@ -191,10 +209,16 @@ if ($gpuName) {
     & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  [FIX] Restoring CUDA PyTorch for $gpuName (--no-cache-dir)..." -ForegroundColor Cyan
-        if ($gpuName -match 'RTX\s*50') {
-            & $VenvPython -m pip install --no-cache-dir --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-        } else {
+        if ($isBlackwell) {
+            & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.8.0 torchaudio==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
+        } elseif ($isLegacyPascal) {
             & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+        } else {
+            & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.8.0 torchaudio==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126
+            & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+            }
         }
     } else {
         Write-Host "  CUDA PyTorch preserved cleanly on $gpuName." -ForegroundColor Green

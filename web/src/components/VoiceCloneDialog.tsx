@@ -485,7 +485,7 @@ export function VoiceCloneDialog({
 
       await postVoiceFormData('train', fd);
       clearTrainClips();
-      onToast('ส่งไฟล์เข้าคิวเทรน RVC v2 บนการ์ดจอ GTX 1060 แล้ว! ดูความคืบหน้าสดได้ด้านล่าง');
+      onToast('ส่งไฟล์เข้าคิวเทรนเสียงแล้ว! ดูความคืบหน้าสดได้ด้านล่าง');
       setTab('library');
       await fetchVoices();
     } catch (err) {
@@ -510,7 +510,7 @@ export function VoiceCloneDialog({
       if (!res.ok || !data.ok) {
         throw new Error(data.detail || data.error || 'สั่งเทรนต่อไม่สำเร็จ');
       }
-      onToast('กำลังเทรนเสียงต่อจากไฟล์เดิมบน GTX 1060 แล้วครับ! ไม่ต้องอัดเสียงใหม่');
+      onToast('กำลังเทรนเสียงต่อจากไฟล์เดิมแล้วครับ! ไม่ต้องอัดเสียงใหม่');
       await fetchVoices();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'สั่งเทรนต่อไม่สำเร็จ');
@@ -627,13 +627,13 @@ export function VoiceCloneDialog({
                 ...prev.active,
                 converting_song_id: playingSong.id,
                 converting_voice_id: selectedVoiceId,
-                converting_stage: `กำลังส่งงาน${vLabel}เข้าการ์ดจอ GTX 1060...`,
+                converting_stage: `กำลังสร้างเสียงโคลน${vLabel}...`,
                 last_error: null,
               },
             }
           : prev
       );
-      onToast(`กำลังแปลงเสียงร้องทั้งเพลง${vLabel} ด้วย GTX 1060 (~40–75 วินาที)...`);
+      onToast(`กำลังสร้างเสียงโคลน${vLabel}...`);
       await fetchVoices();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'แปลงเสียงไม่สำเร็จ');
@@ -746,9 +746,9 @@ export function VoiceCloneDialog({
           ? `เครื่อง ${connectedNodeLabel} ออนไลน์และแยกแทร็กได้ แต่ยังไม่ได้ติดตั้ง RVC/Applio — กรุณาเปิดเครื่องที่มี RVC/Applio ออนไลน์ไว้ด้วยครับ`
           : 'AI Worker (RVC v2) บนคอมที่บ้านปิดอยู่ — เปิดแอป BandBox AI Studio บนคอมก่อนครับ'
         : isTrainingAnyVoice
-          ? `กำลังเทรนโมเดลเสียงอยู่บน ${connectedNodeLabel} กรุณารอให้เทรนเสร็จก่อนครับ`
+          ? 'กำลังเทรนโมเดลเสียงอยู่ กรุณารอให้เสร็จก่อนครับ'
           : isConvertingOtherSong
-            ? `กำลังแปลงเสียงเพลงอื่นอยู่บน ${connectedNodeLabel} กรุณารอให้เสร็จก่อนครับ`
+            ? 'กำลังสร้างเสียงโคลนเพลงอื่นอยู่ กรุณารอให้เสร็จก่อนครับ'
             : !hasStemsReady
               ? `เพลงนี้ยังแยก 4 แทร็กไม่เสร็จ (สถานะ: ${playingSong.status}) — กดปุ่มแยก 4 แทร็กก่อนแล้วค่อยแปลงเสียงครับ`
               : null;
@@ -875,7 +875,7 @@ export function VoiceCloneDialog({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-xs font-bold text-amber-200">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      {statusData?.active?.converting_stage || 'กำลังแปลงเสียงทั้งเพลงด้วย GTX 1060...'}
+                      {statusData?.active?.converting_stage || 'กำลังสร้างเสียงโคลน...'}
                     </span>
                     <button
                       type="button"
@@ -890,7 +890,7 @@ export function VoiceCloneDialog({
 
               {(isConvertingThisSong || isConvertingOtherSong) && (
                 <p className="rounded-xl border border-fuchsia-400/25 bg-fuchsia-500/10 px-3 py-2 text-xs text-fuchsia-200">
-                  ทำงานพื้นหลังบนการ์ดจอ GTX 1060 อัตโนมัติ — คุณสามารถกดปิดหน้าต่างนี้ไปร้องหรือเปลี่ยนเพลงอื่นต่อได้เลย พอเสร็จแล้วเวอร์ชันเสียงใหม่จะขึ้นในแถบ AI VOCALS ให้ทันทีครับ
+                  ระบบกำลังสร้างเสียงอยู่เบื้องหลัง — คุณสามารถปิดหน้าต่างนี้ไปร้องหรือเปลี่ยนเพลงอื่นต่อได้เลย พอเสร็จแล้วเวอร์ชันเสียงใหม่จะขึ้นในแถบ AI VOCALS ให้ทันทีครับ
                 </p>
               )}
 
@@ -1426,7 +1426,7 @@ export function VoiceCloneDialog({
             <div className="rounded-xl border border-cyan-400/30 bg-cyan-500/10 p-3.5 text-xs text-cyan-100">
               <strong>เคล็ดลับเพื่อให้เสียงร้องเนียนเหมือนจริง:</strong> อัดเสียงพูดและร้องเพลงของคุณในห้องเงียบ{' '}
               <strong>ไม่มีเสียงดนตรีแทรก</strong> รวมความยาวประมาณ <strong>5–15 นาที</strong> (ส่งได้หลายไฟล์พร้อมกัน)
-              เทรนครั้งเดียวบน <strong>GTX 1060 6GB</strong> เก็บไว้ใช้ร้องแทนนักร้องได้ทุกเพลงตลอดชีพ!
+              เทรนครั้งเดียวเก็บไว้ใช้ร้องแทนนักร้องได้ทุกเพลงตลอดชีพ!
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1663,7 +1663,7 @@ export function VoiceCloneDialog({
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#ff5a1f] to-fuchsia-500 px-4 py-3 text-sm font-bold text-white shadow-lg transition hover:brightness-110 disabled:opacity-40"
             >
               {submittingTrain ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              เริ่มเทรนโมเดลเสียงของฉันด้วย GTX 1060
+              เริ่มเทรนโมเดลเสียงของฉัน
             </button>
           </form>
         )}
