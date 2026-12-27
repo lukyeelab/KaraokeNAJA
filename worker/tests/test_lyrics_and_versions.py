@@ -1245,6 +1245,72 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
         self.assertFalse(is_rl_ok)
         self.assertIsNone(msg_ok)
 
+    def test_uninstall_rvc_engine_removes_readonly_applio_and_local_voices_safely(self) -> None:
+        import collections
+        import os
+        import stat
+        import threading
+        from unittest import mock
+
+        import studio_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_worker = Path(tmp) / "worker"
+            fake_cache = fake_worker / ".cache"
+            applio_pack = fake_worker / "applio" / ".git" / "objects" / "pack"
+            applio_pack.mkdir(parents=True, exist_ok=True)
+            pack_file = applio_pack / "pack-test.pack"
+            pack_file.write_bytes(b"p" * 4096)
+            os.chmod(pack_file, stat.S_IREAD)  # Simulate Windows read-only git pack file!
+
+            voice_file = fake_cache / "voices" / "lukyee" / "model.pth"
+            voice_file.parent.mkdir(parents=True, exist_ok=True)
+            voice_file.write_bytes(b"v" * 8192)
+
+            # Untouched sibling files that MUST survive uninstall
+            torch_ckpt = fake_cache / "torch" / "demucs.th"
+            torch_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            torch_ckpt.write_bytes(b"t" * 2048)
+            env_file = fake_worker / ".env"
+            env_file.write_text("WORKER_ID=test\n", encoding="utf-8")
+
+            sup = studio_app.StudioSupervisor.__new__(studio_app.StudioSupervisor)
+            sup.lock = threading.RLock()
+            sup.desired_running = False
+            sup.status = "offline"
+            sup.last_error = None
+            sup.node_cfg = {"workerId": "test-pc", "role": "helper"}
+            sup.env_cfg = {}
+            sup.health_cache = {}
+            sup.voices_cache = {}
+            sup.gpu_stats = {}
+            sup.queue_counts = {"pending": 0, "ready": 0}
+            sup.cluster_workers = []
+            sup.tunnel_status = "offline"
+            sup.tunnel_mode = "quick"
+            sup.tunnel_url = None
+            sup.supabase_synced = False
+            sup.last_presence_at = None
+            sup.drive_configured = True
+            sup.vercel_url = "https://example.com"
+            sup.activity = collections.deque(maxlen=20)
+            sup.logs = collections.deque(maxlen=50)
+
+            with mock.patch.object(studio_app, "WORKER_DIR", fake_worker), mock.patch.object(
+                studio_app, "CACHE_DIR", fake_cache
+            ):
+                res = sup.uninstall_rvc_engine()
+
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["stillExists"])
+            self.assertGreaterEqual(res["freedBytes"], 12288)
+            self.assertFalse((fake_worker / "applio").exists())
+            self.assertTrue((fake_cache / "voices").exists())
+            self.assertEqual(list((fake_cache / "voices").iterdir()), [])
+            # Base Demucs cache & .env MUST remain untouched!
+            self.assertTrue(torch_ckpt.exists())
+            self.assertTrue(env_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,8 +16,10 @@ import collections
 import json
 import os
 import re
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -240,6 +242,47 @@ def _query_nvidia_smi() -> dict[str, Any]:
     return query_nvidia_gpu_live()
 
 
+def _rmtree_force(target: Path) -> int:
+    """Recursively deletes a file or directory (handling Windows read-only `.git` pack files) and returns bytes freed."""
+    if not target.exists():
+        return 0
+    total_bytes = 0
+    try:
+        if target.is_file() or target.is_symlink():
+            total_bytes = target.stat().st_size
+            try:
+                os.chmod(target, stat.S_IWRITE)
+            except OSError:
+                pass
+            target.unlink(missing_ok=True)
+            return total_bytes
+        for f in target.rglob("*"):
+            if f.is_file():
+                try:
+                    total_bytes += f.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+    def _handle_ro(func: Any, p: str, _exc_info: Any) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(target, onexc=_handle_ro)
+        else:
+            shutil.rmtree(target, onerror=_handle_ro)
+    except OSError:
+        shutil.rmtree(target, ignore_errors=True)
+
+    return total_bytes
+
+
 def _classify_tunnel_error(line: str) -> tuple[str | None, bool]:
     """Extracts a concise Thai diagnosis from a cloudflared log line + whether it's a 429 rate-limit."""
     low = str(line or "").lower()
@@ -247,7 +290,7 @@ def _classify_tunnel_error(line: str) -> tuple[str | None, bool]:
         return None, False
     if "429" in low or "too many requests" in low or "rate limit" in low:
         return (
-            "Cloudflare จำกัดคำขอชั่วคราว (429) — จะรอ 45 วิแล้วเชื่อมใหม่อัตโนมัติ",
+            "Cloudflare จำกัดคำขอชั่วคราว (429) — จะพักรอแล้วเชื่อมใหม่อัตโนมัติ (รีสตาร์ท Router เพื่อหลุดทันทีได้)",
             True,
         )
     if ("quic" in low or "udp" in low) and any(
@@ -1130,6 +1173,65 @@ class StudioSupervisor:
             return {"ok": True, "started": True, "state": self.get_state()}
         return {"ok": False, "error": "Auto RVC installer is supported on Windows only"}
 
+    def uninstall_rvc_engine(self) -> dict[str, Any]:
+        """Safely removes local `worker/applio` and `worker/.cache/voices` without touching Google Drive backups or 4-stem separation."""
+        with self.lock:
+            was_running = bool(self.desired_running)
+
+        if was_running:
+            self.stop_services("กำลังหยุด AI ชั่วคราวเพื่อถอนติดตั้ง RVC/Applio...")
+            time.sleep(0.5)
+
+        freed_bytes = 0
+        applio_dir = WORKER_DIR / "applio"
+        if applio_dir.exists():
+            freed_bytes += _rmtree_force(applio_dir)
+
+        voices_dir = CACHE_DIR / "voices"
+        if voices_dir.exists():
+            try:
+                for child in list(voices_dir.iterdir()):
+                    freed_bytes += _rmtree_force(child)
+            except OSError:
+                pass
+            voices_dir.mkdir(parents=True, exist_ok=True)
+
+        site_packages = WORKER_DIR / ".venv" / "Lib" / "site-packages"
+        if site_packages.exists():
+            try:
+                for tmp_dir in site_packages.iterdir():
+                    if tmp_dir.is_dir() and tmp_dir.name.startswith("~"):
+                        freed_bytes += _rmtree_force(tmp_dir)
+            except OSError:
+                pass
+
+        freed_mb = round(freed_bytes / (1024 * 1024), 1)
+        freed_gb = round(freed_bytes / (1024**3), 2)
+        still_exists = applio_dir.exists()
+        if still_exists:
+            msg = f"ลบไฟล์บางส่วนใน worker/applio ไม่หมด (อาจมีหน้าต่างอื่นเปิดค้างอยู่) — คืนพื้นที่แล้ว {freed_mb:.1f} MB"
+            self._add_activity(msg, "warn")
+        elif freed_bytes > 0:
+            size_label = f"{freed_gb:.2f} GB" if freed_mb >= 1024 else f"{freed_mb:.1f} MB"
+            msg = f"ถอนติดตั้ง RVC/Applio เรียบร้อย คืนพื้นที่ {size_label} (โมเดลบน Google Drive ยังอยู่ครบ)"
+            self._add_activity(msg, "success")
+        else:
+            msg = "เครื่องนี้ไม่ได้ติดตั้ง RVC/Applio ไว้อยู่แล้ว"
+            self._add_activity(msg, "info")
+
+        if was_running:
+            self.start_services()
+
+        return {
+            "ok": not still_exists,
+            "freedBytes": freed_bytes,
+            "freedMb": freed_mb,
+            "freedGb": freed_gb,
+            "stillExists": still_exists,
+            "message": msg,
+            "state": self.get_state(),
+        }
+
     def pull_voices_from_drive(self) -> dict[str, Any]:
         headers = {}
         tok = self.env_cfg.get("WORKER_AUTH_TOKEN", "")
@@ -1279,7 +1381,7 @@ class StudioSupervisor:
                             if not self.tunnel_retry_scheduled:
                                 self.tunnel_fail_count += 1
                                 delay = (
-                                    45.0
+                                    [90.0, 180.0, 300.0, 600.0][min(self.tunnel_fail_count - 1, 3)]
                                     if self.tunnel_rate_limited
                                     else [8.0, 20.0, 40.0, 60.0][min(self.tunnel_fail_count - 1, 3)]
                                 )
@@ -1350,6 +1452,7 @@ class StudioSupervisor:
                     "workerId": self.node_cfg.get("workerId"),
                     "role": self.node_cfg.get("role", "primary"),
                     "roleLocked": bool(self.node_cfg.get("roleLocked")),
+                    "rvcInstalled": bool((WORKER_DIR / "applio").exists()),
                     "rvcReady": bool((v.get("rvc") or {}).get("ready")) if isinstance(v, dict) else False,
                     "vramProfile": h.get("vram_profile") or self.node_cfg.get("vramProfile") or self.env_cfg.get("VRAM_PROFILE") or "auto",
                     "whisperModel": self.node_cfg.get("whisperModel") or self.env_cfg.get("WHISPER_MODEL"),
@@ -1477,6 +1580,10 @@ def _make_handler(supervisor: StudioSupervisor, server_ref: list[ThreadingHTTPSe
             if self.path == "/api/install-rvc":
                 res = supervisor.install_rvc_engine()
                 self._send_json(res, code=200 if res.get("ok") else 400)
+                return
+            if self.path == "/api/uninstall-rvc":
+                res = supervisor.uninstall_rvc_engine()
+                self._send_json(res, code=200 if res.get("ok") else 500)
                 return
             if self.path == "/api/pull-voices":
                 res = supervisor.pull_voices_from_drive()

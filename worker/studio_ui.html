@@ -442,6 +442,9 @@
           <button id="btnInstallRvc" class="btn-xs" type="button" onclick="installRvcEngine()" style="display:none;border-color:rgba(217,70,239,0.45);background:rgba(217,70,239,0.16);color:#f0abfc" title="ติดตั้ง Applio RVC v2 อัตโนมัติเพื่อให้เครื่องนี้โคลนเสียงได้">
             ✨ ติดตั้งโคลนเสียง RVC
           </button>
+          <button id="btnUninstallRvc" class="btn-xs" type="button" onclick="uninstallRvcEngine()" style="display:none;border-color:rgba(244,63,94,0.4);background:rgba(244,63,94,0.12);color:#fda4af" title="ลบโฟลเดอร์ Applio RVC และโมเดลเสียงในเครื่องนี้เพื่อคืนพื้นที่ (ไม่ลบไฟล์บน Google Drive และยังแยก 4 แทร็กได้ปกติ)">
+            🗑 ถอนติดตั้ง RVC
+          </button>
         </div>
       </div>
       <div id="autoSpecLine" style="font-size:12.5px;color:#94a3b8;line-height:1.45">
@@ -684,6 +687,25 @@
       }
     }
 
+    async function uninstallRvcEngine() {
+      if (actionBusy) return;
+      if (!confirm('ถอนติดตั้งระบบโคลนเสียง RVC/Applio ออกจากเครื่องนี้ใช่ไหมครับ?\n\n• ลบเฉพาะ worker\\applio และสำเนาโมเดลเสียงในเครื่องนี้เพื่อคืนพื้นที่ (~2–7 GB)\n• ไม่ลบโมเดลเสียงที่สำรองไว้บน Google Drive 5TB (กลับมาติดตั้งใหม่ได้ตลอด)\n• ระบบแยกเสียง 4 แทร็ก FLAC ยังทำงานต่อได้ปกติ 100%')) return;
+      actionBusy = true;
+      updateButtons();
+      showToast('กำลังหยุด AI ชั่วคราวและถอนติดตั้ง RVC/Applio...');
+      try {
+        const res = await fetch('/api/uninstall-rvc', { method: 'POST' });
+        const data = await res.json();
+        if (data.state) render(data.state);
+        showToast(data.message || (data.ok ? 'ถอนติดตั้ง RVC เรียบร้อยแล้ว ✓' : 'ถอนติดตั้ง RVC ไม่สมบูรณ์'));
+      } catch {
+        showToast('ถอนติดตั้ง RVC ไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
     async function autoConfigureMachine() {
       if (actionBusy) return;
       actionBusy = true;
@@ -790,6 +812,7 @@
       const btnPurgeCache = document.getElementById('btnPurgeCache');
       const btnReconnectTunnel = document.getElementById('btnReconnectTunnel');
       const btnInstallRvc = document.getElementById('btnInstallRvc');
+      const btnUninstallRvc = document.getElementById('btnUninstallRvc');
       const btnUpdateApp = document.getElementById('btnUpdateApp');
       btnToggle.disabled = actionBusy;
       btnRestart.disabled = actionBusy;
@@ -799,6 +822,7 @@
       if (btnPurgeCache) btnPurgeCache.disabled = actionBusy || (latestState && latestState.status === 'offline');
       if (btnReconnectTunnel) btnReconnectTunnel.disabled = actionBusy || (latestState && latestState.status === 'offline');
       if (btnInstallRvc) btnInstallRvc.disabled = actionBusy;
+      if (btnUninstallRvc) btnUninstallRvc.disabled = actionBusy;
       if (btnUpdateApp) btnUpdateApp.disabled = actionBusy;
       if (!latestState) return;
 
@@ -854,9 +878,13 @@
       document.getElementById('btnRolePrimary').disabled = actionBusy;
       document.getElementById('btnRoleHelper').disabled = actionBusy;
       const btnInstallRvc = document.getElementById('btnInstallRvc');
+      const btnUninstallRvc = document.getElementById('btnUninstallRvc');
+      const rvcInstalled = typeof node.rvcInstalled === 'boolean' ? node.rvcInstalled : Boolean(node.rvcReady);
       if (btnInstallRvc) {
-        const showInstall = (s.status === 'online' || s.status === 'busy') && node.rvcReady === false;
-        btnInstallRvc.style.display = showInstall ? 'inline-flex' : 'none';
+        btnInstallRvc.style.display = !rvcInstalled ? 'inline-flex' : 'none';
+      }
+      if (btnUninstallRvc) {
+        btnUninstallRvc.style.display = rvcInstalled ? 'inline-flex' : 'none';
       }
 
       const sp = s.machineSpecs || {};

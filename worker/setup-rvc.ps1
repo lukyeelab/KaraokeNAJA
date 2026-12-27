@@ -25,6 +25,13 @@ Write-Host 'Installs Applio RVC engine + packages so this PC can train/clone voi
 Write-Host 'and automatically pull your voice models from Google Drive 5TB.' -ForegroundColor Gray
 Write-Host ''
 
+# Pause running AI Worker cleanly so .venv torch/numpy DLLs are not locked during pip install
+try {
+    $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8788/api/stop' -Method Post -UseBasicParsing -TimeoutSec 5
+    Write-Host '[0/4] Paused running AI Worker cleanly so .venv files are unlocked...' -ForegroundColor DarkGray
+    Start-Sleep -Milliseconds 1200
+} catch {}
+
 if (-not (Test-Path $VenvPython)) {
     Write-Host '[0/4] Base .venv not found -> running setup-pc.ps1 first...' -ForegroundColor Yellow
     if (Test-Path $SetupPcPs1) {
@@ -81,6 +88,58 @@ if (Test-Path (Join-Path $ApplioDir 'core.py')) {
 
 # [2/4] Install RVC Python dependencies into worker\.venv
 Write-Host '[2/4] Installing RVC Python packages (faiss-cpu, librosa, transformers, etc.)...' -ForegroundColor Yellow
+
+# Clean up any leftover locked temp dirs (~orch, ~ympy, etc.) from previous interrupted pip runs
+$sitePackages = Join-Path $WorkerDir '.venv\Lib\site-packages'
+if (Test-Path $sitePackages) {
+    Get-ChildItem -Path $sitePackages -Directory -Filter '~*' -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue
+    }
+}
+
+$gpuName = ''
+try {
+    $smi = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
+    if ($LASTEXITCODE -eq 0 -and $smi) {
+        $gpuName = ($smi | Select-Object -First 1).ToString().Trim()
+    }
+} catch {}
+
+# Pin existing CUDA PyTorch/torchaudio via constraints so torchvision/audio-separator NEVER overwrite CUDA torch with CPU PyPI torch!
+$torchPinFile = Join-Path $LocalTmpDir 'torch-constraints.txt'
+$pinLines = New-Object System.Collections.Generic.List[string]
+$extraIndexUrl = ''
+try {
+    $curTorch = (& $VenvPython -c "import importlib.metadata as m; print(m.version('torch'))" 2>$null | Select-Object -First 1)
+    $curAudio = (& $VenvPython -c "import importlib.metadata as m; print(m.version('torchaudio'))" 2>$null | Select-Object -First 1)
+    if ($curTorch) {
+        $curTorch = $curTorch.ToString().Trim()
+        if ($curTorch) {
+            $pinLines.Add("torch==$curTorch")
+            if ($curTorch -like '2.5.1+cu124*') {
+                $pinLines.Add('torchvision==0.20.1+cu124')
+                $extraIndexUrl = 'https://download.pytorch.org/whl/cu124'
+            } elseif ($curTorch -like '*+cu124*') {
+                $extraIndexUrl = 'https://download.pytorch.org/whl/cu124'
+            } elseif ($curTorch -like '*+cu128*') {
+                $extraIndexUrl = 'https://download.pytorch.org/whl/cu128'
+            }
+        }
+    }
+    if ($curAudio) {
+        $curAudio = $curAudio.ToString().Trim()
+        if ($curAudio) { $pinLines.Add("torchaudio==$curAudio") }
+    }
+} catch {}
+
+if (-not $extraIndexUrl -and $gpuName) {
+    if ($gpuName -match 'RTX\s*50') {
+        $extraIndexUrl = 'https://download.pytorch.org/whl/cu128'
+    } else {
+        $extraIndexUrl = 'https://download.pytorch.org/whl/cu124'
+    }
+}
+
 $rvcPackages = @(
     'faiss-cpu',
     'librosa',
@@ -96,28 +155,45 @@ $rvcPackages = @(
     'audio-separator',
     'av'
 )
-& $VenvPython -m pip install --no-cache-dir @rvcPackages
+
+$pipArgs = New-Object System.Collections.Generic.List[string]
+$pipArgs.Add('-m')
+$pipArgs.Add('pip')
+$pipArgs.Add('install')
+$pipArgs.Add('--no-cache-dir')
+if ($extraIndexUrl) {
+    $pipArgs.Add('--extra-index-url')
+    $pipArgs.Add($extraIndexUrl)
+}
+if ($pinLines.Count -gt 0) {
+    [System.IO.File]::WriteAllLines($torchPinFile, $pinLines, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "  Pinning existing PyTorch ($($pinLines -join ', ')) so CUDA is preserved..." -ForegroundColor Cyan
+    $pipArgs.Add('-c')
+    $pipArgs.Add($torchPinFile)
+}
+foreach ($pkg in $rvcPackages) { $pipArgs.Add($pkg) }
+
+& $VenvPython @pipArgs
+if ($LASTEXITCODE -ne 0 -and $pinLines.Count -gt 0) {
+    Write-Host '  [WARN] Constrained install returned a conflict; retrying without pin and self-healing CUDA torch after...' -ForegroundColor DarkYellow
+    & $VenvPython -m pip install --no-cache-dir @rvcPackages
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host '  [WARN] Some optional packages returned warnings; verifying core RVC imports...' -ForegroundColor DarkYellow
 }
 
-# Protect CUDA PyTorch: some RVC packages (torchcrepe/audio-separator) can pull CPU-only torch from PyPI!
-$gpuName = ''
-try {
-    $smi = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
-    if ($LASTEXITCODE -eq 0 -and $smi) {
-        $gpuName = ($smi | Select-Object -First 1).ToString().Trim()
-    }
-} catch {}
+# Safety net: verify CUDA PyTorch is still intact after installing RVC packages
 if ($gpuName) {
-    $cudaOk = & $VenvPython -c "import torch; print(int(torch.cuda.is_available()))" 2>$null
-    if ($LASTEXITCODE -ne 0 -or (($cudaOk | Select-Object -First 1).ToString().Trim() -ne '1')) {
+    & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
+    if ($LASTEXITCODE -ne 0) {
         Write-Host "  [FIX] Restoring CUDA PyTorch for $gpuName (--no-cache-dir)..." -ForegroundColor Cyan
         if ($gpuName -match 'RTX\s*50') {
             & $VenvPython -m pip install --no-cache-dir --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128
         } else {
-            & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+            & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
         }
+    } else {
+        Write-Host "  CUDA PyTorch preserved cleanly on $gpuName." -ForegroundColor Green
     }
 }
 
@@ -150,13 +226,18 @@ foreach ($pipDir in $pipDirs) {
     }
 }
 
-# [4/4] Restart Studio worker so RVC becomes active & voice models auto-pull from Google Drive
-Write-Host '[4/4] Restarting BandBox AI Worker & pulling voice models from Google Drive...' -ForegroundColor Yellow
+# [4/4] Start Studio worker back up so RVC becomes active & voice models auto-pull from Google Drive
+Write-Host '[4/4] Starting BandBox AI Worker & pulling voice models from Google Drive...' -ForegroundColor Yellow
 try {
-    $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8788/api/restart' -Method Post -UseBasicParsing -TimeoutSec 10
-    Write-Host '  BandBox AI Studio restarted! Voice models from Google Drive will sync automatically.' -ForegroundColor Green
+    $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8788/api/start' -Method Post -UseBasicParsing -TimeoutSec 10
+    Write-Host '  BandBox AI Studio started! Voice models from Google Drive will sync automatically.' -ForegroundColor Green
 } catch {
-    Write-Host '  Done! Open BandBox AI Studio.exe to start using RVC voice cloning.' -ForegroundColor Green
+    try {
+        $null = Invoke-WebRequest -Uri 'http://127.0.0.1:8788/api/restart' -Method Post -UseBasicParsing -TimeoutSec 10
+        Write-Host '  BandBox AI Studio restarted! Voice models from Google Drive will sync automatically.' -ForegroundColor Green
+    } catch {
+        Write-Host '  Done! Open BandBox AI Studio.exe to start using RVC voice cloning.' -ForegroundColor Green
+    }
 }
 
 Write-Host ''
