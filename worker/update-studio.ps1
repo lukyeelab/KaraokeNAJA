@@ -198,24 +198,25 @@ if (Test-Path $VenvPython) {
     }
 }
 
-$freedMb = 0.0
-$pipCacheC = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'pip\cache' } else { $null }
-if ($pipCacheC -and (Test-Path $pipCacheC)) {
-    try {
-        $bytesBefore = (Get-ChildItem -Path $pipCacheC -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-        if ($bytesBefore) { $freedMb = [math]::Round($bytesBefore / 1MB, 1) }
-    } catch {}
+$freedBytes = 0
+$pipDirs = @(
+    (if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'pip' } else { $null }),
+    (if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cache\pip' } else { $null })
+)
+foreach ($pipDir in $pipDirs) {
+    if ($pipDir -and (Test-Path $pipDir)) {
+        try {
+            $bytesBefore = (Get-ChildItem -Path $pipDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+            if ($bytesBefore) { $freedBytes += [long]$bytesBefore }
+        } catch {}
+        Remove-Item -Recurse -Force $pipDir -ErrorAction SilentlyContinue
+    }
 }
-if (Test-Path $VenvPython) {
-    & $VenvPython -m pip cache purge 2>$null | Out-Null
-}
-if ($pipCacheC -and (Test-Path $pipCacheC)) {
-    Remove-Item -Recurse -Force $pipCacheC -ErrorAction SilentlyContinue
-}
+$freedMb = [math]::Round($freedBytes / 1MB, 1)
 if ($freedMb -gt 0) {
     Write-Host "  Cleaned Drive C: pip cache (freed $freedMb MB)." -ForegroundColor Green
 } else {
-    Write-Host '  Drive C: pip cache is clean.' -ForegroundColor Green
+    Write-Host '  Drive C: pip cache is already clean.' -ForegroundColor Green
 }
 
 # [5/5] Relaunch BandBox AI Studio cleanly

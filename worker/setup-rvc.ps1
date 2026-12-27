@@ -120,12 +120,13 @@ try {
     Pop-Location
 }
 
-# Clean any leftover pip cache on Drive C:
-& $VenvPython -m pip cache purge 2>$null | Out-Null
-if ($env:LOCALAPPDATA) {
-    $pipCacheC = Join-Path $env:LOCALAPPDATA 'pip\cache'
-    if (Test-Path $pipCacheC) {
-        Remove-Item -Recurse -Force $pipCacheC -ErrorAction SilentlyContinue
+# Clean any leftover pip cache on Drive C: directly (pip cache purge is disabled when PIP_NO_CACHE_DIR=1)
+foreach ($pipDir in @(
+    (if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'pip' } else { $null }),
+    (if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cache\pip' } else { $null })
+)) {
+    if ($pipDir -and (Test-Path $pipDir)) {
+        Remove-Item -Recurse -Force $pipDir -ErrorAction SilentlyContinue
     }
 }
 
