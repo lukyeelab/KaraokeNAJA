@@ -216,6 +216,7 @@ export interface FullscreenMixerControlProps {
   isDispatchingAi?: boolean;
   voiceCovers: VoiceCoverFile[];
   activeVoiceId: string | null;
+  loadingVoiceId?: string | null;
   isSwappingVoice?: boolean;
   onLevelChange: (ch: MixerChannelName, val: number) => void;
   onToggleMute: (ch: MixerChannelName) => void;
@@ -299,6 +300,7 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
   isDispatchingAi = false,
   voiceCovers,
   activeVoiceId,
+  loadingVoiceId = null,
   isSwappingVoice = false,
   onLevelChange,
   onToggleMute,
@@ -481,18 +483,22 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
                 {voiceCovers.map((cov) => {
                   const covKey = getVoiceCoverKey(cov);
                   const active = activeVoiceId === covKey;
+                  const loadingThis = loadingVoiceId === covKey;
                   return (
                     <button
                       key={covKey}
                       type="button"
-                      disabled={!canMix || isSwappingVoice}
+                      disabled={!canMix || (isSwappingVoice && !loadingThis)}
                       onClick={() => onSelectVoice(active ? null : covKey)}
-                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
-                        active
-                          ? 'bg-fuchsia-500 text-white shadow'
-                          : 'border border-white/12 bg-white/6 text-slate-200 hover:bg-white/14'
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                        loadingThis
+                          ? 'animate-pulse bg-fuchsia-500/40 text-white ring-1 ring-fuchsia-300'
+                          : active
+                            ? 'bg-fuchsia-500 text-white shadow'
+                            : 'border border-white/12 bg-white/6 text-slate-200 hover:bg-white/14'
                       }`}
                     >
+                      {loadingThis && <Loader2 className="h-3 w-3 animate-spin" />}
                       {getVoiceCoverLabel(cov)}
                     </button>
                   );

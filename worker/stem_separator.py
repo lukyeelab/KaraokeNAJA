@@ -21,7 +21,7 @@ FORMAT_SPEC = {
     "flac": {
         "ext": "flac",
         "mime": "audio/flac",
-        "ffmpeg_args": ["-c:a", "flac", "-compression_level", "5"],
+        "ffmpeg_args": ["-c:a", "flac", "-sample_fmt", "s16", "-compression_level", "5"],
     },
     "opus": {
         "ext": "opus",

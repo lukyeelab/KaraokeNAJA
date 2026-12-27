@@ -406,6 +406,14 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
                 self.assertEqual(mock_cls.call_args_list[1].kwargs["device"], "cpu")
                 self.assertEqual(mock_cls.call_args_list[1].kwargs["local_files_only"], True)
 
+    def test_flac_format_spec_enforces_16bit_sample_fmt(self) -> None:
+        from stem_separator import FORMAT_SPEC
+
+        args = FORMAT_SPEC["flac"]["ffmpeg_args"]
+        self.assertIn("-sample_fmt", args)
+        idx = args.index("-sample_fmt")
+        self.assertEqual(args[idx + 1], "s16")
+
 
 if __name__ == "__main__":
     unittest.main()

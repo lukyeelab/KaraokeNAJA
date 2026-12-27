@@ -34,7 +34,7 @@ interface YouTubeMusicSearchBarProps {
   query?: string;
   onQueryChange?: (q: string) => void;
   onOpenFullSearch: (q: string) => void;
-  onQuickAddSong: (payload: SongSubmitPayload) => Promise<void>;
+  onQuickAddSong: (payload: SongSubmitPayload) => Promise<{ startedPlaying?: boolean } | void>;
   defaultAudioFormat: AudioFormat;
   defaultReplaceExisting: boolean;
   requestedBy: string;
@@ -305,9 +305,13 @@ export const YouTubeMusicSearchBar = memo(function YouTubeMusicSearchBar({
       if (alreadyAdding) return;
 
       try {
-        await onQuickAddSong(payload);
+        const res = await onQuickAddSong(payload);
         invalidateLibraryQuickCache();
         setAddedKeys((prev) => ({ ...prev, [key]: true }));
+        if (res?.startedPlaying) {
+          setOpen(false);
+          inputRef.current?.blur();
+        }
         setTimeout(() => {
           setAddedKeys((prev) => {
             const next = { ...prev };

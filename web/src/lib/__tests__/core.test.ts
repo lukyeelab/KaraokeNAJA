@@ -540,3 +540,56 @@ describe('PlaybackClockStore and lyric-line-wrap cache', () => {
     expect(second).toHaveLength(2);
   });
 });
+
+describe('auto-play first song when room is idle', () => {
+  beforeEach(() => {
+    resetDevStateForTests();
+  });
+
+  it('starts the first added song immediately as playing, queues the second, and restarts as playing once room becomes idle again', async () => {
+    await createRoom('AutoStart Room', 'AUTO01');
+
+    // 1. Fresh empty room -> first song starts playing immediately and still gets Lane 1 urgent processing
+    const first = await addSongToQueue('AUTO01', {
+      sourceInput: 'https://youtu.be/aaaaaaaaaaa',
+      title: 'First Song - Artist One',
+      requestedBy: 'Host',
+    });
+    expect(first.queueItem.status).toBe('playing');
+    expect(first.enqueuedLane).toBe(1);
+
+    let q = await getRoomQueue('AUTO01', 'host');
+    expect(q.playing?.id).toBe(first.queueItem.id);
+    expect(q.queued).toHaveLength(0);
+
+    // 2. Second song while first is playing -> goes to queued[0], does not interrupt playing
+    const second = await addSongToQueue('AUTO01', {
+      sourceInput: 'https://youtu.be/bbbbbbbbbbb',
+      title: 'Second Song - Artist Two',
+      requestedBy: 'ต้น',
+    });
+    expect(second.queueItem.status).toBe('queued');
+
+    q = await getRoomQueue('AUTO01', 'host');
+    expect(q.playing?.id).toBe(first.queueItem.id);
+    expect(q.queued).toHaveLength(1);
+    expect(q.queued[0].id).toBe(second.queueItem.id);
+
+    // 3. Skip both songs until room is completely idle -> next song starts playing immediately again
+    await mutateQueueItem('AUTO01', 'skip');
+    await mutateQueueItem('AUTO01', 'skip');
+    q = await getRoomQueue('AUTO01', 'host');
+    expect(q.playing).toBeNull();
+    expect(q.queued).toHaveLength(0);
+
+    const third = await addSongToQueue('AUTO01', {
+      sourceInput: 'https://youtu.be/ccccccccccc',
+      title: 'Third Song - Artist Three (คาราโอเกะ)',
+      requestedBy: 'มายด์',
+    });
+    expect(third.queueItem.status).toBe('playing');
+    q = await getRoomQueue('AUTO01', 'host');
+    expect(q.playing?.id).toBe(third.queueItem.id);
+    expect(q.queued).toHaveLength(0);
+  });
+});

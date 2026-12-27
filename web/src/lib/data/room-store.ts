@@ -484,7 +484,9 @@ export async function addSongToQueue(
       .order('position', { ascending: true });
 
     const activeList = currentQueue || [];
+    const hasPlaying = activeList.some((q) => q.status === 'playing');
     const queuedOnly = activeList.filter((q) => q.status === 'queued');
+    const autoStartNow = !hasPlaying && queuedOnly.length === 0;
 
     // Fairness fix: If there are NO songs currently waiting in queue, adding with playNext
     // simply places the song at queue #1 without burning the guest's 1-jump fairness quota.
@@ -593,7 +595,7 @@ export async function addSongToQueue(
         requested_by: (input.requestedBy || 'Guest').slice(0, 40),
         requested_device_id: storedDeviceId,
         mode,
-        status: 'queued',
+        status: autoStartNow ? 'playing' : 'queued',
       })
       .select('*')
       .single();
@@ -603,7 +605,11 @@ export async function addSongToQueue(
     }
 
     // 4. 2-Lane Priority Assignment: Top 5 -> Lane 1 (urgent), Position 6+ -> Lane 2 (Home PC idle only!)
-    const rankInQueue = input.playNext && queuedOnly.length > 0 ? 1 : queuedOnly.length + 1;
+    const rankInQueue = autoStartNow
+      ? 1
+      : input.playNext && queuedOnly.length > 0
+        ? 1
+        : queuedOnly.length + 1;
     let enqueuedLane: 1 | 2 | null = null;
     if (needsProcessing) {
       enqueuedLane = rankInQueue <= 5 ? 1 : 2;
@@ -646,7 +652,9 @@ export async function addSongToQueue(
   const active = list
     .filter((q) => q.status === 'queued' || q.status === 'playing')
     .sort((a, b) => a.position - b.position);
+  const hasPlaying = active.some((q) => q.status === 'playing');
   const queuedOnly = active.filter((q) => q.status === 'queued');
+  const autoStartNow = !hasPlaying && queuedOnly.length === 0;
 
   const effectiveGuestJump = Boolean(
     input.playNext && input.isGuestPriorityJump && queuedOnly.length > 0
@@ -742,14 +750,18 @@ export async function addSongToQueue(
     requestedDeviceId: storedDeviceId,
     isPriorityJump: isPriorityJumpDeviceId(storedDeviceId),
     mode,
-    status: 'queued',
+    status: autoStartNow ? 'playing' : 'queued',
     createdAt: now,
     song,
   };
   list.push(queueItem);
   state.queue.set(room.id, list);
 
-  const rank = input.playNext && queuedOnly.length > 0 ? 1 : queuedOnly.length + 1;
+  const rank = autoStartNow
+    ? 1
+    : input.playNext && queuedOnly.length > 0
+      ? 1
+      : queuedOnly.length + 1;
   let enqueuedLane: 1 | 2 | null = null;
   if (needsProcessing) {
     enqueuedLane = rank <= 5 ? 1 : 2;

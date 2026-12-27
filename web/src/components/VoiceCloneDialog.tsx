@@ -35,6 +35,13 @@ interface VoiceCloneDialogProps {
   onSelectVoice: (voiceId: string | null) => void;
   onExportFullCover: (voiceId: string, outFormat: 'mp3' | 'flac') => void;
   onDeleteVoiceCover?: (coverKey: string) => Promise<void> | void;
+  onConversionStarted?: (info: {
+    songId: string;
+    coverId: string;
+    voiceName: string;
+    version: number;
+  }) => void;
+  onConversionFailed?: () => void;
   onRefreshRoom: () => void;
   onToast: (msg: string) => void;
   localhostUpgradeUrl?: string | null;
@@ -52,6 +59,8 @@ export function VoiceCloneDialog({
   onSelectVoice,
   onExportFullCover,
   onDeleteVoiceCover,
+  onConversionStarted,
+  onConversionFailed,
   onRefreshRoom,
   onToast,
   localhostUpgradeUrl,
@@ -69,9 +78,11 @@ export function VoiceCloneDialog({
   const onRefreshRoomRef = useRef(onRefreshRoom);
   const onToastRef = useRef(onToast);
   const onCloseRef = useRef(onClose);
+  const onConversionFailedRef = useRef(onConversionFailed);
   onRefreshRoomRef.current = onRefreshRoom;
   onToastRef.current = onToast;
   onCloseRef.current = onClose;
+  onConversionFailedRef.current = onConversionFailed;
 
   const [tab, setTab] = useState<TabId>('library');
   const [statusData, setStatusData] = useState<VoiceWorkerStatus | null>(null);
@@ -127,10 +138,11 @@ export function VoiceCloneDialog({
       if (prevConvertingRef.current && !curConv) {
         onRefreshRoomRef.current();
         if (data.active?.last_error) {
+          onConversionFailedRef.current?.();
           onToastRef.current(`แปลงเสียงไม่สำเร็จ: ${data.active.last_error}`);
           setErrorMsg(`แปลงเสียงไม่สำเร็จ: ${data.active.last_error}`);
         } else {
-          onToastRef.current('แปลงเสียงร้องทั้งเพลงเสร็จแล้ว! กดสลับฟังหรือดาวน์โหลดได้เลย');
+          onToastRef.current('แปลงเสียงร้องทั้งเพลงเสร็จแล้ว! กำลังโหลดเข้าแทร็ก AI ให้อัตโนมัติ...');
         }
       }
       prevConvertingRef.current = curConv;
@@ -582,6 +594,8 @@ export function VoiceCloneDialog({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        cover_id?: string;
+        voice_name?: string;
         version?: number;
         detail?: string;
         error?: string;
@@ -590,7 +604,19 @@ export function VoiceCloneDialog({
         throw new Error(data.detail || data.error || 'ส่งคำสั่งแปลงเสียงไม่สำเร็จ');
       }
       prevConvertingRef.current = playingSong.id;
+      const vNum = data.version ?? nextVersionForSelectedVoice;
       const vLabel = data.version ? ` (เวอร์ชัน v${data.version})` : '';
+      if (data.cover_id) {
+        onConversionStarted?.({
+          songId: playingSong.id,
+          coverId: data.cover_id,
+          voiceName:
+            data.voice_name ||
+            readyVoices.find((v) => v.id === selectedVoiceId)?.name ||
+            selectedVoiceId,
+          version: vNum,
+        });
+      }
       // Optimistically mark this song converting immediately so spinner, badge & 3s poller activate with zero lag
       setStatusData((prev) =>
         prev

@@ -627,22 +627,28 @@ export default function GuestJoinPage() {
 
         // Optimistically merge returned queueItem immediately so user never waits for 2-7s CDN cache
         let rankNumber = queued.length + 1;
+        let startedImmediately = false;
         if (data.queueItem) {
           const created = data.queueItem;
           lastMutationAtRef.current = Date.now();
-          setQueued((prev) => {
-            const withoutDup = prev.filter((item) => item.id !== created.id);
-            const merged = [...withoutDup, created].sort((a, b) => a.position - b.position);
-            const idx = merged.findIndex((item) => item.id === created.id);
-            if (idx >= 0) rankNumber = idx + 1;
-            return merged;
-          });
-          // Re-check rank outside updater for deterministic toast message
-          const optimisticNext = [...queued.filter((i) => i.id !== created.id), created].sort(
-            (a, b) => a.position - b.position
-          );
-          const foundIdx = optimisticNext.findIndex((i) => i.id === created.id);
-          if (foundIdx >= 0) rankNumber = foundIdx + 1;
+          if (created.status === 'playing') {
+            startedImmediately = true;
+            setPlaying(created);
+          } else {
+            setQueued((prev) => {
+              const withoutDup = prev.filter((item) => item.id !== created.id);
+              const merged = [...withoutDup, created].sort((a, b) => a.position - b.position);
+              const idx = merged.findIndex((item) => item.id === created.id);
+              if (idx >= 0) rankNumber = idx + 1;
+              return merged;
+            });
+            // Re-check rank outside updater for deterministic toast message
+            const optimisticNext = [...queued.filter((i) => i.id !== created.id), created].sort(
+              (a, b) => a.position - b.position
+            );
+            const foundIdx = optimisticNext.findIndex((i) => i.id === created.id);
+            if (foundIdx >= 0) rankNumber = foundIdx + 1;
+          }
         }
 
         setAddedKeys((prev) => ({ ...prev, [payload.songKey]: true }));
@@ -654,9 +660,11 @@ export default function GuestJoinPage() {
         const displayTitle =
           data.queueItem?.song?.title || payload.songTitle || 'เพลงใหม่';
         showToast(
-          payload.jumpQueue
-            ? `ลัดคิว "${displayTitle}" ขึ้นคิว #${rankNumber} แล้ว`
-            : `เพิ่ม "${displayTitle}" เข้าคิว #${rankNumber} แล้ว`,
+          startedImmediately
+            ? `กำลังเริ่มเล่น "${displayTitle}" บนเวทีเลย!`
+            : payload.jumpQueue
+              ? `ลัดคิว "${displayTitle}" ขึ้นคิว #${rankNumber} แล้ว`
+              : `เพิ่ม "${displayTitle}" เข้าคิว #${rankNumber} แล้ว`,
           'success',
           true
         );

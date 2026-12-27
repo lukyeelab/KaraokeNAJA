@@ -30,6 +30,7 @@ import { getSupabaseBrowserClient } from '@/lib/data/supabase-client';
 import {
   DEFAULT_ROOM_SETTINGS,
   STEM_NAMES,
+  getVoiceCoverKey,
   type AudioFormat,
   type LyricsAlignmentMode,
   type MixerChannelName,
@@ -210,7 +211,16 @@ export default function HostStagePage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [activeVoiceId, setActiveVoiceId] = useState<string | null>(null);
+  const [loadingVoiceId, setLoadingVoiceId] = useState<string | null>(null);
+  const [pendingVoiceCover, setPendingVoiceCover] = useState<{
+    songId: string;
+    coverId: string;
+    voiceName: string;
+    version: number;
+  } | null>(null);
   const [isSwappingVoice, setIsSwappingVoice] = useState(false);
+  const voiceFetchInFlightRef = useRef<Map<string, Promise<Blob>>>(new Map());
+  const voiceSwapSeqRef = useRef(0);
   const [localhostUpgradeUrl, setLocalhostUpgradeUrl] = useState<string | null>(null);
   const [workerStatus, setWorkerStatus] = useState<WorkerHealthStatus | null>(null);
   const [tabletCapability, setTabletCapability] = useState<TabletCapabilityReport | null>(null);
@@ -228,6 +238,8 @@ export default function HostStagePage() {
   } | null>(null);
   const prefetchInFlightRef = useRef(false);
   const autoPlayNextRef = useRef(false);
+  const hasLoadedInitialQueueRef = useRef(false);
+  const [autoPlayRequestId, setAutoPlayRequestId] = useState(0);
 
   isPlayingRef.current = isPlaying;
   playingRef.current = playing;
@@ -345,8 +357,13 @@ export default function HostStagePage() {
       if (!res.ok) return;
       const data = (await res.json()) as QueueApiPayload;
       const fp = fingerprintQueuePayload(data);
+      const isInitialLoad = !hasLoadedInitialQueueRef.current;
+      hasLoadedInitialQueueRef.current = true;
       if (!force && fp === lastQueueFingerprintRef.current) {
         return;
+      }
+      if (!isInitialLoad && !playingRef.current && data.playing) {
+        autoPlayNextRef.current = true;
       }
       lastQueueFingerprintRef.current = fp;
       setRoom(data.room);
@@ -428,10 +445,14 @@ export default function HostStagePage() {
   // Host Realtime subscription (room-scoped filter + 250ms debounce!) + smart polling while AI is processing
   const roomId = room?.id ?? null;
   const activePlayingSongStatus = playing?.mode === 'stem_ai' ? playing.song.status : null;
+  const isWaitingForPendingCover = Boolean(
+    pendingVoiceCover && playing?.song?.id && pendingVoiceCover.songId === playing.song.id
+  );
   const pollIntervalMs =
     activePlayingSongStatus === 'pending' ||
     activePlayingSongStatus === 'processing_lane1' ||
-    activePlayingSongStatus === 'processing_lane2'
+    activePlayingSongStatus === 'processing_lane2' ||
+    isWaitingForPendingCover
       ? 3000
       : 15000;
 
@@ -829,7 +850,10 @@ export default function HostStagePage() {
     fetchedSubtitlesKeyRef.current = null;
     originalVocalsBlobRef.current = null;
     voiceVocalBlobsRef.current.clear();
+    voiceFetchInFlightRef.current.clear();
+    voiceSwapSeqRef.current += 1;
     setActiveVoiceId(null);
+    setLoadingVoiceId(null);
 
     const song = currentPlaying.song as SongRecord;
     const hasInlineLyrics = Boolean(song.lyricsSynced && song.lyricsSynced.length > 0);
@@ -859,6 +883,10 @@ export default function HostStagePage() {
     setIsPlaying(false);
     setEngineLoaded(false);
     setAudioUnlockNeeded(false);
+
+    if (autoPlayNextRef.current) {
+      setAutoPlayRequestId((n) => n + 1);
+    }
 
     if (engineRef.current) {
       const unloadPromise = engineRef.current
@@ -891,6 +919,7 @@ export default function HostStagePage() {
     );
 
     if (currentPlaying.mode === 'karaoke_direct') {
+      autoPlayNextRef.current = false;
       showToast(`โหมด Direct Karaoke: "${song.title}" (ข้าม Stem AI)`);
       return;
     }
@@ -1279,16 +1308,80 @@ export default function HostStagePage() {
     [roomCode, hostToken, room?.settings.audioFormat, room?.settings.replaceExistingFormat, showToast, fetchHostQueue]
   );
 
+  const fetchVoiceCoverBlob = useCallback(
+    async (
+      song: SongRecord,
+      coverKey: string
+    ): Promise<{ blob: Blob; fromCache: boolean }> => {
+      const memBlob = voiceVocalBlobsRef.current.get(coverKey);
+      if (memBlob) {
+        return { blob: memBlob, fromCache: true };
+      }
+
+      const cover = song.driveFiles?.voiceCovers?.[coverKey];
+      const expectedFormat: AudioFormat = cover?.audioFormat || song.audioFormat || 'flac';
+      const idbBlob = await karaokeCache.getVoiceCover(
+        song.canonicalKey,
+        coverKey,
+        expectedFormat
+      );
+      if (idbBlob) {
+        voiceVocalBlobsRef.current.set(coverKey, idbBlob);
+        return { blob: idbBlob, fromCache: true };
+      }
+
+      const inFlightKey = `${song.canonicalKey}::${coverKey}::${expectedFormat}`;
+      let inflight = voiceFetchInFlightRef.current.get(inFlightKey);
+      if (!inflight) {
+        const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
+        inflight = adapter
+          .downloadStemViaProxy(
+            {
+              canonicalKey: song.canonicalKey,
+              format: expectedFormat,
+              stem: 'vocals',
+              voiceId: coverKey,
+              fileId: cover?.fileId || undefined,
+            },
+            hostToken
+          )
+          .then((downloaded) => {
+            voiceVocalBlobsRef.current.set(coverKey, downloaded);
+            void karaokeCache.putVoiceCover(
+              song.canonicalKey,
+              coverKey,
+              downloaded,
+              expectedFormat
+            );
+            return downloaded;
+          })
+          .finally(() => {
+            voiceFetchInFlightRef.current.delete(inFlightKey);
+          });
+        voiceFetchInFlightRef.current.set(inFlightKey, inflight);
+      }
+
+      const blob = await inflight;
+      return { blob, fromCache: false };
+    },
+    [roomCode, hostToken]
+  );
+
   const handleSelectVoice = useCallback(
     async (voiceId: string | null) => {
       const eng = engineRef.current;
       const song = playing ? (playing.song as SongRecord) : null;
       if (!eng || !song || !engineLoaded) return;
 
+      const seq = ++voiceSwapSeqRef.current;
       setIsSwappingVoice(true);
+      setLoadingVoiceId(voiceId);
+
+      let slowToastTimer: ReturnType<typeof setTimeout> | null = null;
       try {
         if (voiceId === null) {
           await eng.clearAiVocal();
+          if (seq !== voiceSwapSeqRef.current) return;
           if (eng.getState().levels.vocals === 0) {
             eng.setStemLevel('vocals', 100);
           }
@@ -1299,36 +1392,45 @@ export default function HostStagePage() {
         }
 
         const cover = song.driveFiles?.voiceCovers?.[voiceId];
-        let blob = voiceVocalBlobsRef.current.get(voiceId);
-        if (!blob) {
-          const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
-          blob = await adapter.downloadStemViaProxy(
-            {
-              canonicalKey: song.canonicalKey,
-              format: cover?.audioFormat || song.audioFormat || 'flac',
-              stem: 'vocals',
-              voiceId,
-              fileId: cover?.fileId || undefined,
-            },
-            hostToken
-          );
-          voiceVocalBlobsRef.current.set(voiceId, blob);
+        const verTag = cover?.version ? ` v${cover.version}` : '';
+        const displayLabel = `${cover?.voiceName || voiceId}${verTag}`;
+
+        if (!voiceVocalBlobsRef.current.has(voiceId)) {
+          slowToastTimer = setTimeout(() => {
+            if (seq === voiceSwapSeqRef.current) {
+              showToast(`กำลังโหลดเสียงโคลน "${displayLabel}" เข้าแทร็ก 5...`);
+            }
+          }, 350);
         }
 
+        const { blob } = await fetchVoiceCoverBlob(song, voiceId);
+        if (seq !== voiceSwapSeqRef.current) return;
+
         await eng.setAiVocalBlob(blob);
+        if (seq !== voiceSwapSeqRef.current) return;
+
+        if (slowToastTimer) {
+          clearTimeout(slowToastTimer);
+          slowToastTimer = null;
+        }
         setActiveVoiceId(voiceId);
         syncEngineSnapshot();
-        const verTag = cover?.version ? ` v${cover.version}` : '';
         showToast(
-          `โหลดแทร็กเสียง "${cover?.voiceName || voiceId}${verTag}" แล้ว! ปรับร้องคู่กับศิลปิน หรือกด "เสียง AI เดี่ยว" ได้เลย`
+          `โหลดแทร็กเสียง "${displayLabel}" แล้ว! ปรับร้องคู่กับศิลปิน หรือกด "เสียง AI เดี่ยว" ได้เลย`
         );
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'โหลดแทร็กเสียง AI ไม่สำเร็จ');
+        if (seq === voiceSwapSeqRef.current) {
+          showToast(err instanceof Error ? err.message : 'โหลดแทร็กเสียง AI ไม่สำเร็จ');
+        }
       } finally {
-        setIsSwappingVoice(false);
+        if (slowToastTimer) clearTimeout(slowToastTimer);
+        if (seq === voiceSwapSeqRef.current) {
+          setIsSwappingVoice(false);
+          setLoadingVoiceId(null);
+        }
       }
     },
-    [playing, engineLoaded, roomCode, hostToken, syncEngineSnapshot, showToast]
+    [playing, engineLoaded, fetchVoiceCoverBlob, syncEngineSnapshot, showToast]
   );
 
   const handleApplyVocalBlend = useCallback(
@@ -1365,6 +1467,7 @@ export default function HostStagePage() {
         await handleSelectVoice(null);
       }
       voiceVocalBlobsRef.current.delete(coverKey);
+      void karaokeCache.deleteVoiceCover(song.canonicalKey, coverKey);
       const res = await fetch('/api/voices/covers', {
         method: 'DELETE',
         headers: {
@@ -1428,6 +1531,78 @@ export default function HostStagePage() {
         : [],
     [playingSongRecord?.driveFiles?.voiceCovers]
   );
+
+  // Silent background prefetch for existing cloned voice covers of the playing song
+  // Runs 600ms AFTER the 4 base stems finish loading so initial playback has 100% priority
+  useEffect(() => {
+    if (
+      !engineLoaded ||
+      stageMode !== 'stem_ai' ||
+      !playingSongRecord ||
+      sortedVoiceCovers.length === 0
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const song = playingSongRecord;
+    const profile = getDeviceProfile();
+    const maxCoversToPrefetch = profile.lowMemory ? 1 : 2;
+    const targets = sortedVoiceCovers.slice(0, maxCoversToPrefetch);
+
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (const cov of targets) {
+          if (cancelled || activeQueueItemIdRef.current !== playingId) return;
+          const covKey = getVoiceCoverKey(cov);
+          if (voiceVocalBlobsRef.current.has(covKey)) continue;
+          try {
+            await fetchVoiceCoverBlob(song, covKey);
+          } catch {
+            // Non-fatal background prefetch; clicking will retry cleanly
+          }
+        }
+      })();
+    }, 600);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    engineLoaded,
+    stageMode,
+    playingId,
+    playingSongId,
+    playingSongRecord,
+    sortedVoiceCovers,
+    getDeviceProfile,
+    fetchVoiceCoverBlob,
+  ]);
+
+  // Auto-load newly converted AI voice cover onto Track 5 the instant GTX 1060 finishes!
+  useEffect(() => {
+    if (
+      !pendingVoiceCover ||
+      !engineLoaded ||
+      !playingSongId ||
+      pendingVoiceCover.songId !== playingSongId
+    ) {
+      return;
+    }
+    const coversMap = playingSongRecord?.driveFiles?.voiceCovers;
+    if (coversMap && coversMap[pendingVoiceCover.coverId]) {
+      const targetCoverId = pendingVoiceCover.coverId;
+      setPendingVoiceCover(null);
+      void handleSelectVoice(targetCoverId);
+    }
+  }, [
+    pendingVoiceCover,
+    playingSongId,
+    playingSongRecord?.driveFiles?.voiceCovers,
+    engineLoaded,
+    handleSelectVoice,
+  ]);
 
   const handlePlayPause = useCallback(() => {
     if (engineLoaded && stageMode === 'stem_ai') {
@@ -1562,8 +1737,12 @@ export default function HostStagePage() {
     }
   }, []);
 
-  const handleAddSongSubmit = useCallback(
-    async (payload: SongSubmitPayload) => {
+  const handleAddSongInternal = useCallback(
+    async (payload: SongSubmitPayload): Promise<{ startedPlaying: boolean }> => {
+      // Unlock Web Audio synchronously inside user tap/click gesture so first song plays immediately on iPad/Chrome
+      void engineRef.current?.unlockAudio();
+      const wasIdle = !playingRef.current;
+
       const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1574,19 +1753,41 @@ export default function HostStagePage() {
         throw new Error(err.error || 'เพิ่มเพลงไม่สำเร็จ');
       }
       const added = (await res.json()) as {
+        queueItem?: QueueItem;
         deduplicatedCacheHit?: boolean;
         enqueuedLane?: 1 | 2 | null;
       };
-      showToast(
-        added.deduplicatedCacheHit
-          ? 'เจอเพลงในคลังแล้ว — ข้ามการประมวลผล AI!'
-          : added.enqueuedLane === 1
-            ? 'ส่งเข้า Lane 1 ด่วนแล้ว'
-            : 'เพิ่มเข้าคิวเรียบร้อย'
-      );
-      await fetchHostQueue();
+      const startedPlaying = wasIdle || added.queueItem?.status === 'playing';
+      if (startedPlaying) {
+        autoPlayNextRef.current = true;
+        setSearchViewOpen(false);
+        showToast(
+          added.deduplicatedCacheHit
+            ? 'เจอเพลงในคลังแล้ว — เริ่มเล่นทันที!'
+            : added.enqueuedLane === 1
+              ? 'เริ่มเล่นทันที และส่งเข้า Lane 1 แยกเสียงพื้นหลังแล้ว'
+              : 'เริ่มเล่นเพลงแรกทันที!'
+        );
+      } else {
+        showToast(
+          added.deduplicatedCacheHit
+            ? 'เจอเพลงในคลังแล้ว — ข้ามการประมวลผล AI!'
+            : added.enqueuedLane === 1
+              ? 'ส่งเข้า Lane 1 ด่วนแล้ว'
+              : 'เพิ่มเข้าคิวเรียบร้อย'
+        );
+      }
+      await fetchHostQueue(true);
+      return { startedPlaying };
     },
     [roomCode, hostToken, showToast, fetchHostQueue]
+  );
+
+  const handleAddSongSubmit = useCallback(
+    async (payload: SongSubmitPayload): Promise<void> => {
+      await handleAddSongInternal(payload);
+    },
+    [handleAddSongInternal]
   );
 
   const openInlineSearch = useCallback((q?: string) => {
@@ -1827,6 +2028,7 @@ export default function HostStagePage() {
       isDispatchingAi,
       voiceCovers: sortedVoiceCovers,
       activeVoiceId,
+      loadingVoiceId,
       isSwappingVoice,
       onLevelChange: handleLevelChange,
       onToggleMute: handleToggleMute,
@@ -1850,6 +2052,7 @@ export default function HostStagePage() {
       isDispatchingAi,
       sortedVoiceCovers,
       activeVoiceId,
+      loadingVoiceId,
       isSwappingVoice,
       handleLevelChange,
       handleToggleMute,
@@ -1909,7 +2112,7 @@ export default function HostStagePage() {
         <YouTubeMusicSearchBar
           query={submittedSearchQuery}
           onOpenFullSearch={openInlineSearch}
-          onQuickAddSong={handleAddSongSubmit}
+          onQuickAddSong={handleAddSongInternal}
           defaultAudioFormat={settings.audioFormat}
           defaultReplaceExisting={settings.replaceExistingFormat}
           requestedBy={requestedBy}
@@ -2060,6 +2263,7 @@ export default function HostStagePage() {
               statusBanner={statusBanner}
               miniMode={searchViewOpen}
               onRestoreFromMini={closeInlineSearch}
+              autoPlayRequestId={autoPlayRequestId}
               onPlayPause={handlePlayPause}
               onSeek={handleSeek}
               onSkipNext={handleSkipNextSync}
@@ -2125,6 +2329,12 @@ export default function HostStagePage() {
               onUnlockAudio={handleUnlockAudio}
               voiceCovers={sortedVoiceCovers}
               activeVoiceId={activeVoiceId}
+              loadingVoiceId={loadingVoiceId}
+              convertingVoiceLabel={
+                pendingVoiceCover && playingSongId && pendingVoiceCover.songId === playingSongId
+                  ? `${pendingVoiceCover.voiceName} v${pendingVoiceCover.version}`
+                  : null
+              }
               isSwappingVoice={isSwappingVoice}
               onSelectVoice={handleSelectVoiceSync}
               onApplyVocalBlend={handleApplyVocalBlend}
@@ -2228,7 +2438,9 @@ export default function HostStagePage() {
         onSelectVoice={(vid) => void handleSelectVoice(vid)}
         onExportFullCover={handleExportFullCover}
         onDeleteVoiceCover={handleDeleteVoiceCover}
-        onRefreshRoom={() => void fetchHostQueue()}
+        onConversionStarted={setPendingVoiceCover}
+        onConversionFailed={() => setPendingVoiceCover(null)}
+        onRefreshRoom={() => void fetchHostQueue(true)}
         onToast={showToast}
         localhostUpgradeUrl={localhostUpgradeUrl}
         onClose={() => setVoiceOpen(false)}

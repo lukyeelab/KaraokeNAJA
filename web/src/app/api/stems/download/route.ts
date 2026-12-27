@@ -9,6 +9,27 @@ const SAFE_VOICE_RE = /^[a-z0-9_-]{2,64}$/;
 const VALID_FORMATS = new Set<AudioFormat>(['flac', 'opus', 'wav']);
 const VALID_STEMS = new Set<StemName>(STEM_NAMES);
 
+/**
+ * Fetches with a timeout strictly on establishing connection + receiving headers.
+ * Clears the timer the instant headers arrive so streaming large audio bodies never aborts mid-download.
+ */
+async function fetchWithHeaderTimeout(
+  url: string,
+  init: RequestInit,
+  headerTimeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    clearTimeout(timer);
+    return res;
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const roomCode = (sp.get('roomCode') || '').trim().toUpperCase();
@@ -52,11 +73,14 @@ export async function GET(req: NextRequest) {
       const workerEndpoint = voiceId
         ? `${worker.url}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/voice/${encodeURIComponent(voiceId)}`
         : `${worker.url}/stems/${encodeURIComponent(canonicalKey)}/${encodeURIComponent(format)}/${encodeURIComponent(stem)}`;
-      const workerRes = await fetch(workerEndpoint, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(10000),
-      });
+      const workerRes = await fetchWithHeaderTimeout(
+        workerEndpoint,
+        {
+          method: 'GET',
+          headers,
+        },
+        6000
+      );
       if (workerRes.ok && workerRes.body) {
         const resHeaders = new Headers();
         resHeaders.set('Content-Type', workerRes.headers.get('content-type') || fallbackMime);
@@ -76,14 +100,14 @@ export async function GET(req: NextRequest) {
     try {
       const token = await getServerDriveAccessToken();
       if (token) {
-        const driveRes = await fetch(
+        const driveRes = await fetchWithHeaderTimeout(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
           {
             method: 'GET',
             headers: { Authorization: `Bearer ${token}` },
             redirect: 'follow',
-            signal: AbortSignal.timeout(60000),
-          }
+          },
+          20000
         );
         if (driveRes.ok && driveRes.body) {
           const resHeaders = new Headers();

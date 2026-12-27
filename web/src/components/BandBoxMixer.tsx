@@ -70,6 +70,8 @@ interface BandBoxMixerProps {
   onUnlockAudio?: () => void;
   voiceCovers?: VoiceCoverFile[];
   activeVoiceId?: string | null;
+  loadingVoiceId?: string | null;
+  convertingVoiceLabel?: string | null;
   isSwappingVoice?: boolean;
   onSelectVoice?: (voiceId: string | null) => void;
   onApplyVocalBlend?: (preset: 'solo_ai' | 'duet' | 'orig_only') => void;
@@ -210,6 +212,8 @@ export const BandBoxMixer = memo(function BandBoxMixer({
   onUnlockAudio,
   voiceCovers = [],
   activeVoiceId = null,
+  loadingVoiceId = null,
+  convertingVoiceLabel = null,
   isSwappingVoice = false,
   onSelectVoice,
   onApplyVocalBlend,
@@ -565,20 +569,23 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                 const coverKey = getVoiceCoverKey(cov);
                 const label = getVoiceCoverLabel(cov);
                 const isActive = activeVoiceId === coverKey;
+                const isLoadingThis = loadingVoiceId === coverKey;
                 return (
                   <button
                     key={coverKey}
                     type="button"
-                    disabled={isSwappingVoice}
+                    disabled={isSwappingVoice && !isLoadingThis}
                     onClick={() => onSelectVoice?.(coverKey)}
                     title={`${label}${typeof cov.indexRate === 'number' ? ` • Index ${cov.indexRate.toFixed(2)}` : ''}`}
                     className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
-                      isActive
-                        ? 'bg-fuchsia-500 text-white'
-                        : 'bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/30'
+                      isLoadingThis
+                        ? 'animate-pulse bg-fuchsia-500/40 text-white ring-1 ring-fuchsia-300'
+                        : isActive
+                          ? 'bg-fuchsia-500 text-white'
+                          : 'bg-fuchsia-500/15 text-fuchsia-200 hover:bg-fuchsia-500/30'
                     }`}
                   >
-                    {isSwappingVoice && isActive && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {isLoadingThis && <Loader2 className="h-3 w-3 animate-spin" />}
                     {label}
                   </button>
                 );
@@ -713,6 +720,25 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                   </div>
                 )}
               </div>
+            </div>
+          ) : loadingVoiceId ? (
+            <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-fuchsia-400/30 bg-fuchsia-500/15 px-3 py-2 text-xs font-semibold text-fuchsia-100">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-fuchsia-300" />
+              <span>
+                กำลังโหลดเสียงโคลน{' '}
+                {(() => {
+                  const target = voiceCovers.find((c) => getVoiceCoverKey(c) === loadingVoiceId);
+                  return target ? `"${getVoiceCoverLabel(target)}"` : '';
+                })()}{' '}
+                เข้าแทร็ก 5... (โหลดครั้งเดียวแล้วแคชไว้ในเครื่อง ครั้งต่อไปสลับได้ทันที)
+              </span>
+            </div>
+          ) : convertingVoiceLabel ? (
+            <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-amber-400/30 bg-amber-500/12 px-3 py-2 text-xs font-semibold text-amber-200">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-300" />
+              <span>
+                กำลังสร้างเสียงโคลน {convertingVoiceLabel} บน GTX 1060 — เสร็จแล้วจะโหลดเข้าแทร็ก 5 ให้อัตโนมัติครับ
+              </span>
             </div>
           ) : (
             <p className="mt-2 text-xs text-slate-400">

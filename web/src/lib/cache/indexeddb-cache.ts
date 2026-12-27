@@ -1,9 +1,22 @@
 import type { AudioFormat, StemName, SyncedLine } from '../types';
 
 const DB_NAME = 'bandbox_karaoke_cache_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'songs';
 const META_STORE_NAME = 'songs_meta';
+const VOICE_COVERS_STORE_NAME = 'voice_covers';
+const VOICE_COVERS_MAX_BYTES = 400 * 1024 * 1024;
+
+export interface CachedVoiceCoverEntry {
+  key: string;
+  canonicalKey: string;
+  coverId: string;
+  audioFormat: AudioFormat;
+  blob: Blob;
+  bytes: number;
+  cachedAt: number;
+  lastAccessedAt: number;
+}
 
 export interface CachedSongEntry {
   canonicalKey: string;
@@ -69,6 +82,10 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(META_STORE_NAME)) {
         const metaStore = db.createObjectStore(META_STORE_NAME, { keyPath: 'key' });
         metaStore.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(VOICE_COVERS_STORE_NAME)) {
+        const coverStore = db.createObjectStore(VOICE_COVERS_STORE_NAME, { keyPath: 'key' });
+        coverStore.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
       }
     };
 
@@ -254,14 +271,139 @@ export class KaraokeIndexedDbCache {
   async clearAll(): Promise<void> {
     try {
       const db = await openDb();
+      const stores = db.objectStoreNames.contains(VOICE_COVERS_STORE_NAME)
+        ? [STORE_NAME, META_STORE_NAME, VOICE_COVERS_STORE_NAME]
+        : [STORE_NAME, META_STORE_NAME];
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction([STORE_NAME, META_STORE_NAME], 'readwrite');
+        const tx = db.transaction(stores, 'readwrite');
         tx.objectStore(STORE_NAME).clear();
         tx.objectStore(META_STORE_NAME).clear();
+        if (db.objectStoreNames.contains(VOICE_COVERS_STORE_NAME)) {
+          tx.objectStore(VOICE_COVERS_STORE_NAME).clear();
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
       this.metaBackfillDone = true;
+    } catch {
+      // ignore
+    }
+  }
+
+  async getVoiceCover(
+    canonicalKey: string,
+    coverId: string,
+    expectedFormat?: AudioFormat
+  ): Promise<Blob | null> {
+    try {
+      const db = await openDb();
+      if (!db.objectStoreNames.contains(VOICE_COVERS_STORE_NAME)) return null;
+      const key = `${canonicalKey}::${coverId}`;
+      const entry = await new Promise<CachedVoiceCoverEntry | null>((resolve, reject) => {
+        const tx = db.transaction(VOICE_COVERS_STORE_NAME, 'readonly');
+        const req = tx.objectStore(VOICE_COVERS_STORE_NAME).get(key);
+        req.onsuccess = () => resolve((req.result as CachedVoiceCoverEntry | undefined) ?? null);
+        req.onerror = () => reject(req.error);
+      });
+      if (!entry || !entry.blob) return null;
+      if (expectedFormat && entry.audioFormat !== expectedFormat) return null;
+      return entry.blob;
+    } catch {
+      return null;
+    }
+  }
+
+  async putVoiceCover(
+    canonicalKey: string,
+    coverId: string,
+    blob: Blob,
+    audioFormat: AudioFormat,
+    maxCovers = 15
+  ): Promise<void> {
+    try {
+      const db = await openDb();
+      if (!db.objectStoreNames.contains(VOICE_COVERS_STORE_NAME)) return;
+      const key = `${canonicalKey}::${coverId}`;
+      const now = Date.now();
+      const record: CachedVoiceCoverEntry = {
+        key,
+        canonicalKey,
+        coverId,
+        audioFormat,
+        blob,
+        bytes: blob.size,
+        cachedAt: now,
+        lastAccessedAt: now,
+      };
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(VOICE_COVERS_STORE_NAME, 'readwrite');
+        tx.objectStore(VOICE_COVERS_STORE_NAME).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+
+      // Evict oldest covers by lastAccessedAt via cursor (avoid getAll() Blob bloat)
+      const metaList: Array<{ key: string; bytes: number; lastAccessedAt: number }> = [];
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(VOICE_COVERS_STORE_NAME, 'readonly');
+        const cursorReq = tx.objectStore(VOICE_COVERS_STORE_NAME).openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor) return;
+          const val = cursor.value as CachedVoiceCoverEntry | undefined;
+          if (val?.key) {
+            metaList.push({
+              key: val.key,
+              bytes: val.bytes || 0,
+              lastAccessedAt: val.lastAccessedAt || 0,
+            });
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+
+      let totalBytes = metaList.reduce((sum, item) => sum + item.bytes, 0);
+      let count = metaList.length;
+      if (count <= maxCovers && totalBytes <= VOICE_COVERS_MAX_BYTES) return;
+
+      const lru = metaList
+        .filter((item) => item.key !== key)
+        .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+      const toDelete: string[] = [];
+      for (const item of lru) {
+        if (count <= maxCovers && totalBytes <= VOICE_COVERS_MAX_BYTES) break;
+        toDelete.push(item.key);
+        count -= 1;
+        totalBytes -= item.bytes;
+      }
+
+      if (toDelete.length > 0) {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(VOICE_COVERS_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(VOICE_COVERS_STORE_NAME);
+          for (const k of toDelete) store.delete(k);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+    } catch {
+      // ignore IndexedDB quota or private-mode errors
+    }
+  }
+
+  async deleteVoiceCover(canonicalKey: string, coverId: string): Promise<void> {
+    try {
+      const db = await openDb();
+      if (!db.objectStoreNames.contains(VOICE_COVERS_STORE_NAME)) return;
+      const key = `${canonicalKey}::${coverId}`;
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(VOICE_COVERS_STORE_NAME, 'readwrite');
+        tx.objectStore(VOICE_COVERS_STORE_NAME).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
     } catch {
       // ignore
     }

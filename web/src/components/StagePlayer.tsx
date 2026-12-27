@@ -86,6 +86,7 @@ interface StagePlayerProps {
   fullscreenSearchProps?: FullscreenSearchControlProps;
   miniMode?: boolean;
   onRestoreFromMini?: () => void;
+  autoPlayRequestId?: number;
 }
 
 declare global {
@@ -491,6 +492,7 @@ export const StagePlayer = memo(
       fullscreenSearchProps,
       miniMode = false,
       onRestoreFromMini,
+      autoPlayRequestId = 0,
     },
     ref
   ) {
@@ -499,6 +501,8 @@ export const StagePlayer = memo(
     const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
     const ytReadyRef = useRef(false);
     const loadedVideoIdRef = useRef<string | null>(null);
+    const autoPlayRequestIdRef = useRef(autoPlayRequestId);
+    const lastHandledAutoPlayIdRef = useRef(0);
     const onExternalDurationRef = useRef(onExternalDuration);
     const onExternalPlayStateRef = useRef(onExternalPlayStateChange);
     const onEndedRef = useRef(onYoutubeEnded);
@@ -540,6 +544,7 @@ export const StagePlayer = memo(
     onExternalPlayStateRef.current = onExternalPlayStateChange;
     onEndedRef.current = onYoutubeEnded;
     onFsChangeRef.current = onFullscreenChange;
+    autoPlayRequestIdRef.current = autoPlayRequestId;
     stemAudioMasterRef.current = hasAudioLoaded && mode === 'stem_ai';
     isPlayingPropRef.current = isPlaying;
     durationSecRef.current = durationSec;
@@ -953,9 +958,13 @@ export const StagePlayer = memo(
         if (loadedVideoIdRef.current !== youtubeId) {
           loadedVideoIdRef.current = youtubeId;
           applyAudioRouting(ytPlayerRef.current);
+          const wantsAutoPlay = autoPlayRequestIdRef.current > lastHandledAutoPlayIdRef.current;
           if (stemAudioMasterRef.current && !isPlayingPropRef.current) {
             ytPlayerRef.current.cueVideoById(youtubeId, 0);
           } else {
+            if (wantsAutoPlay && !stemAudioMasterRef.current) {
+              lastHandledAutoPlayIdRef.current = autoPlayRequestIdRef.current;
+            }
             ytPlayerRef.current.loadVideoById(youtubeId, 0);
           }
           disableYouTubeCaptions(ytPlayerRef.current);
@@ -980,10 +989,14 @@ export const StagePlayer = memo(
       loadedVideoIdRef.current = youtubeId;
       ytReadyRef.current = false;
 
+      const wantsAutoPlayOnMount =
+        autoPlayRequestIdRef.current > lastHandledAutoPlayIdRef.current &&
+        !stemAudioMasterRef.current;
+
       ytPlayerRef.current = new window.YT.Player(mountDiv, {
         videoId: youtubeId,
         playerVars: {
-          autoplay: 0,
+          autoplay: wantsAutoPlayOnMount ? 1 : 0,
           controls: 0, // Unified bottom control bar + click-to-play overlay = 100% synced, zero competing bars!
           cc_load_policy: 0,
           enablejsapi: 1,
@@ -1005,6 +1018,13 @@ export const StagePlayer = memo(
                 ev.target.playVideo();
               } else {
                 ev.target.pauseVideo();
+              }
+            } else if (autoPlayRequestIdRef.current > lastHandledAutoPlayIdRef.current) {
+              lastHandledAutoPlayIdRef.current = autoPlayRequestIdRef.current;
+              try {
+                ev.target.playVideo();
+              } catch {
+                // ignore if browser blocks unmuted autoplay prior to user gesture
               }
             }
             const dur = ev.target.getDuration?.() ?? 0;
@@ -1071,6 +1091,23 @@ export const StagePlayer = memo(
     lastReportedDurRef.current = 0;
     lastReportedPlayingRef.current = null;
   }, [youtubeId]);
+
+  // Trigger YouTube playback immediately when a new autoPlayRequestId arrives on an already-ready player
+  useEffect(() => {
+    if (
+      autoPlayRequestId > lastHandledAutoPlayIdRef.current &&
+      ytPlayerRef.current &&
+      ytReadyRef.current &&
+      !stemAudioMasterRef.current
+    ) {
+      lastHandledAutoPlayIdRef.current = autoPlayRequestId;
+      try {
+        ytPlayerRef.current.playVideo();
+      } catch {
+        // ignore
+      }
+    }
+  }, [autoPlayRequestId, youtubeId, hasAudioLoaded, mode]);
 
   // Re-sweep and suppress YouTube's built-in captions whenever playback starts or CC overlay toggles
   useEffect(() => {
