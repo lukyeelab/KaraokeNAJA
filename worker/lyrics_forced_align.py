@@ -209,11 +209,49 @@ def _line_units(text: str) -> list[dict[str, Any]]:
     return units
 
 
-def _load_model(device: str):
+def _load_model(device: str, cache_dir: Path | None = None):
     with _model_lock:
         key = f"mms_fa:{device}"
         if key in _cached:
             return _cached[key]
+
+        default_torch_home = (
+            (Path(cache_dir) / "torch")
+            if cache_dir is not None
+            else (Path(__file__).resolve().parent / ".cache" / "torch")
+        )
+        default_torch_home.mkdir(parents=True, exist_ok=True)
+        torch_home = Path(os.environ.setdefault("TORCH_HOME", str(default_torch_home)))
+        checkpoints_dir = torch_home / "hub" / "checkpoints"
+
+        has_local_ckpt = False
+        if checkpoints_dir.is_dir():
+            for candidate in (
+                checkpoints_dir / "model.pt",
+                checkpoints_dir / "ctc_alignment_base_960h.pt",
+            ):
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    has_local_ckpt = True
+                    break
+            if not has_local_ckpt:
+                has_local_ckpt = any(
+                    p.is_file() and p.stat().st_size > 0
+                    for p in checkpoints_dir.glob("*.pt")
+                )
+
+        if has_local_ckpt:
+            print(
+                f"[forced-align] Using local cached MMS_FA checkpoint in {checkpoints_dir} (no download needed)",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                f"[forced-align] MMS_FA checkpoint not found locally; performing one-time download to {checkpoints_dir}...",
+                file=sys.stderr,
+                flush=True,
+            )
+
         import torch  # noqa: F401
         from torchaudio.pipelines import MMS_FA as bundle
 

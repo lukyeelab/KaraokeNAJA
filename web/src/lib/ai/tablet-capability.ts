@@ -131,3 +131,64 @@ export async function detectTabletWebGpuCapability(): Promise<TabletCapabilityRe
     };
   }
 }
+
+export interface DeviceAudioProfile {
+  isMobileOrTablet: boolean;
+  isIosWebKit: boolean;
+  lowMemory: boolean;
+  allowRamPredecode: boolean;
+  maxPrefetchSongs: number;
+  decodeSequential: boolean;
+  preferCheaperStretch: boolean;
+}
+
+/**
+ * Synchronous, SSR-safe device audio/memory profile used to keep mobile & tablet
+ * browsers within safe RAM/CPU budgets (sequential FLAC decode, cheaper stretch preset,
+ * disabled background RAM pre-decode, conservative prefetch count).
+ */
+export function detectDeviceAudioProfile(): DeviceAudioProfile {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return {
+      isMobileOrTablet: false,
+      isIosWebKit: false,
+      lowMemory: false,
+      allowRamPredecode: true,
+      maxPrefetchSongs: 2,
+      decodeSequential: false,
+      preferCheaperStretch: false,
+    };
+  }
+
+  const ua = navigator.userAgent || '';
+  const maxTouchPoints = navigator.maxTouchPoints ?? 0;
+  const isIosWebKit =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && maxTouchPoints > 1);
+
+  const coarsePointer =
+    typeof window.matchMedia === 'function'
+      ? window.matchMedia('(pointer: coarse)').matches
+      : false;
+
+  const isMobileOrTablet =
+    isIosWebKit ||
+    /Android|Mobile|Tablet|Silk/i.test(ua) ||
+    (maxTouchPoints > 1 && coarsePointer);
+
+  const deviceMemoryGb = (navigator as { deviceMemory?: number }).deviceMemory;
+  const lowMemory =
+    isIosWebKit ||
+    (typeof deviceMemoryGb === 'number' && deviceMemoryGb <= 4) ||
+    isMobileOrTablet;
+
+  return {
+    isMobileOrTablet,
+    isIosWebKit,
+    lowMemory,
+    allowRamPredecode: !lowMemory && !isMobileOrTablet,
+    maxPrefetchSongs: lowMemory || isMobileOrTablet ? 1 : 2,
+    decodeSequential: lowMemory || isMobileOrTablet,
+    preferCheaperStretch: lowMemory || isMobileOrTablet,
+  };
+}

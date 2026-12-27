@@ -30,6 +30,20 @@ if str(WORKER_DIR) not in sys.path:
 
 from config import resolve_binary  # noqa: E402
 
+DEFAULT_UVR_MODELS_DIR = (WORKER_DIR / ".cache" / "uvr_models").resolve()
+
+
+def _find_local_uvr_model(models_dir: Path, model_filename: str) -> Path | None:
+    direct = models_dir / model_filename
+    if direct.is_file() and direct.stat().st_size > 0:
+        return direct
+    if models_dir.is_dir():
+        target_low = model_filename.lower()
+        for entry in models_dir.iterdir():
+            if entry.is_file() and entry.name.lower() == target_low and entry.stat().st_size > 0:
+                return entry
+    return None
+
 
 def _release_cuda() -> None:
     gc.collect()
@@ -125,7 +139,7 @@ def split_lead_and_backing(
     input_path: Path,
     lead_out: Path,
     backing_out: Path,
-    models_dir: Path,
+    models_dir: Path | None = None,
     model_filename: str = "6_HP-Karaoke-UVR.pth",
 ) -> dict:
     t0 = time.monotonic()
@@ -135,7 +149,19 @@ def split_lead_and_backing(
 
     from audio_separator.separator import Separator
 
-    models_dir.mkdir(parents=True, exist_ok=True)
+    resolved_models_dir = (models_dir or DEFAULT_UVR_MODELS_DIR).resolve()
+    resolved_models_dir.mkdir(parents=True, exist_ok=True)
+    local_model_path = _find_local_uvr_model(resolved_models_dir, model_filename)
+    if local_model_path is not None:
+        print(
+            f"[vocal-splitter] Reusing local cached model at {local_model_path} (no download needed)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[vocal-splitter] Model '{model_filename}' not found locally; performing one-time download to {resolved_models_dir}...",
+            flush=True,
+        )
     work_dir = lead_out.parent / f"_split_tmp_{os.getpid()}"
     shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -167,7 +193,7 @@ def split_lead_and_backing(
             try:
                 sep = Separator(
                     log_level=logging.WARNING,
-                    model_file_dir=str(models_dir),
+                    model_file_dir=str(resolved_models_dir),
                     output_dir=str(out_dir),
                     output_format="WAV",
                     sample_rate=44100,
@@ -242,7 +268,7 @@ def main() -> None:
     parser.add_argument("--input", required=True)
     parser.add_argument("--lead-out", required=True)
     parser.add_argument("--backing-out", required=True)
-    parser.add_argument("--models-dir", required=True)
+    parser.add_argument("--models-dir", default=str(DEFAULT_UVR_MODELS_DIR))
     parser.add_argument("--model", default="6_HP-Karaoke-UVR.pth")
     args = parser.parse_args()
 

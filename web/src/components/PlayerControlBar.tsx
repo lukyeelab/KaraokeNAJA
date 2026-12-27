@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import {
   AudioLines,
   Captions,
@@ -20,6 +20,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import type { PlaybackClockStore } from '@/lib/audio/playback-clock-store';
 import type { LyricsAlignmentMode, QueueMode } from '@/lib/types';
 
 export interface PlayerControlBarProps {
@@ -30,7 +31,7 @@ export interface PlayerControlBarProps {
   hasAudioLoaded: boolean;
   isPlaying: boolean;
   canControlPlayback: boolean;
-  currentTimeSec: number;
+  clockStore: PlaybackClockStore;
   durationSec: number;
   masterVolume: number;
   isFullscreen: boolean;
@@ -74,7 +75,148 @@ function formatClock(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function PlayerControlBar({
+interface PlaybackSeekBarProps {
+  clockStore: PlaybackClockStore;
+  durationSec: number;
+  disabled: boolean;
+  inputId: string;
+  onSeek: (sec: number) => void;
+}
+
+const PlaybackSeekBar = memo(function PlaybackSeekBar({
+  clockStore,
+  durationSec,
+  disabled,
+  inputId,
+  onSeek,
+}: PlaybackSeekBarProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const fillRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingRef = useRef(false);
+  const durationRef = useRef(durationSec);
+  durationRef.current = durationSec;
+
+  useEffect(() => {
+    const applyTime = (timeSec: number, storeDuration: number) => {
+      if (isDraggingRef.current) return;
+      const maxDur = Math.max(1, durationRef.current || storeDuration || 1);
+      const clamped = Math.max(0, Math.min(timeSec, maxDur));
+      if (inputRef.current) {
+        inputRef.current.max = String(maxDur);
+        inputRef.current.value = String(clamped);
+      }
+      if (fillRef.current) {
+        const ratio = Math.max(0, Math.min(1, clamped / maxDur));
+        fillRef.current.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      }
+    };
+
+    const snap = clockStore.getSnapshot();
+    applyTime(snap.currentTimeSec, snap.durationSec);
+
+    return clockStore.subscribeFrame((timeSec, storeDur) => {
+      applyTime(timeSec, storeDur);
+    });
+  }, [clockStore, durationSec]);
+
+  const safeMax = Math.max(1, durationSec);
+
+  return (
+    <div className="relative -mt-[14px] w-full px-0 [@media(pointer:coarse)]:-mt-[20px]">
+      <label className="sr-only" htmlFor={inputId}>
+        เลื่อนตำแหน่งเวลาเพลง
+      </label>
+      {/* Thin GPU-accelerated progress track centered behind the tall touch hit-target input */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-1/2 h-[3px] -translate-y-1/2 overflow-hidden bg-white/15"
+      >
+        <div
+          ref={fillRef}
+          className="h-full w-full origin-left bg-[#ff5a1f] will-change-transform"
+          style={{ transform: 'scaleX(0)' }}
+        />
+      </div>
+      <input
+        ref={inputRef}
+        id={inputId}
+        type="range"
+        min={0}
+        max={safeMax}
+        step={0.1}
+        defaultValue={0}
+        disabled={disabled}
+        onPointerDown={() => {
+          isDraggingRef.current = true;
+        }}
+        onPointerUp={() => {
+          isDraggingRef.current = false;
+        }}
+        onPointerCancel={() => {
+          isDraggingRef.current = false;
+        }}
+        onBlur={() => {
+          isDraggingRef.current = false;
+        }}
+        onChange={(e) => {
+          const val = Number(e.target.value);
+          const maxDur = Math.max(1, durationRef.current || 1);
+          if (fillRef.current) {
+            const ratio = Math.max(0, Math.min(1, val / maxDur));
+            fillRef.current.style.transform = `scaleX(${ratio.toFixed(4)})`;
+          }
+          onSeek(val);
+        }}
+        className="ytm-seek-slider ytm-seek-slider-overlay relative z-10 disabled:opacity-40"
+      />
+    </div>
+  );
+});
+
+interface PlaybackClockTextProps {
+  clockStore: PlaybackClockStore;
+  durationSec: number;
+}
+
+const PlaybackClockText = memo(function PlaybackClockText({
+  clockStore,
+  durationSec,
+}: PlaybackClockTextProps) {
+  const [clockState, setClockState] = useState(() => {
+    const snap = clockStore.getSnapshot();
+    return {
+      wholeSec: Math.floor(Math.max(0, snap.currentTimeSec)),
+      dur: durationSec || snap.durationSec,
+    };
+  });
+
+  useEffect(() => {
+    const snap = clockStore.getSnapshot();
+    setClockState({
+      wholeSec: Math.floor(Math.max(0, snap.currentTimeSec)),
+      dur: durationSec || snap.durationSec,
+    });
+
+    return clockStore.subscribeSecond((wholeSec, storeDur) => {
+      const nextDur = durationSec || storeDur;
+      setClockState((prev) =>
+        prev.wholeSec === wholeSec && prev.dur === nextDur
+          ? prev
+          : { wholeSec, dur: nextDur }
+      );
+    });
+  }, [clockStore, durationSec]);
+
+  return (
+    <span className="hidden font-mono-tech text-xs text-slate-400 tabular-nums sm:inline">
+      <span className="text-slate-200">{formatClock(clockState.wholeSec)}</span>
+      {' / '}
+      {formatClock(clockState.dur)}
+    </span>
+  );
+});
+
+export const PlayerControlBar = memo(function PlayerControlBar({
   title,
   artist,
   thumbnailUrl,
@@ -82,7 +224,7 @@ export function PlayerControlBar({
   hasAudioLoaded,
   isPlaying,
   canControlPlayback,
-  currentTimeSec,
+  clockStore,
   durationSec,
   masterVolume,
   isFullscreen,
@@ -125,13 +267,6 @@ export function PlayerControlBar({
     prevNonZeroVolRef.current = masterVolume;
   }
 
-  const seekStyle = {
-    '--control-value': String(Math.min(currentTimeSec, Math.max(1, durationSec))),
-    '--attr-min': '0',
-    '--attr-max': String(Math.max(1, durationSec)),
-    '--slider-fill-color': '#ff5a1f',
-  } as CSSProperties;
-
   const volumeStyle = {
     '--control-value': String(masterVolume),
     '--attr-min': '0',
@@ -152,33 +287,23 @@ export function PlayerControlBar({
       onPointerLeave={embeddedInFullscreen ? onPointerLeaveBar : undefined}
       className={
         embeddedInFullscreen
-          ? `absolute inset-x-0 bottom-0 z-30 border-t border-white/10 bg-gradient-to-t from-black/95 via-[#0d0f15]/92 to-[#0d0f15]/82 backdrop-blur-md transition-all duration-300 ${
+          ? `absolute inset-x-0 bottom-0 z-30 border-t border-white/10 bg-[#121212]/95 transition-all duration-300 [@media(pointer:fine)]:bg-gradient-to-t [@media(pointer:fine)]:from-black/95 [@media(pointer:fine)]:via-[#0d0f15]/92 [@media(pointer:fine)]:to-[#0d0f15]/82 [@media(pointer:fine)]:backdrop-blur-md ${
               hiddenInFullscreen
                 ? 'pointer-events-none translate-y-3 opacity-0'
                 : 'translate-y-0 opacity-100'
             }`
-          : 'fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[#0f1118]/95 backdrop-blur-md'
+          : 'fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[#121212]/95 [@media(pointer:fine)]:bg-[#0f1118]/92 [@media(pointer:fine)]:backdrop-blur-md'
       }
       aria-label="Playback Control Bar"
     >
-      {/* Top-Edge Full-Width YouTube Music Seek Scrubber */}
-      <div className="-mt-[6px] w-full px-0">
-        <label className="sr-only" htmlFor={`${syncPopoverId}-seek`}>
-          เลื่อนตำแหน่งเวลาเพลง
-        </label>
-        <input
-          id={`${syncPopoverId}-seek`}
-          type="range"
-          min={0}
-          max={Math.max(1, durationSec)}
-          step={0.1}
-          value={Math.min(currentTimeSec, Math.max(1, durationSec))}
-          disabled={!canControlPlayback || durationSec <= 0}
-          onChange={(e) => onSeek(Number(e.target.value))}
-          className="ytm-seek-slider disabled:opacity-40"
-          style={seekStyle}
-        />
-      </div>
+      {/* Top-Edge Full-Width YouTube Music Seek Scrubber (Zero React re-renders per frame!) */}
+      <PlaybackSeekBar
+        clockStore={clockStore}
+        durationSec={durationSec}
+        disabled={!canControlPlayback || durationSec <= 0}
+        inputId={`${syncPopoverId}-seek`}
+        onSeek={onSeek}
+      />
 
       {/* Main 3-Zone YouTube Music Transport Row */}
       <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-3 px-3 sm:px-5">
@@ -190,7 +315,7 @@ export function PlayerControlBar({
             disabled={!canControlPlayback}
             aria-label={isPlaying ? 'หยุดชั่วคราว' : 'เล่นเพลง'}
             title={isPlaying ? 'หยุดชั่วคราว' : 'เล่นเพลง'}
-            className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-950 transition hover:bg-slate-200 active:scale-95 disabled:opacity-35"
+            className="flex h-11 w-11 items-center justify-center rounded-full bg-white text-slate-950 transition hover:bg-slate-200 active:scale-95 disabled:opacity-35 sm:h-10 sm:w-10"
           >
             {isPlaying ? (
               <Pause className="h-5 w-5 fill-current" />
@@ -204,16 +329,12 @@ export function PlayerControlBar({
             onClick={onSkipNext}
             aria-label="ข้ามไปเพลงถัดไป"
             title="ข้ามไปเพลงถัดไป"
-            className="flex h-9 w-9 items-center justify-center rounded-full text-slate-200 transition hover:bg-white/10 hover:text-white"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-slate-200 transition hover:bg-white/10 hover:text-white active:scale-95"
           >
             <SkipForward className="h-5 w-5" />
           </button>
 
-          <span className="hidden font-mono-tech text-xs text-slate-400 tabular-nums sm:inline">
-            <span className="text-slate-200">{formatClock(currentTimeSec)}</span>
-            {' / '}
-            {formatClock(durationSec)}
-          </span>
+          <PlaybackClockText clockStore={clockStore} durationSec={durationSec} />
         </div>
 
         {/* Center: Now Playing Thumbnail + Title & Artist (Clicking returns to Stage if browsing search!) */}
@@ -271,7 +392,7 @@ export function PlayerControlBar({
               aria-pressed={searchOpen}
               onClick={onToggleSearch}
               title="ค้นหาและเพิ่มเพลงในโหมดเต็มจอ (คีย์ลัด S)"
-              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
                 searchOpen
                   ? 'bg-[#ff5a1f]/25 text-[#ffb085] ring-1 ring-[#ff5a1f]/50'
                   : 'text-slate-200 hover:bg-white/10 hover:text-white'
@@ -288,7 +409,7 @@ export function PlayerControlBar({
               aria-pressed={upNextOpen}
               onClick={onToggleUpNext}
               title="เปิด/ซ่อนพรีวิวเพลงถัดไป (คีย์ลัด Q)"
-              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
                 upNextOpen
                   ? 'bg-[#ff5a1f]/25 text-[#ffb085] ring-1 ring-[#ff5a1f]/50'
                   : 'text-slate-200 hover:bg-white/10 hover:text-white'
@@ -310,7 +431,7 @@ export function PlayerControlBar({
               aria-pressed={mixerOpen}
               onClick={onToggleMixer}
               title="เปิด/ปิดมิกเซอร์ 4+1 แทร็ก, คีย์ และความเร็ว (คีย์ลัด X)"
-              className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
                 mixerOpen
                   ? 'bg-fuchsia-500/25 text-fuchsia-200 ring-1 ring-fuchsia-400/50'
                   : 'text-slate-200 hover:bg-white/10 hover:text-white'
@@ -331,7 +452,7 @@ export function PlayerControlBar({
                 ? 'ปิดเนื้อร้องคาราโอเกะของเรา (เหมาะเมื่อวิดีโอมีเนื้อร้องอยู่แล้ว)'
                 : 'เปิดเนื้อร้องคาราโอเกะของเรา'
             }
-            className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition ${
+            className={`relative inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition ${
               showLyricsOverlay
                 ? 'bg-white/14 text-white hover:bg-white/20'
                 : 'bg-transparent text-slate-400 hover:bg-white/8 hover:text-slate-200'
@@ -358,7 +479,7 @@ export function PlayerControlBar({
                 type="button"
                 popoverTarget={syncPopoverId}
                 title="ปรับจังหวะซิงค์เนื้อร้อง หรือสั่ง AI จับซับคอนเสิร์ตใหม่"
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
+                className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
                   isRealigningLyrics
                     ? 'bg-cyan-500/20 text-cyan-200'
                     : hasCustomOffset || lyricsMode === 'concert'
@@ -502,7 +623,7 @@ export function PlayerControlBar({
                           value={customLyricsText}
                           onChange={(e) => setCustomLyricsText(e.target.value)}
                           placeholder="วางเนื้อเพลงของเวอร์ชันนี้ทีละบรรทัด..."
-                          className="w-full resize-y rounded-lg border border-white/12 bg-[#0d1018] p-2 text-xs text-white placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none"
+                          className="w-full resize-y rounded-lg border border-white/12 bg-[#0d1018] p-2 text-base text-white placeholder:text-slate-500 focus:border-cyan-400/50 focus:outline-none [@media(pointer:fine)]:text-xs"
                         />
                         <button
                           type="button"
@@ -541,7 +662,7 @@ export function PlayerControlBar({
                 onMasterVolumeChange(masterVolume > 0 ? 0 : prevNonZeroVolRef.current || 90)
               }
               aria-label={masterVolume === 0 ? 'เปิดเสียง' : 'ปิดเสียง'}
-              className="flex h-9 w-9 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
             >
               {masterVolume === 0 ? (
                 <VolumeX className="h-4 w-4 text-rose-300" />
@@ -568,7 +689,7 @@ export function PlayerControlBar({
             onClick={onToggleFullscreen}
             aria-label={isFullscreen ? 'ออกจากเต็มจอ' : 'ขยายเต็มจอ'}
             title={isFullscreen ? 'ออกจากเต็มจอ' : 'ขยายวิดีโอเต็มจอ'}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-slate-300 transition hover:bg-white/10 hover:text-white"
           >
             {isFullscreen ? (
               <Minimize2 className="h-4 w-4" />
@@ -580,4 +701,4 @@ export function PlayerControlBar({
       </div>
     </div>
   );
-}
+});

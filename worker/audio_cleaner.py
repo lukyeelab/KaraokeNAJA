@@ -32,6 +32,20 @@ if str(WORKER_DIR) not in sys.path:
 
 from config import resolve_binary  # noqa: E402
 
+DEFAULT_UVR_MODELS_DIR = (WORKER_DIR / ".cache" / "uvr_models").resolve()
+
+
+def _find_local_uvr_model(models_dir: Path, model_filename: str) -> Path | None:
+    direct = models_dir / model_filename
+    if direct.is_file() and direct.stat().st_size > 0:
+        return direct
+    if models_dir.is_dir():
+        target_low = model_filename.lower()
+        for entry in models_dir.iterdir():
+            if entry.is_file() and entry.name.lower() == target_low and entry.stat().st_size > 0:
+                return entry
+    return None
+
 
 def _release_cuda() -> None:
     gc.collect()
@@ -106,7 +120,7 @@ def _resolve_sep_output(out_files: list[str], out_dir: Path, prefer_token: str) 
 def _run_uvr_pass(
     src_wav: Path,
     out_dir: Path,
-    models_dir: Path,
+    models_dir: Path | None,
     model_filename: str,
     single_stem: str,
     batch_size: int = 2,
@@ -114,7 +128,20 @@ def _run_uvr_pass(
     from audio_separator.separator import Separator
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    models_dir.mkdir(parents=True, exist_ok=True)
+    resolved_models_dir = (models_dir or DEFAULT_UVR_MODELS_DIR).resolve()
+    resolved_models_dir.mkdir(parents=True, exist_ok=True)
+
+    local_model_path = _find_local_uvr_model(resolved_models_dir, model_filename)
+    if local_model_path is not None:
+        print(
+            f"[audio-cleaner] Reusing local cached model at {local_model_path} (no download needed)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[audio-cleaner] Model '{model_filename}' not found locally; performing one-time download to {resolved_models_dir}...",
+            flush=True,
+        )
 
     last_exc: Exception | None = None
     for bs in (batch_size, 1) if batch_size > 1 else (1,):
@@ -122,7 +149,7 @@ def _run_uvr_pass(
         try:
             sep = Separator(
                 log_level=logging.WARNING,
-                model_file_dir=str(models_dir),
+                model_file_dir=str(resolved_models_dir),
                 output_dir=str(out_dir),
                 output_format="WAV",
                 output_single_stem=single_stem,
@@ -223,12 +250,13 @@ def _ffmpeg_fallback_clean(src_wav: Path, dest_wav: Path, sample_rate: int) -> d
 def clean_dataset(
     input_dir: Path,
     output_dir: Path,
-    models_dir: Path,
+    models_dir: Path | None = None,
     sample_rate: int = 40000,
     denoise_model: str = "UVR-DeNoise.pth",
     dereverb_model: str = "UVR-De-Echo-Normal.pth",
     fallback_ffmpeg: bool = True,
 ) -> dict[str, Any]:
+    resolved_models_dir = (models_dir or DEFAULT_UVR_MODELS_DIR).resolve()
     wav_files = sorted(input_dir.glob("*.wav"))
     if not wav_files:
         raise FileNotFoundError(f"No WAV files found in {input_dir}")
@@ -280,7 +308,7 @@ def clean_dataset(
                 stage2_denoised = _run_uvr_pass(
                     stage1_hp,
                     work / "pass2_denoise",
-                    models_dir,
+                    resolved_models_dir,
                     denoise_model,
                     "No Noise",
                     batch_size=2,
@@ -291,7 +319,7 @@ def clean_dataset(
                 stage3_dereverbed = _run_uvr_pass(
                     stage2_denoised,
                     work / "pass3_dereverb",
-                    models_dir,
+                    resolved_models_dir,
                     dereverb_model,
                     "No Echo",
                     batch_size=2,
@@ -377,7 +405,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Studio UVR5 De-Noise + De-Reverb cleaner for RVC datasets")
     parser.add_argument("--input-dir", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--models-dir", required=True)
+    parser.add_argument("--models-dir", default=str(DEFAULT_UVR_MODELS_DIR))
     parser.add_argument("--sample-rate", type=int, default=40000)
     parser.add_argument("--denoise-model", default="UVR-DeNoise.pth")
     parser.add_argument("--dereverb-model", default="UVR-De-Echo-Normal.pth")

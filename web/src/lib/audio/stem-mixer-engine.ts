@@ -19,7 +19,7 @@ export interface StemMeterSnapshot {
 export interface MixerEngineState {
   loaded: boolean;
   hasAiVocalLoaded: boolean;
-  engineBackend: 'signalsmith-stretch' | 'web-audio-fallback' | 'idle';
+  engineBackend: 'signalsmith-stretch' | 'web-audio-native' | 'web-audio-fallback' | 'idle';
   audioContextState: AudioContextState | 'uninitialized';
   isPlaying: boolean;
   durationSec: number;
@@ -33,25 +33,44 @@ export interface MixerEngineState {
   lockDrumsPitch: boolean;
 }
 
+type RoutingMode = 'native-bypass' | 'stretch-shared' | 'stretch-drums-delay' | 'stretch-dual';
+
 /**
  * Browser-only 4+1 Channel JBL BandBox Trio Web Audio Engine.
  * - Independent GainNode (0..100%) + Mute/Solo + live RMS AnalyserNode per channel:
  *   `vocals` (original artist), `ai_vocals` (RVC cloned voice), `guitar`, `drums`, `others`
- * - Plays original artist vocals AND cloned AI voice simultaneously (Duet / Harmony / Solo AI)
- * - Synchronized real-time Pitch (±6 semitones) & Tempo (0.75x..1.25x) via SignalsmithStretch AudioWorklet/WASM
- * - Optional "Lock Drums Pitch" so kick/snare stay natural when transposing vocal key
- * - Automatic fallback to standard AudioBufferSourceNode if AudioWorklet is unavailable
+ * - Native-first zero-WASM graph at default pitch=0, tempo=1.0 (`web-audio-native`)
+ * - Lazily pooled live-input SignalsmithStretch AudioWorklet/WASM (max 2 nodes, zero addBuffers duplication)
+ *   engaged only when pitch != 0 or tempo != 1.0, with exact latency compensation & drum phase alignment
+ * - Master headroom (0.85) + protective DynamicsCompressor limiter to eliminate digital clipping/crackling
+ * - Serialized async lifecycle mutations to prevent React effect races and zombie AudioWorklet leaks
  */
 export class StemMixerEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private masterLimiter: DynamicsCompressorNode | null = null;
+  private masterHeadroom: GainNode | null = null;
+  private melodicBus: GainNode | null = null;
+  private drumsBus: GainNode | null = null;
+  private drumsDelay: DelayNode | null = null;
+
   private stemGains: Partial<Record<MixerChannelName, GainNode>> = {};
   private stemAnalysers: Partial<Record<MixerChannelName, AnalyserNode>> = {};
   private analyserScratch = new Float32Array(256);
 
-  private stretchNodes: Partial<Record<MixerChannelName, StretchNode>> = {};
-  private fallbackSources: Partial<Record<MixerChannelName, AudioBufferSourceNode>> = {};
+  private activeSources: Partial<Record<MixerChannelName, AudioBufferSourceNode>> = {};
   private buffers: Partial<Record<MixerChannelName, AudioBuffer>> = {};
+
+  // Lazily created, pooled live-input stretch nodes (at most 2 across entire session)
+  private melodicStretch: StretchNode | null = null;
+  private drumsStretch: StretchNode | null = null;
+  private melodicStretchCheaper: boolean | null = null;
+  private drumsStretchCheaper: boolean | null = null;
+  private melodicStretchLatencySec = 0;
+  private activeLatencySec = 0;
+  private stretchUnavailable = false;
+  private preferCheaperStretch = false;
+  private routingMode: RoutingMode = 'native-bypass';
 
   private backend: MixerEngineState['engineBackend'] = 'idle';
   private durationSec = 0;
@@ -85,29 +104,95 @@ export class StemMixerEngine {
   private tempoRate = 1.0;
   private lockDrumsPitch = true;
 
+  private opChain: Promise<unknown> = Promise.resolve();
+  private loadGeneration = 0;
+  private disposed = false;
+
   private onEndedCallback: (() => void) | null = null;
   private endedWatcherTimer: ReturnType<typeof setInterval> | null = null;
+  private needsGestureResume = false;
+  private gestureResumeHandler: (() => void) | null = null;
 
   getAudioContext(): AudioContext {
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-      this.masterGain = this.ctx.createGain();
+      try {
+        this.ctx = new AudioCtx({ latencyHint: 'playback' });
+      } catch {
+        this.ctx = new AudioCtx();
+      }
+
+      const ctx = this.ctx;
+      ctx.onstatechange = () => {
+        if (!this.ctx || this.disposed) return;
+        const state = this.ctx.state as string; // 'interrupted' occurs on iOS Safari
+        if ((state === 'interrupted' || state === 'suspended') && this.isPlaying) {
+          this.needsGestureResume = true;
+          void this.ctx
+            .resume()
+            .then(() => {
+              if (this.ctx?.state === 'running') {
+                this.needsGestureResume = false;
+              }
+            })
+            .catch(() => {});
+        } else if (state === 'running') {
+          this.needsGestureResume = false;
+        }
+      };
+
+      this.attachGestureRecovery();
+
+      // Master safety chain:
+      // stemGain -> stemAnalyser -> melodicBus / drumsBus -> [bypass | StretchNode] ->
+      // masterHeadroom (0.85) -> masterLimiter (-3dB) -> masterGain -> destination
+      this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.masterVolume / 100;
-      this.masterGain.connect(this.ctx.destination);
+      this.masterGain.connect(ctx.destination);
+
+      this.masterLimiter = ctx.createDynamicsCompressor();
+      this.masterLimiter.threshold.value = -3;
+      this.masterLimiter.knee.value = 6;
+      this.masterLimiter.ratio.value = 12;
+      this.masterLimiter.attack.value = 0.003;
+      this.masterLimiter.release.value = 0.12;
+      this.masterLimiter.connect(this.masterGain);
+
+      this.masterHeadroom = ctx.createGain();
+      this.masterHeadroom.gain.value = 0.85;
+      this.masterHeadroom.connect(this.masterLimiter);
+
+      this.melodicBus = ctx.createGain();
+      this.melodicBus.channelCount = 2;
+      this.melodicBus.channelCountMode = 'explicit';
+      this.melodicBus.channelInterpretation = 'speakers';
+
+      this.drumsBus = ctx.createGain();
+      this.drumsBus.channelCount = 2;
+      this.drumsBus.channelCountMode = 'explicit';
+      this.drumsBus.channelInterpretation = 'speakers';
+
+      this.drumsDelay = ctx.createDelay(1.0);
+      this.drumsDelay.delayTime.value = 0;
+
+      this.melodicBus.connect(this.masterHeadroom);
+      this.drumsBus.connect(this.masterHeadroom);
+      this.routingMode = 'native-bypass';
+      this.activeLatencySec = 0;
 
       for (const ch of MIXER_CHANNELS) {
-        const gain = this.ctx.createGain();
-        const analyser = this.ctx.createAnalyser();
+        const gain = ctx.createGain();
+        const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.72;
         gain.connect(analyser);
-        analyser.connect(this.masterGain);
+        analyser.connect(ch === 'drums' ? this.drumsBus : this.melodicBus);
         this.stemGains[ch] = gain;
         this.stemAnalysers[ch] = analyser;
       }
+
       this.applyGains();
     }
     return this.ctx;
@@ -117,80 +202,94 @@ export class StemMixerEngine {
     this.onEndedCallback = cb;
   }
 
-  async loadBuffers(stems: Record<StemName, AudioBuffer>): Promise<MixerEngineState> {
-    const ctx = this.getAudioContext();
-    await this.stopInternal();
-
-    // Clear previous AI vocal track on track switch
-    const prevAiNode = this.stretchNodes.ai_vocals;
-    if (prevAiNode) {
-      try {
-        await prevAiNode.stop();
-        prevAiNode.disconnect();
-      } catch {
-        // ignore cleanup errors
-      }
-    }
-    delete this.stretchNodes.ai_vocals;
-    this.buffers = { ...stems };
-    this.levels.ai_vocals = 0;
-    this.muted.ai_vocals = false;
-    this.solo.ai_vocals = false;
-
-    this.durationSec = Math.max(
-      stems.vocals.duration,
-      stems.guitar.duration,
-      stems.drums.duration,
-      stems.others.duration
-    );
-    this.anchorInputSec = 0;
-    this.anchorCtxTime = ctx.currentTime;
-
-    // Try SignalsmithStretch AudioWorklet/WASM first for independent Pitch + Tempo
-    try {
-      for (const stem of STEM_NAMES) {
-        const oldNode = this.stretchNodes[stem];
-        if (oldNode) {
-          try {
-            await oldNode.stop();
-            oldNode.disconnect();
-          } catch {
-            // ignore cleanup errors
-          }
+  setPreferCheaperStretch(prefer: boolean): void {
+    if (this.preferCheaperStretch === prefer) return;
+    this.preferCheaperStretch = prefer;
+    if (this.melodicStretch || this.drumsStretch) {
+      void this.enqueueOp(async () => {
+        if (this.disposed) return;
+        await this.reconfigurePooledStretchNodes();
+        if (this.backend === 'signalsmith-stretch') {
+          await this.applyAudioRouting();
         }
-
-        this.stretchNodes[stem] = await this.createStretchNode(ctx, stem, stems[stem]);
-      }
-      this.backend = 'signalsmith-stretch';
-    } catch {
-      // Fallback: standard Web Audio AudioBufferSourceNode
-      this.stretchNodes = {};
-      this.backend = 'web-audio-fallback';
+      });
     }
-
-    this.applyGains();
-    return this.getState();
   }
 
   /**
    * Decodes 4 stem blobs into Web Audio AudioBuffers using the active AudioContext
-   * WITHOUT touching currently playing nodes or buffers (safe for background RAM pre-decode!).
+   * WITHOUT touching currently playing nodes or buffers (safe for background RAM pre-decode).
    */
-  async decodeBlobsToBuffers(blobs: Record<StemName, Blob>): Promise<Record<StemName, AudioBuffer>> {
+  async decodeBlobsToBuffers(
+    blobs: Record<StemName, Blob>,
+    opts?: { sequential?: boolean }
+  ): Promise<Record<StemName, AudioBuffer>> {
     const ctx = this.getAudioContext();
+    if (opts?.sequential) {
+      const out = {} as Record<StemName, AudioBuffer>;
+      for (let i = 0; i < STEM_NAMES.length; i++) {
+        const stem = STEM_NAMES[i];
+        out[stem] = await this.decodeBlobToBuffer(ctx, blobs[stem]);
+        if (i < STEM_NAMES.length - 1) {
+          await new Promise<void>((r) => setTimeout(r, 0));
+        }
+      }
+      return out;
+    }
+
     const decodedEntries = await Promise.all(
       STEM_NAMES.map(async (stem) => {
-        const ab = await blobs[stem].arrayBuffer();
-        const decoded = await ctx.decodeAudioData(ab.slice(0));
+        const decoded = await this.decodeBlobToBuffer(ctx, blobs[stem]);
         return [stem, decoded] as const;
       })
     );
     return Object.fromEntries(decodedEntries) as Record<StemName, AudioBuffer>;
   }
 
-  async loadBlobs(blobs: Record<StemName, Blob>): Promise<MixerEngineState> {
-    const map = await this.decodeBlobsToBuffers(blobs);
-    return this.loadBuffers(map);
+  loadBuffers(stems: Record<StemName, AudioBuffer>): Promise<MixerEngineState> {
+    const gen = ++this.loadGeneration;
+    return this.enqueueOp(() => this.loadBuffersInternal(stems, gen));
+  }
+
+  loadBlobs(
+    blobs: Record<StemName, Blob>,
+    opts?: { sequential?: boolean }
+  ): Promise<MixerEngineState> {
+    const gen = ++this.loadGeneration;
+    return this.enqueueOp(async () => {
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
+      }
+      const ctx = this.getAudioContext();
+      let map: Record<StemName, AudioBuffer>;
+      if (opts?.sequential) {
+        const out = {} as Record<StemName, AudioBuffer>;
+        for (let i = 0; i < STEM_NAMES.length; i++) {
+          if (this.disposed || gen !== this.loadGeneration) {
+            return this.getState();
+          }
+          const stem = STEM_NAMES[i];
+          out[stem] = await this.decodeBlobToBuffer(ctx, blobs[stem]);
+          if (i < STEM_NAMES.length - 1) {
+            await new Promise<void>((r) => setTimeout(r, 0));
+          }
+        }
+        map = out;
+      } else {
+        const decodedEntries = await Promise.all(
+          STEM_NAMES.map(async (stem) => {
+            const decoded = await this.decodeBlobToBuffer(ctx, blobs[stem]);
+            return [stem, decoded] as const;
+          })
+        );
+        map = Object.fromEntries(decodedEntries) as Record<StemName, AudioBuffer>;
+      }
+
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
+      }
+      return this.loadBuffersInternal(map, gen);
+    });
   }
 
   /**
@@ -198,151 +297,87 @@ export class StemMixerEngine {
    * without touching the original artist `vocals` channel — enabling simultaneous Duet
    * or instant solo switching with sample-accurate phase alignment.
    */
-  async setAiVocalBlob(blob: Blob): Promise<MixerEngineState> {
-    const ctx = this.getAudioContext();
-    const ab = await blob.arrayBuffer();
-    const decoded = await ctx.decodeAudioData(ab.slice(0));
-
-    this.buffers.ai_vocals = decoded;
-    this.durationSec = Math.max(this.durationSec, decoded.duration);
-
-    if (this.backend === 'signalsmith-stretch') {
-      const oldNode = this.stretchNodes.ai_vocals;
-      const newNode = await this.createStretchNode(ctx, 'ai_vocals', decoded);
-      if (oldNode) {
-        try {
-          await oldNode.stop();
-          oldNode.disconnect();
-        } catch {
-          // ignore cleanup errors
-        }
+  setAiVocalBlob(blob: Blob): Promise<MixerEngineState> {
+    const gen = this.loadGeneration;
+    return this.enqueueOp(async () => {
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
       }
-      this.stretchNodes.ai_vocals = newNode;
+      const ctx = this.getAudioContext();
+      const decoded = await this.decodeBlobToBuffer(ctx, blob);
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
+      }
 
-      if (this.isPlaying) {
-        const resumePos = this.getCurrentTime();
-        const startAt = ctx.currentTime + 0.03;
+      this.buffers.ai_vocals = decoded;
+      this.durationSec = Math.max(this.durationSec, decoded.duration);
+
+      if (this.isPlaying && this.backend !== 'idle') {
+        const resumePos = this.getRawSourceTime();
+        const startAt = ctx.currentTime + 0.02;
         this.anchorInputSec = resumePos;
         this.anchorCtxTime = startAt;
-        await Promise.all(
-          MIXER_CHANNELS.map((ch) => {
-            const n = this.stretchNodes[ch];
-            if (!n) return Promise.resolve();
-            const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
-            return n.schedule({
-              output: startAt,
-              active: true,
-              input: resumePos,
-              rate: this.tempoRate,
-              semitones: semi,
-            });
-          })
-        );
+        this.stopActiveSources();
+        this.startActiveSources(startAt, resumePos);
       }
-    } else if (this.backend === 'web-audio-fallback' && this.isPlaying) {
-      const resumePos = this.getCurrentTime();
-      const startAt = ctx.currentTime + 0.02;
-      this.anchorInputSec = resumePos;
-      this.anchorCtxTime = startAt;
-      this.stopFallbackSources();
-      this.startFallbackSources(startAt, resumePos);
-    }
 
-    if (this.levels.ai_vocals === 0) {
-      this.levels.ai_vocals = 100;
-    }
-    this.muted.ai_vocals = false;
-    this.applyGains();
-    return this.getState();
+      if (this.levels.ai_vocals === 0) {
+        this.levels.ai_vocals = 100;
+      }
+      this.muted.ai_vocals = false;
+      this.applyGains();
+      return this.getState();
+    });
   }
 
-  async clearAiVocal(): Promise<MixerEngineState> {
-    const node = this.stretchNodes.ai_vocals;
-    if (node) {
-      try {
-        await node.stop();
-        node.disconnect();
-      } catch {
-        // ignore
+  clearAiVocal(): Promise<MixerEngineState> {
+    return this.enqueueOp(async () => {
+      const src = this.activeSources.ai_vocals;
+      if (src) {
+        this.stopSourceNode(src);
+        delete this.activeSources.ai_vocals;
       }
-      delete this.stretchNodes.ai_vocals;
-    }
-    const fb = this.fallbackSources.ai_vocals;
-    if (fb) {
-      try {
-        fb.stop();
-        fb.disconnect();
-      } catch {
-        // ignore
-      }
-      delete this.fallbackSources.ai_vocals;
-    }
-    delete this.buffers.ai_vocals;
-    this.levels.ai_vocals = 0;
-    this.muted.ai_vocals = false;
-    this.solo.ai_vocals = false;
-    this.applyGains();
-    return this.getState();
+      delete this.buffers.ai_vocals;
+      this.levels.ai_vocals = 0;
+      this.muted.ai_vocals = false;
+      this.solo.ai_vocals = false;
+      this.applyGains();
+      return this.getState();
+    });
   }
 
-  async replaceStemBlob(stem: StemName, blob: Blob): Promise<MixerEngineState> {
-    const ctx = this.getAudioContext();
-    const ab = await blob.arrayBuffer();
-    const decoded = await ctx.decodeAudioData(ab.slice(0));
-
-    this.buffers[stem] = decoded;
-    this.durationSec = Math.max(this.durationSec, decoded.duration);
-
-    if (this.backend === 'signalsmith-stretch') {
-      const oldNode = this.stretchNodes[stem];
-      const newNode = await this.createStretchNode(ctx, stem, decoded);
-      if (oldNode) {
-        try {
-          await oldNode.stop();
-          oldNode.disconnect();
-        } catch {
-          // ignore cleanup errors
-        }
+  replaceStemBlob(stem: StemName, blob: Blob): Promise<MixerEngineState> {
+    const gen = this.loadGeneration;
+    return this.enqueueOp(async () => {
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
       }
-      this.stretchNodes[stem] = newNode;
+      const ctx = this.getAudioContext();
+      const decoded = await this.decodeBlobToBuffer(ctx, blob);
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
+      }
 
-      if (this.isPlaying) {
-        const resumePos = this.getCurrentTime();
-        const startAt = ctx.currentTime + 0.03;
+      this.buffers[stem] = decoded;
+      this.durationSec = Math.max(this.durationSec, decoded.duration);
+
+      if (this.isPlaying && this.backend !== 'idle') {
+        const resumePos = this.getRawSourceTime();
+        const startAt = ctx.currentTime + 0.02;
         this.anchorInputSec = resumePos;
         this.anchorCtxTime = startAt;
-        await Promise.all(
-          MIXER_CHANNELS.map((ch) => {
-            const n = this.stretchNodes[ch];
-            if (!n) return Promise.resolve();
-            const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
-            return n.schedule({
-              output: startAt,
-              active: true,
-              input: resumePos,
-              rate: this.tempoRate,
-              semitones: semi,
-            });
-          })
-        );
+        this.stopActiveSources();
+        this.startActiveSources(startAt, resumePos);
       }
-    } else if (this.backend === 'web-audio-fallback' && this.isPlaying) {
-      const resumePos = this.getCurrentTime();
-      const startAt = ctx.currentTime + 0.02;
-      this.anchorInputSec = resumePos;
-      this.anchorCtxTime = startAt;
-      this.stopFallbackSources();
-      this.startFallbackSources(startAt, resumePos);
-    }
 
-    this.applyGains();
-    return this.getState();
+      this.applyGains();
+      return this.getState();
+    });
   }
 
   async loadSingleFileAsDemoSplit(file: File): Promise<MixerEngineState> {
     const ctx = this.getAudioContext();
-    const ab = await file.arrayBuffer();
-    const decoded = await ctx.decodeAudioData(ab.slice(0));
+    const decoded = await this.decodeBlobToBuffer(ctx, file);
     const silent = ctx.createBuffer(decoded.numberOfChannels, decoded.length, decoded.sampleRate);
     return this.loadBuffers({
       vocals: silent,
@@ -354,7 +389,10 @@ export class StemMixerEngine {
 
   async unlockAudio(): Promise<boolean> {
     const ctx = this.getAudioContext();
-    if (ctx.state === 'running') return true;
+    if (ctx.state === 'running') {
+      this.needsGestureResume = false;
+      return true;
+    }
     try {
       await Promise.race([
         ctx.resume(),
@@ -363,79 +401,56 @@ export class StemMixerEngine {
     } catch {
       // Autoplay blocked until user gesture
     }
-    return (ctx.state as AudioContextState) === 'running';
+    const running = (ctx.state as AudioContextState) === 'running';
+    if (running) {
+      this.needsGestureResume = false;
+    }
+    return running;
   }
 
-  async unload(): Promise<void> {
-    await this.stopInternal();
-    for (const ch of MIXER_CHANNELS) {
-      const node = this.stretchNodes[ch];
-      if (node) {
-        try {
-          await node.stop();
-          node.disconnect();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    this.stretchNodes = {};
-    this.buffers = {};
-    this.levels.ai_vocals = 0;
-    this.muted.ai_vocals = false;
-    this.solo.ai_vocals = false;
-    this.backend = 'idle';
-    this.durationSec = 0;
-    this.anchorInputSec = 0;
+  unload(): Promise<void> {
+    this.loadGeneration++;
+    return this.enqueueOp(() => this.unloadInternal());
   }
 
   async play(): Promise<boolean> {
-    if (this.backend === 'idle') return false;
-    if (this.isPlaying) return true;
-    const unlocked = await this.unlockAudio();
-    const ctx = this.getAudioContext();
-    if (!unlocked || ctx.state !== 'running') {
-      return false;
-    }
+    return this.enqueueOp(async () => {
+      if (this.disposed || this.backend === 'idle') return false;
+      if (this.isPlaying) return true;
+      const unlocked = await this.unlockAudio();
+      const ctx = this.getAudioContext();
+      if (!unlocked || ctx.state !== 'running') {
+        return false;
+      }
 
-    if (this.anchorInputSec >= this.durationSec - 0.05) {
-      this.anchorInputSec = 0;
-    }
+      if (this.anchorInputSec >= this.durationSec - 0.05) {
+        this.anchorInputSec = 0;
+      }
 
-    const startAt = ctx.currentTime + 0.04;
-    this.anchorCtxTime = startAt;
-    this.isPlaying = true;
+      await this.applyAudioRouting();
 
-    // Ensure masterGain is cleanly restored (prevents leftover fade-in automation sticking low)
-    if (this.masterGain) {
-      const targetGain = Math.max(0, Math.min(1, this.masterVolume / 100));
-      const now = ctx.currentTime;
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
-      this.masterGain.gain.linearRampToValueAtTime(targetGain, startAt + 0.02);
-    }
+      const startAt = ctx.currentTime + 0.04;
+      this.anchorCtxTime = startAt;
+      this.isPlaying = true;
 
-    if (this.backend === 'signalsmith-stretch') {
-      await Promise.all(
-        MIXER_CHANNELS.map((ch) => {
-          const node = this.stretchNodes[ch];
-          if (!node) return Promise.resolve();
-          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
-          return node.schedule({
-            output: startAt,
-            active: true,
-            input: this.anchorInputSec,
-            rate: this.tempoRate,
-            semitones: semi,
-          });
-        })
-      );
-    } else {
-      this.startFallbackSources(startAt, this.anchorInputSec);
-    }
+      // Ensure masterGain is cleanly restored (prevents leftover fade-in automation sticking low)
+      if (this.masterGain) {
+        const targetGain = Math.max(0, Math.min(1, this.masterVolume / 100));
+        const now = ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
+        this.masterGain.gain.linearRampToValueAtTime(targetGain, startAt + 0.02);
+      }
 
-    this.startEndedWatcher();
-    return true;
+      if (this.backend === 'signalsmith-stretch') {
+        await this.activateStretchNodes(Math.max(ctx.currentTime, startAt - 0.01));
+      }
+
+      this.stopActiveSources();
+      this.startActiveSources(startAt, this.anchorInputSec);
+      this.startEndedWatcher();
+      return true;
+    });
   }
 
   /**
@@ -447,109 +462,68 @@ export class StemMixerEngine {
     getFreshTimeSec: () => number,
     fadeInMs = 180
   ): Promise<{ started: boolean; handoffSec: number }> {
-    if (this.backend === 'idle') return { started: false, handoffSec: 0 };
-    const unlocked = await this.unlockAudio();
-    const ctx = this.getAudioContext();
-    if (!unlocked || ctx.state !== 'running') {
-      return { started: false, handoffSec: Math.max(0, getFreshTimeSec()) };
-    }
+    return this.enqueueOp(async () => {
+      if (this.disposed || this.backend === 'idle') {
+        return { started: false, handoffSec: 0 };
+      }
+      const unlocked = await this.unlockAudio();
+      const ctx = this.getAudioContext();
+      if (!unlocked || ctx.state !== 'running') {
+        return { started: false, handoffSec: Math.max(0, getFreshTimeSec()) };
+      }
 
-    if (this.isPlaying) {
-      return { started: true, handoffSec: this.getCurrentTime() };
-    }
+      if (this.isPlaying) {
+        return { started: true, handoffSec: this.getCurrentTime() };
+      }
 
-    const leadSec = 0.045;
-    const liveSec = Math.max(0, getFreshTimeSec());
-    const maxStart = Math.max(0, this.durationSec - 0.1);
-    const handoffSec = Math.max(0, Math.min(maxStart, liveSec > 0.05 ? liveSec + leadSec : 0));
+      await this.applyAudioRouting();
 
-    const startAt = ctx.currentTime + leadSec;
-    this.anchorInputSec = handoffSec;
-    this.anchorCtxTime = startAt;
-    this.isPlaying = true;
+      const leadSec = 0.045;
+      const liveSec = Math.max(0, getFreshTimeSec());
+      const maxStart = Math.max(0, this.durationSec - 0.1);
+      const handoffSec = Math.max(0, Math.min(maxStart, liveSec > 0.05 ? liveSec + leadSec : 0));
 
-    const targetGain = Math.max(0.0001, Math.min(1, this.masterVolume / 100));
-    if (this.masterGain) {
-      const now = ctx.currentTime;
-      const fadeSec = Math.max(0.02, fadeInMs / 1000);
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setValueAtTime(0.0001, now);
-      this.masterGain.gain.setValueAtTime(0.0001, startAt);
-      this.masterGain.gain.linearRampToValueAtTime(targetGain, startAt + fadeSec);
-    }
+      const startAt = ctx.currentTime + leadSec;
+      this.anchorInputSec = handoffSec;
+      this.anchorCtxTime = startAt;
+      this.isPlaying = true;
 
-    if (this.backend === 'signalsmith-stretch') {
-      await Promise.all(
-        MIXER_CHANNELS.map((ch) => {
-          const node = this.stretchNodes[ch];
-          if (!node) return Promise.resolve();
-          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
-          return node.schedule({
-            output: startAt,
-            active: true,
-            input: handoffSec,
-            rate: this.tempoRate,
-            semitones: semi,
-          });
-        })
-      );
-    } else {
-      this.startFallbackSources(startAt, handoffSec);
-    }
+      const targetGain = Math.max(0.0001, Math.min(1, this.masterVolume / 100));
+      if (this.masterGain) {
+        const now = ctx.currentTime;
+        const fadeSec = Math.max(0.02, fadeInMs / 1000);
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setValueAtTime(0.0001, now);
+        this.masterGain.gain.setValueAtTime(0.0001, startAt);
+        this.masterGain.gain.linearRampToValueAtTime(targetGain, startAt + fadeSec);
+      }
 
-    this.startEndedWatcher();
-    return { started: true, handoffSec };
+      if (this.backend === 'signalsmith-stretch') {
+        await this.activateStretchNodes(Math.max(ctx.currentTime, startAt - 0.01));
+      }
+
+      this.stopActiveSources();
+      this.startActiveSources(startAt, handoffSec);
+      this.startEndedWatcher();
+      return { started: true, handoffSec };
+    });
   }
 
   async pause(): Promise<void> {
-    if (!this.isPlaying || !this.ctx) return;
-    this.anchorInputSec = this.getCurrentTime();
-    this.isPlaying = false;
-    this.stopEndedWatcher();
-
-    if (this.backend === 'signalsmith-stretch') {
-      const now = this.ctx.currentTime;
-      await Promise.all(
-        MIXER_CHANNELS.map((ch) => {
-          const node = this.stretchNodes[ch];
-          if (!node) return Promise.resolve();
-          return node.schedule({ output: now, active: false });
-        })
-      );
-    } else {
-      this.stopFallbackSources();
-    }
+    return this.enqueueOp(() => this.pauseInternal());
   }
 
   async seek(targetSec: number): Promise<void> {
-    const clamped = Math.max(0, Math.min(this.durationSec, targetSec));
-    this.anchorInputSec = clamped;
-    if (!this.ctx) return;
+    return this.enqueueOp(async () => {
+      const clamped = Math.max(0, Math.min(this.durationSec, targetSec));
+      this.anchorInputSec = clamped;
+      if (!this.ctx || !this.isPlaying) return;
 
-    if (!this.isPlaying) return;
-
-    const startAt = this.ctx.currentTime + 0.02;
-    this.anchorCtxTime = startAt;
-
-    if (this.backend === 'signalsmith-stretch') {
-      await Promise.all(
-        MIXER_CHANNELS.map((ch) => {
-          const node = this.stretchNodes[ch];
-          if (!node) return Promise.resolve();
-          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
-          return node.schedule({
-            output: startAt,
-            active: true,
-            input: clamped,
-            rate: this.tempoRate,
-            semitones: semi,
-          });
-        })
-      );
-    } else {
-      this.stopFallbackSources();
-      this.startFallbackSources(startAt, clamped);
-    }
+      const startAt = this.ctx.currentTime + 0.02;
+      this.anchorCtxTime = startAt;
+      this.stopActiveSources();
+      this.startActiveSources(startAt, clamped);
+    });
   }
 
   setStemLevel(channel: MixerChannelName, value: number): void {
@@ -557,9 +531,17 @@ export class StemMixerEngine {
     this.applyGains();
   }
 
+  setChannelLevel(channel: MixerChannelName, value: number): void {
+    this.setStemLevel(channel, value);
+  }
+
   setMuted(channel: MixerChannelName, isMuted: boolean): void {
     this.muted[channel] = isMuted;
     this.applyGains();
+  }
+
+  setChannelMuted(channel: MixerChannelName, isMuted: boolean): void {
+    this.setMuted(channel, isMuted);
   }
 
   toggleMute(channel: MixerChannelName): void {
@@ -572,6 +554,11 @@ export class StemMixerEngine {
     this.applyGains();
   }
 
+  setChannelSolo(channel: MixerChannelName, isSolo: boolean): void {
+    this.solo[channel] = isSolo;
+    this.applyGains();
+  }
+
   setMasterVolume(value: number): void {
     this.masterVolume = Math.max(0, Math.min(100, Math.round(value)));
     if (this.masterGain && this.ctx) {
@@ -580,57 +567,78 @@ export class StemMixerEngine {
   }
 
   async setPitch(semitones: number): Promise<void> {
-    this.pitchSemitones = Math.max(-6, Math.min(6, Math.round(semitones)));
-    await this.syncPitchTempoLive();
+    const next = Math.max(-6, Math.min(6, Math.round(semitones)));
+    return this.enqueueOp(async () => {
+      this.pitchSemitones = next;
+      await this.syncPitchTempoLive();
+    });
   }
 
   async setTempo(rate: number): Promise<void> {
     const clamped = Math.max(0.75, Math.min(1.25, Math.round(rate * 20) / 20));
-    if (this.isPlaying && this.ctx) {
-      this.anchorInputSec = this.getCurrentTime();
-      this.anchorCtxTime = this.ctx.currentTime;
-    }
-    this.tempoRate = clamped;
-    await this.syncPitchTempoLive();
+    return this.enqueueOp(async () => {
+      if (this.isPlaying && this.ctx) {
+        this.anchorInputSec = this.getRawSourceTime();
+        this.anchorCtxTime = this.ctx.currentTime;
+      }
+      this.tempoRate = clamped;
+      await this.syncPitchTempoLive();
+    });
   }
 
   async setLockDrumsPitch(locked: boolean): Promise<void> {
-    this.lockDrumsPitch = locked;
-    await this.syncPitchTempoLive();
+    return this.enqueueOp(async () => {
+      this.lockDrumsPitch = locked;
+      await this.syncPitchTempoLive();
+    });
   }
 
   async resetAll(): Promise<void> {
-    this.levels = {
-      vocals: 100,
-      ai_vocals: this.buffers.ai_vocals ? 100 : 0,
-      guitar: 100,
-      drums: 100,
-      others: 100,
-    };
-    this.muted = {
-      vocals: false,
-      ai_vocals: false,
-      guitar: false,
-      drums: false,
-      others: false,
-    };
-    this.solo = {
-      vocals: false,
-      ai_vocals: false,
-      guitar: false,
-      drums: false,
-      others: false,
-    };
-    this.pitchSemitones = 0;
-    this.tempoRate = 1.0;
-    this.applyGains();
-    await this.syncPitchTempoLive();
+    return this.enqueueOp(async () => {
+      this.levels = {
+        vocals: 100,
+        ai_vocals: this.buffers.ai_vocals ? 100 : 0,
+        guitar: 100,
+        drums: 100,
+        others: 100,
+      };
+      this.muted = {
+        vocals: false,
+        ai_vocals: false,
+        guitar: false,
+        drums: false,
+        others: false,
+      };
+      this.solo = {
+        vocals: false,
+        ai_vocals: false,
+        guitar: false,
+        drums: false,
+        others: false,
+      };
+      if (this.isPlaying && this.ctx) {
+        this.anchorInputSec = this.getRawSourceTime();
+        this.anchorCtxTime = this.ctx.currentTime;
+      }
+      this.pitchSemitones = 0;
+      this.tempoRate = 1.0;
+      this.applyGains();
+      await this.syncPitchTempoLive();
+    });
+  }
+
+  isPlayingNow(): boolean {
+    return this.isPlaying;
+  }
+
+  getDurationSec(): number {
+    return this.durationSec;
   }
 
   getCurrentTime(): number {
     if (!this.ctx || !this.isPlaying) return this.anchorInputSec;
-    const elapsed = Math.max(0, this.ctx.currentTime - this.anchorCtxTime);
-    return Math.min(this.durationSec, this.anchorInputSec + elapsed * this.tempoRate);
+    const raw = this.getRawSourceTime() - this.activeLatencySec;
+    return Math.max(0, Math.min(this.durationSec, raw));
   }
 
   getMeterLevels(): StemMeterSnapshot {
@@ -677,69 +685,413 @@ export class StemMixerEngine {
     };
   }
 
-  async dispose(): Promise<void> {
-    await this.stopInternal();
-    if (this.ctx) {
-      await this.ctx.close().catch(() => {});
-      this.ctx = null;
-    }
+  dispose(): Promise<void> {
+    this.loadGeneration++;
+    this.disposed = true;
+    return this.enqueueOp(async () => {
+      await this.stopInternal();
+      this.detachGestureRecovery();
+
+      await this.disposeStretchNode(this.melodicStretch);
+      await this.disposeStretchNode(this.drumsStretch);
+      this.melodicStretch = null;
+      this.drumsStretch = null;
+      this.melodicStretchCheaper = null;
+      this.drumsStretchCheaper = null;
+      this.melodicStretchLatencySec = 0;
+      this.activeLatencySec = 0;
+
+      this.buffers = {};
+      this.stemGains = {};
+      this.stemAnalysers = {};
+      this.melodicBus = null;
+      this.drumsBus = null;
+      this.drumsDelay = null;
+      this.masterHeadroom = null;
+      this.masterLimiter = null;
+      this.masterGain = null;
+      this.backend = 'idle';
+      this.durationSec = 0;
+      this.anchorInputSec = 0;
+
+      if (this.ctx) {
+        this.ctx.onstatechange = null;
+        await this.ctx.close().catch(() => {});
+        this.ctx = null;
+      }
+    });
   }
 
-  private async createStretchNode(
-    ctx: AudioContext,
-    channel: MixerChannelName,
-    buf: AudioBuffer
-  ): Promise<StretchNode> {
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opChain.then(fn, fn);
+    this.opChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private withTimeout<T>(promise: Promise<T>, ms = 150): Promise<T | undefined> {
+    return Promise.race([
+      promise.catch(() => undefined),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), ms)),
+    ]);
+  }
+
+  private async decodeBlobToBuffer(ctx: AudioContext, blob: Blob): Promise<AudioBuffer> {
+    const ab = await blob.arrayBuffer();
+    return ctx.decodeAudioData(ab);
+  }
+
+  private getRawSourceTime(): number {
+    if (!this.ctx || !this.isPlaying) return this.anchorInputSec;
+    const elapsed = Math.max(0, this.ctx.currentTime - this.anchorCtxTime);
+    return Math.min(this.durationSec, this.anchorInputSec + elapsed * this.tempoRate);
+  }
+
+  private needsStretch(): boolean {
+    return this.pitchSemitones !== 0 || Math.abs(this.tempoRate - 1.0) >= 0.001;
+  }
+
+  private getTempoPitchCompensation(): number {
+    return -12 * Math.log2(this.tempoRate);
+  }
+
+  private async loadBuffersInternal(
+    stems: Record<StemName, AudioBuffer>,
+    gen: number
+  ): Promise<MixerEngineState> {
+    if (this.disposed || gen !== this.loadGeneration) {
+      return this.getState();
+    }
+    const ctx = this.getAudioContext();
+    await this.stopInternal();
+
+    if (this.disposed || gen !== this.loadGeneration) {
+      return this.getState();
+    }
+
+    this.buffers = { ...stems };
+    this.levels.ai_vocals = 0;
+    this.muted.ai_vocals = false;
+    this.solo.ai_vocals = false;
+
+    this.durationSec = Math.max(
+      stems.vocals.duration,
+      stems.guitar.duration,
+      stems.drums.duration,
+      stems.others.duration
+    );
+    this.anchorInputSec = 0;
+    this.anchorCtxTime = ctx.currentTime;
+
+    // Default native-first backend; applyAudioRouting() will engage live stretch only if pitch/tempo != default
+    this.backend = 'web-audio-native';
+    await this.applyAudioRouting();
+    this.applyGains();
+    return this.getState();
+  }
+
+  private async unloadInternal(): Promise<void> {
+    await this.stopInternal();
+    this.connectNativeBypass();
+    this.buffers = {};
+    this.levels.ai_vocals = 0;
+    this.muted.ai_vocals = false;
+    this.solo.ai_vocals = false;
+    this.backend = 'idle';
+    this.durationSec = 0;
+    this.anchorInputSec = 0;
+    this.activeLatencySec = 0;
+    this.applyGains();
+  }
+
+  private async pauseInternal(): Promise<void> {
+    if (!this.isPlaying || !this.ctx) return;
+    this.anchorInputSec = this.getCurrentTime();
+    this.isPlaying = false;
+    this.stopEndedWatcher();
+    this.stopActiveSources();
+    await this.stopStretchNodes();
+  }
+
+  private async createLiveStretchNode(ctx: AudioContext): Promise<StretchNode> {
     const mod = await import('signalsmith-stretch');
     const SignalsmithStretch = mod.default;
 
-    // MUST keep numberOfInputs: 1 (SignalsmithStretch default) so inputList[0] is []
-    // rather than undefined inside WasmProcessor.process() when inactive.
+    // Live-input stereo AudioWorkletNode (NO addBuffers — zero PCM buffer duplication)
     const node = await SignalsmithStretch(ctx, {
       numberOfInputs: 1,
       numberOfOutputs: 1,
       outputChannelCount: [2],
     });
     node.onprocessorerror = () => {
-      void this.fallbackToWebAudioOnError();
+      void this.handleStretchProcessorError();
     };
-    node.connect(this.stemGains[channel]!);
-
-    const ch0 = buf.getChannelData(0);
-    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : ch0;
-    await node.addBuffers([new Float32Array(ch0), new Float32Array(ch1)]);
+    await this.configureStretchNode(node);
     return node;
   }
 
-  private async fallbackToWebAudioOnError(): Promise<void> {
-    if (this.backend !== 'signalsmith-stretch') return;
-    const wasPlaying = this.isPlaying;
-    const curPos = this.getCurrentTime();
-    this.backend = 'web-audio-fallback';
-
-    for (const ch of MIXER_CHANNELS) {
-      const node = this.stretchNodes[ch];
-      if (node) {
-        try {
-          node.disconnect();
-        } catch {
-          // ignore
-        }
-      }
+  private async configureStretchNode(node: StretchNode): Promise<void> {
+    if (this.preferCheaperStretch) {
+      await node.configure({ preset: 'cheaper', blockMs: 0, splitComputation: true });
+    } else {
+      await node.configure({ blockMs: 100, intervalMs: 40, splitComputation: true });
     }
-    this.stretchNodes = {};
+  }
 
-    if (wasPlaying && this.ctx) {
-      const startAt = this.ctx.currentTime + 0.02;
-      this.anchorInputSec = curPos;
-      this.anchorCtxTime = startAt;
-      this.stopFallbackSources();
-      this.startFallbackSources(startAt, curPos);
+  private async reconfigurePooledStretchNodes(): Promise<void> {
+    if (this.melodicStretch && this.melodicStretchCheaper !== this.preferCheaperStretch) {
+      await this.configureStretchNode(this.melodicStretch);
+      this.melodicStretchCheaper = this.preferCheaperStretch;
+      this.melodicStretchLatencySec = Math.max(0, await this.melodicStretch.latency());
+    }
+    if (this.drumsStretch && this.drumsStretchCheaper !== this.preferCheaperStretch) {
+      await this.configureStretchNode(this.drumsStretch);
+      this.drumsStretchCheaper = this.preferCheaperStretch;
+    }
+  }
+
+  private async ensureMelodicStretch(ctx: AudioContext): Promise<StretchNode> {
+    if (!this.melodicStretch) {
+      this.melodicStretch = await this.createLiveStretchNode(ctx);
+      this.melodicStretchCheaper = this.preferCheaperStretch;
+      this.melodicStretchLatencySec = Math.max(0, await this.melodicStretch.latency());
+    } else if (this.melodicStretchCheaper !== this.preferCheaperStretch) {
+      await this.configureStretchNode(this.melodicStretch);
+      this.melodicStretchCheaper = this.preferCheaperStretch;
+      this.melodicStretchLatencySec = Math.max(0, await this.melodicStretch.latency());
+    }
+    return this.melodicStretch;
+  }
+
+  private async ensureDrumsStretch(ctx: AudioContext): Promise<StretchNode> {
+    if (!this.drumsStretch) {
+      this.drumsStretch = await this.createLiveStretchNode(ctx);
+      this.drumsStretchCheaper = this.preferCheaperStretch;
+    } else if (this.drumsStretchCheaper !== this.preferCheaperStretch) {
+      await this.configureStretchNode(this.drumsStretch);
+      this.drumsStretchCheaper = this.preferCheaperStretch;
+    }
+    return this.drumsStretch;
+  }
+
+  private disconnectBusGraph(): void {
+    try {
+      this.melodicBus?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.drumsBus?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.drumsDelay?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.melodicStretch?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.drumsStretch?.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+
+  private connectNativeBypass(): void {
+    if (!this.melodicBus || !this.drumsBus || !this.masterHeadroom) return;
+    if (this.routingMode === 'native-bypass') {
+      this.activeLatencySec = 0;
+      return;
+    }
+    this.disconnectBusGraph();
+    this.melodicBus.connect(this.masterHeadroom);
+    this.drumsBus.connect(this.masterHeadroom);
+    this.routingMode = 'native-bypass';
+    this.activeLatencySec = 0;
+  }
+
+  private async applyAudioRouting(): Promise<void> {
+    if (!this.ctx || !this.melodicBus || !this.drumsBus || !this.drumsDelay || !this.masterHeadroom) {
+      return;
+    }
+    if (this.backend === 'idle') return;
+
+    const useStretch = this.needsStretch();
+    if (!useStretch) {
+      this.connectNativeBypass();
+      await this.stopStretchNodes();
+      this.backend = 'web-audio-native';
+      this.activeLatencySec = 0;
+      return;
+    }
+
+    if (this.stretchUnavailable) {
+      this.connectNativeBypass();
+      this.backend = 'web-audio-fallback';
+      this.activeLatencySec = 0;
+      return;
+    }
+
+    const tempoChanged = Math.abs(this.tempoRate - 1.0) >= 0.001;
+    const targetMode: RoutingMode = !this.lockDrumsPitch
+      ? 'stretch-shared'
+      : tempoChanged
+        ? 'stretch-dual'
+        : 'stretch-drums-delay';
+
+    try {
+      const melodicNode = await this.ensureMelodicStretch(this.ctx);
+      let drumsNode: StretchNode | null = null;
+      if (targetMode === 'stretch-dual') {
+        drumsNode = await this.ensureDrumsStretch(this.ctx);
+      }
+
+      if (this.routingMode !== targetMode) {
+        this.disconnectBusGraph();
+        this.melodicBus.connect(melodicNode);
+        melodicNode.connect(this.masterHeadroom);
+
+        if (targetMode === 'stretch-shared') {
+          this.drumsBus.connect(melodicNode);
+        } else if (targetMode === 'stretch-drums-delay') {
+          this.drumsBus.connect(this.drumsDelay);
+          this.drumsDelay.connect(this.masterHeadroom);
+        } else if (targetMode === 'stretch-dual' && drumsNode) {
+          this.drumsBus.connect(drumsNode);
+          drumsNode.connect(this.masterHeadroom);
+        }
+        this.routingMode = targetMode;
+      }
+
+      const latencySec = Math.max(0, this.melodicStretchLatencySec);
+      if (targetMode === 'stretch-drums-delay') {
+        this.drumsDelay.delayTime.value = Math.max(0, Math.min(1.0, latencySec));
+        if (this.drumsStretch) {
+          await this.withTimeout(this.drumsStretch.stop());
+        }
+      } else if (targetMode === 'stretch-shared' && this.drumsStretch) {
+        await this.withTimeout(this.drumsStretch.stop());
+      }
+
+      this.activeLatencySec = latencySec;
+      this.backend = 'signalsmith-stretch';
+
+      if (this.isPlaying) {
+        await this.activateStretchNodes(this.ctx.currentTime);
+      }
+    } catch {
+      // Clean fallback to native bypass without crashing playback
+      this.stretchUnavailable = true;
+      this.connectNativeBypass();
+      this.backend = 'web-audio-fallback';
+      this.activeLatencySec = 0;
+      await this.disposeStretchNode(this.melodicStretch);
+      await this.disposeStretchNode(this.drumsStretch);
+      this.melodicStretch = null;
+      this.drumsStretch = null;
+      this.melodicStretchCheaper = null;
+      this.drumsStretchCheaper = null;
+      this.melodicStretchLatencySec = 0;
+    }
+  }
+
+  private async activateStretchNodes(outputTime: number): Promise<void> {
+    const tempoComp = this.getTempoPitchCompensation();
+    const melodicSemi = this.pitchSemitones + tempoComp;
+
+    const tasks: Promise<unknown>[] = [];
+    if (this.melodicStretch) {
+      tasks.push(
+        this.melodicStretch.schedule({
+          output: outputTime,
+          active: true,
+          semitones: melodicSemi,
+        })
+      );
+    }
+    if (this.routingMode === 'stretch-dual' && this.drumsStretch) {
+      tasks.push(
+        this.drumsStretch.schedule({
+          output: outputTime,
+          active: true,
+          semitones: tempoComp,
+        })
+      );
+    } else if (this.drumsStretch) {
+      tasks.push(this.withTimeout(this.drumsStretch.stop()));
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  private async stopStretchNodes(): Promise<void> {
+    const tasks: Promise<unknown>[] = [];
+    if (this.melodicStretch) {
+      tasks.push(this.withTimeout(this.melodicStretch.stop()));
+    }
+    if (this.drumsStretch) {
+      tasks.push(this.withTimeout(this.drumsStretch.stop()));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  private async handleStretchProcessorError(): Promise<void> {
+    await this.enqueueOp(async () => {
+      if (this.disposed || this.stretchUnavailable) return;
+      this.stretchUnavailable = true;
+      this.connectNativeBypass();
+      this.activeLatencySec = 0;
+      if (this.backend !== 'idle') {
+        this.backend = 'web-audio-fallback';
+      }
+
+      await this.disposeStretchNode(this.melodicStretch);
+      await this.disposeStretchNode(this.drumsStretch);
+      this.melodicStretch = null;
+      this.drumsStretch = null;
+      this.melodicStretchCheaper = null;
+      this.drumsStretchCheaper = null;
+      this.melodicStretchLatencySec = 0;
+
+      if (this.isPlaying) {
+        this.applySourcePlaybackParams();
+      }
+    });
+  }
+
+  private async disposeStretchNode(node: StretchNode | null): Promise<void> {
+    if (!node) return;
+    node.onprocessorerror = null;
+    await this.withTimeout(node.stop());
+    await this.withTimeout(node.dropBuffers());
+    try {
+      node.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      node.port.onmessage = null;
+      node.port.close();
+    } catch {
+      // ignore
     }
   }
 
   private applyGains(): void {
-    const activeChannels = MIXER_CHANNELS.filter((ch) => ch !== 'ai_vocals' || Boolean(this.buffers.ai_vocals));
+    const activeChannels = MIXER_CHANNELS.filter(
+      (ch) => ch !== 'ai_vocals' || Boolean(this.buffers.ai_vocals)
+    );
     const anySolo = activeChannels.some((ch) => this.solo[ch]);
     const now = this.ctx?.currentTime ?? 0;
 
@@ -758,33 +1110,17 @@ export class StemMixerEngine {
     }
   }
 
-  private async syncPitchTempoLive(): Promise<void> {
-    if (!this.ctx || !this.isPlaying) return;
-
-    if (this.backend === 'signalsmith-stretch') {
-      const now = this.ctx.currentTime;
-      const curPos = this.getCurrentTime();
-      this.anchorInputSec = curPos;
-      this.anchorCtxTime = now;
-
-      await Promise.all(
-        MIXER_CHANNELS.map((ch) => {
-          const node = this.stretchNodes[ch];
-          if (!node) return Promise.resolve();
-          const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
-          return node.schedule({
-            output: now,
-            active: true,
-            input: curPos,
-            rate: this.tempoRate,
-            semitones: semi,
-          });
-        })
-      );
-    } else {
-      for (const ch of MIXER_CHANNELS) {
-        const src = this.fallbackSources[ch];
-        if (!src) continue;
+  private applySourcePlaybackParams(): void {
+    for (const ch of MIXER_CHANNELS) {
+      const src = this.activeSources[ch];
+      if (!src) continue;
+      if (this.backend === 'web-audio-native') {
+        src.playbackRate.value = 1.0;
+        src.detune.value = 0;
+      } else if (this.backend === 'signalsmith-stretch') {
+        src.playbackRate.value = this.tempoRate;
+        src.detune.value = 0;
+      } else {
         src.playbackRate.value = this.tempoRate;
         const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
         src.detune.value = semi * 100;
@@ -792,7 +1128,15 @@ export class StemMixerEngine {
     }
   }
 
-  private startFallbackSources(when: number, offsetSec: number): void {
+  private async syncPitchTempoLive(): Promise<void> {
+    if (!this.ctx || this.backend === 'idle') return;
+    await this.applyAudioRouting();
+    if (this.isPlaying) {
+      this.applySourcePlaybackParams();
+    }
+  }
+
+  private startActiveSources(when: number, offsetSec: number): void {
     if (!this.ctx) return;
     for (const ch of MIXER_CHANNELS) {
       const buf = this.buffers[ch];
@@ -801,44 +1145,57 @@ export class StemMixerEngine {
 
       const src = this.ctx.createBufferSource();
       src.buffer = buf;
-      src.playbackRate.value = this.tempoRate;
-      const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
-      src.detune.value = semi * 100;
+      if (this.backend === 'web-audio-native') {
+        src.playbackRate.value = 1.0;
+        src.detune.value = 0;
+      } else if (this.backend === 'signalsmith-stretch') {
+        src.playbackRate.value = this.tempoRate;
+        src.detune.value = 0;
+      } else {
+        src.playbackRate.value = this.tempoRate;
+        const semi = ch === 'drums' && this.lockDrumsPitch ? 0 : this.pitchSemitones;
+        src.detune.value = semi * 100;
+      }
       src.connect(gain);
       src.start(when, Math.min(offsetSec, Math.max(0, buf.duration - 0.02)));
-      this.fallbackSources[ch] = src;
+      this.activeSources[ch] = src;
     }
   }
 
-  private stopFallbackSources(): void {
+  private stopSourceNode(src: AudioBufferSourceNode): void {
+    src.onended = null;
+    try {
+      src.stop();
+    } catch {
+      // ignore if already stopped
+    }
+    try {
+      src.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      src.buffer = null;
+    } catch {
+      // ignore if browser disallows clearing buffer after start
+    }
+  }
+
+  private stopActiveSources(): void {
     for (const ch of MIXER_CHANNELS) {
-      const src = this.fallbackSources[ch];
+      const src = this.activeSources[ch];
       if (src) {
-        try {
-          src.stop();
-          src.disconnect();
-        } catch {
-          // ignore
-        }
+        this.stopSourceNode(src);
       }
     }
-    this.fallbackSources = {};
+    this.activeSources = {};
   }
 
   private async stopInternal(): Promise<void> {
     this.isPlaying = false;
     this.stopEndedWatcher();
-    this.stopFallbackSources();
-    if (this.ctx) {
-      const now = this.ctx.currentTime;
-      await Promise.all(
-        MIXER_CHANNELS.map((ch) => {
-          const node = this.stretchNodes[ch];
-          if (!node) return Promise.resolve();
-          return node.schedule({ output: now, active: false }).catch(() => {});
-        })
-      );
-    }
+    this.stopActiveSources();
+    await this.stopStretchNodes();
   }
 
   private startEndedWatcher(): void {
@@ -859,5 +1216,33 @@ export class StemMixerEngine {
       clearInterval(this.endedWatcherTimer);
       this.endedWatcherTimer = null;
     }
+  }
+
+  private attachGestureRecovery(): void {
+    if (typeof window === 'undefined' || this.gestureResumeHandler) return;
+    this.gestureResumeHandler = () => {
+      if (!this.ctx || this.disposed) return;
+      if (this.needsGestureResume || (this.isPlaying && this.ctx.state !== 'running')) {
+        void this.ctx
+          .resume()
+          .then(() => {
+            if (this.ctx?.state === 'running') {
+              this.needsGestureResume = false;
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', this.gestureResumeHandler, { passive: true });
+    window.addEventListener('touchstart', this.gestureResumeHandler, { passive: true });
+    window.addEventListener('keydown', this.gestureResumeHandler, { passive: true });
+  }
+
+  private detachGestureRecovery(): void {
+    if (typeof window === 'undefined' || !this.gestureResumeHandler) return;
+    window.removeEventListener('pointerdown', this.gestureResumeHandler);
+    window.removeEventListener('touchstart', this.gestureResumeHandler);
+    window.removeEventListener('keydown', this.gestureResumeHandler);
+    this.gestureResumeHandler = null;
   }
 }

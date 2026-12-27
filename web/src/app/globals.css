@@ -33,6 +33,25 @@ body {
   color: #f3f5f8;
 }
 
+/* Eliminate double-tap zoom delay on tablets / touch screens */
+button,
+a,
+[role="button"],
+[role="tab"] {
+  touch-action: manipulation;
+}
+
+/* Prevent page scroll from fighting range slider drags on touch screens */
+input[type="range"] {
+  touch-action: none;
+}
+
+/* Defer layout & paint for off-screen search / queue cards */
+.card-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 78px;
+}
+
 .font-display {
   font-family: var(--font-display), var(--font-sans), sans-serif;
 }
@@ -119,12 +138,30 @@ input[type="range"].ytm-seek-slider {
   appearance: none;
   display: block;
   inline-size: 100%;
-  block-size: 14px;
+  block-size: 28px;
   margin: 0;
   padding: 0;
   border: 0;
   background: transparent;
   cursor: pointer;
+  touch-action: none;
+}
+
+@media (pointer: coarse) {
+  input[type="range"].ytm-seek-slider {
+    block-size: 40px;
+    --slider-thumb-size: 16px;
+  }
+}
+
+/* Transparent-track variant when fill bar is driven by GPU scaleX overlay */
+input[type="range"].ytm-seek-slider-overlay::-webkit-slider-runnable-track {
+  background: transparent;
+}
+
+input[type="range"].ytm-seek-slider-overlay::-moz-range-track,
+input[type="range"].ytm-seek-slider-overlay::-moz-range-progress {
+  background: transparent;
 }
 
 input[type="range"].ytm-seek-slider:hover,

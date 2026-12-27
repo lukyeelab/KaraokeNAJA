@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  PriorityJumpLimitError,
   addSongToQueue,
-  checkGuestPriorityJumpQuota,
   getRoomByCode,
   getRoomQueue,
   getSongById,
@@ -90,23 +90,12 @@ export async function POST(
       return NextResponse.json({ error: 'Room not found' }, { status: 404 });
     }
 
-    const isHost = await verifyHostToken(code, body.hostToken);
+    const isHost = body.hostToken ? await verifyHostToken(code, body.hostToken) : false;
     const wantsPlayNext = Boolean(body.playNext);
     const isGuestJump = wantsPlayNext && !isHost;
 
-    if (isGuestJump) {
-      const quota = await checkGuestPriorityJumpQuota(code, {
-        requestedDeviceId: body.requestedDeviceId,
-        requestedBy: body.requestedBy,
-      });
-      if (!quota.allowed) {
-        return NextResponse.json(
-          { error: quota.reason, code: 'PRIORITY_JUMP_LIMIT' },
-          { status: 409 }
-        );
-      }
-    }
-
+    // Single clean DB flow: pass existingRoom so addSongToQueue avoids duplicate room lookup
+    // and only enforces the 1-jump fairness quota when there are queued songs to jump ahead of.
     const result = await addSongToQueue(code, {
       sourceInput: body.sourceInput,
       title: body.title,
@@ -119,6 +108,7 @@ export async function POST(
       replaceExisting: body.replaceExisting,
       playNext: wantsPlayNext,
       isGuestPriorityJump: isGuestJump,
+      existingRoom: room,
     });
 
     // Fire-and-forget Lane 1 dispatch ONLY when urgent and not cached
@@ -137,6 +127,12 @@ export async function POST(
 
     return NextResponse.json(result, { status: 201 });
   } catch (err) {
+    if (err instanceof PriorityJumpLimitError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code },
+        { status: 409 }
+      );
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Failed to add song' },
       { status: 400 }
@@ -173,25 +169,16 @@ export async function PATCH(
     }
 
     const hostOnlyActions = new Set(['set_playing', 'skip', 'reprocess_format']);
-    const isHost = await verifyHostToken(code, body.hostToken);
+    const isHost = body.hostToken ? await verifyHostToken(code, body.hostToken) : false;
 
     if (hostOnlyActions.has(body.action) && !isHost) {
       return NextResponse.json({ error: 'Host authorization required' }, { status: 403 });
     }
 
     const isGuestJump = body.action === 'play_next' && !isHost;
-    if (isGuestJump) {
-      const quota = await checkGuestPriorityJumpQuota(code, {
-        requestedDeviceId: body.requestedDeviceId,
-        requestedBy: body.requestedBy,
-      });
-      if (!quota.allowed) {
-        return NextResponse.json(
-          { error: quota.reason, code: 'PRIORITY_JUMP_LIMIT' },
-          { status: 409 }
-        );
-      }
-    } else if (!room.settings.allowGuestReorder && !isHost) {
+    const isGuestSelfRemove = body.action === 'remove' && !isHost;
+
+    if (!isHost && !isGuestJump && !isGuestSelfRemove && !room.settings.allowGuestReorder) {
       return NextResponse.json({ error: 'Host disabled guest queue reorder' }, { status: 403 });
     }
 
@@ -201,6 +188,8 @@ export async function PATCH(
       markGuestPriorityJump: isGuestJump,
       guestDeviceId: body.requestedDeviceId,
       guestRequestedBy: body.requestedBy,
+      requireGuestOwnership: !isHost && (isGuestJump || isGuestSelfRemove),
+      existingRoom: room,
     });
 
     if (result.promotedToLane1SongId) {
@@ -219,8 +208,21 @@ export async function PATCH(
       }
     }
 
-    return NextResponse.json(result);
+    const updatedQueue = await getRoomQueue(code, isHost ? 'host' : 'guest', room);
+
+    return NextResponse.json({
+      ...result,
+      playing: updatedQueue.playing,
+      queued: updatedQueue.queued,
+      wishlistCount: updatedQueue.wishlistCount,
+    });
   } catch (err) {
+    if (err instanceof PriorityJumpLimitError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code },
+        { status: 409 }
+      );
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Queue update failed' },
       { status: 400 }

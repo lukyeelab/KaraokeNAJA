@@ -26,6 +26,7 @@ import {
   resetDevStateForTests,
 } from '../data/room-store';
 import { getVoiceCoverKey, getVoiceCoverLabel } from '../types';
+import { createPlaybackClockStore } from '../audio/playback-clock-store';
 
 describe('karaoke-detect', () => {
   it('extracts YouTube video IDs from watch, short, embed, and music URLs', () => {
@@ -476,5 +477,66 @@ describe('1-person 1-active-jump (ลัดคิว) fairness rule', () => {
       requestedBy: 'ต้น',
     });
     expect(quotaAfterFinished.allowed).toBe(true);
+  });
+
+  it('does not burn 1-jump fairness quota when playNext is used on an empty waiting queue', async () => {
+    await createRoom('Empty Queue Room', 'FAIR02');
+
+    const playing = await addSongToQueue('FAIR02', {
+      sourceInput: 'https://youtu.be/66666666666',
+      title: 'Currently Playing Song',
+      requestedBy: 'Host',
+    });
+    await mutateQueueItem('FAIR02', 'set_playing', playing.queueItem.id);
+
+    // Waiting queue is currently empty -> playNext must NOT consume the guest's jump quota
+    const firstWaiting = await addSongToQueue('FAIR02', {
+      sourceInput: 'https://youtu.be/77777777777',
+      title: 'Guest First Waiting Song',
+      requestedBy: 'ฟ้า',
+      requestedDeviceId: 'dev_fah',
+      playNext: true,
+      isGuestPriorityJump: true,
+    });
+    expect(firstWaiting.queueItem.isPriorityJump).toBe(false);
+
+    const quota = await checkGuestPriorityJumpQuota('FAIR02', {
+      requestedDeviceId: 'dev_fah',
+      requestedBy: 'ฟ้า',
+    });
+    expect(quota.allowed).toBe(true);
+  });
+});
+
+describe('PlaybackClockStore and lyric-line-wrap cache', () => {
+  it('gates subscribeSecond to whole-second transitions while delivering frame updates immediately', () => {
+    const store = createPlaybackClockStore();
+    const frameTimes: number[] = [];
+    const secondTicks: number[] = [];
+
+    const unsubFrame = store.subscribeFrame((t) => frameTimes.push(t));
+    const unsubSec = store.subscribeSecond((whole) => secondTicks.push(whole));
+
+    store.setExternalClock(1.1, 180, true);
+    store.setExternalClock(1.4, 180, true);
+    store.setExternalClock(1.9, 180, true);
+    store.setExternalClock(2.05, 180, true);
+    store.setTime(5.7);
+
+    expect(frameTimes).toEqual([1.1, 1.4, 1.9, 2.05, 5.7]);
+    expect(secondTicks).toEqual([1, 2, 5]);
+    expect(store.getSnapshot().currentTimeSec).toBe(5.7);
+
+    unsubFrame();
+    unsubSec();
+    store.dispose();
+  });
+
+  it('memoizes repeated splitBalancedLyricLines calls via bounded LRU cache', () => {
+    const line = 'ถ้าเธอรักฉันจริงก็อย่าปล่อยให้ฉันต้องรอเก้ออยู่คนเดียวตรงนี้';
+    const first = splitBalancedLyricLines(line, 30);
+    const second = splitBalancedLyricLines(line, 30);
+    expect(second).toBe(first);
+    expect(second).toHaveLength(2);
   });
 });

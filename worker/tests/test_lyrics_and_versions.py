@@ -5,7 +5,9 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import soundfile as sf
@@ -17,6 +19,7 @@ if str(WORKER_DIR) not in sys.path:
 from config import load_config  # noqa: E402
 from lyrics_engine import (  # noqa: E402
     _align_lrclib_to_whisper_stream,
+    _create_whisper_model,
     _snap_line_boundaries_to_sing_mask,
     format_synced_lyrics_to_lrc,
     is_likely_live_or_unofficial,
@@ -28,6 +31,7 @@ from lyrics_forced_align import (  # noqa: E402
     _tighten_melisma_outliers,
 )
 from main import _compute_next_voice_cover_version  # noqa: E402
+from stem_separator import _has_local_demucs_model  # noqa: E402
 from vocal_postprocess import match_vocal_loudness_and_mix  # noqa: E402
 
 
@@ -305,6 +309,102 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
         m2 = TRYCLOUDFLARE_RE.search("|  https://however-stuart-rogers-highs.z1.trycloudflare.com  |")
         self.assertIsNotNone(m2)
         self.assertEqual(m2.group(0), "https://however-stuart-rogers-highs.z1.trycloudflare.com")
+
+    def test_has_local_demucs_model_detects_empty_vs_cached_checkpoints(self) -> None:
+        base_cfg = load_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            cfg = replace(base_cfg, voices_dir=cache_root / "voices", demucs_model="htdemucs_6s")
+
+            # Empty cache dir -> False
+            self.assertFalse(_has_local_demucs_model(cfg))
+
+            # Torchaudio MMS_FA `model.pt` alone must NOT falsely count as Demucs weights
+            ckpts = cache_root / "torch" / "hub" / "checkpoints"
+            ckpts.mkdir(parents=True, exist_ok=True)
+            (ckpts / "model.pt").write_bytes(b"mms-fa-weights")
+            self.assertFalse(_has_local_demucs_model(cfg))
+
+            # Demucs `.th` checkpoint in torch/hub/checkpoints -> True
+            th_ckpt = ckpts / "5c90dfd2-34c22ccb.th"
+            th_ckpt.write_bytes(b"demucs-th-weights")
+            self.assertTrue(_has_local_demucs_model(cfg))
+            th_ckpt.unlink()
+            self.assertFalse(_has_local_demucs_model(cfg))
+
+            # Demucs `.pt` checkpoint in torch/hub/checkpoints -> True
+            pt_ckpt = ckpts / "htdemucs_6s.pt"
+            pt_ckpt.write_bytes(b"demucs-pt-weights")
+            self.assertTrue(_has_local_demucs_model(cfg))
+            pt_ckpt.unlink()
+            self.assertFalse(_has_local_demucs_model(cfg))
+
+            # HuggingFace hub snapshot (exact demucs 4.x PC layout) -> True
+            snap = (
+                cache_root
+                / "huggingface"
+                / "hub"
+                / "models--adefossez--HTDemucs-6s"
+                / "snapshots"
+                / "abc123"
+            )
+            snap.mkdir(parents=True, exist_ok=True)
+            (snap / "htdemucs_6s.yaml").write_text("models: ['5c90dfd2']\n", encoding="utf-8")
+            (snap / "5c90dfd2.safetensors").write_bytes(b"safetensors-weights")
+            self.assertTrue(_has_local_demucs_model(cfg))
+            # Different model variant not cached -> False
+            self.assertFalse(_has_local_demucs_model(cfg, model_name="htdemucs_ft"))
+
+    def test_create_whisper_model_loads_offline_first_and_only_downloads_when_missing(self) -> None:
+        base_cfg = load_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            cfg = replace(base_cfg, voices_dir=cache_root / "voices", whisper_model="small")
+            expected_root = str(cache_root / "huggingface" / "hub")
+
+            # Case 1: Model already cached locally -> ONLY calls local_files_only=True
+            sentinel_offline = object()
+            with mock.patch("faster_whisper.WhisperModel", return_value=sentinel_offline) as mock_cls:
+                model, device = _create_whisper_model(cfg, force_cpu=True)
+                self.assertIs(model, sentinel_offline)
+                self.assertEqual(device, "cpu")
+                mock_cls.assert_called_once_with(
+                    "small",
+                    device="cpu",
+                    compute_type="int8",
+                    download_root=expected_root,
+                    local_files_only=True,
+                )
+
+            # Case 2: Local cache missing -> retries once with local_files_only=False
+            sentinel_downloaded = object()
+            with mock.patch(
+                "faster_whisper.WhisperModel",
+                side_effect=[FileNotFoundError("Cannot find model in local cache"), sentinel_downloaded],
+            ) as mock_cls:
+                model, device = _create_whisper_model(cfg, force_cpu=True)
+                self.assertIs(model, sentinel_downloaded)
+                self.assertEqual(device, "cpu")
+                self.assertEqual(mock_cls.call_count, 2)
+                self.assertEqual(mock_cls.call_args_list[0].kwargs["local_files_only"], True)
+                self.assertEqual(mock_cls.call_args_list[0].kwargs["download_root"], expected_root)
+                self.assertEqual(mock_cls.call_args_list[1].kwargs["local_files_only"], False)
+                self.assertEqual(mock_cls.call_args_list[1].kwargs["download_root"], expected_root)
+
+            # Case 3: CUDA init error falls back to CPU offline without triggering download on CUDA
+            sentinel_cpu = object()
+            with mock.patch("torch.cuda.is_available", return_value=True), mock.patch(
+                "faster_whisper.WhisperModel",
+                side_effect=[RuntimeError("CUDA out of memory"), sentinel_cpu],
+            ) as mock_cls:
+                model, device = _create_whisper_model(cfg, force_cpu=False)
+                self.assertIs(model, sentinel_cpu)
+                self.assertEqual(device, "cpu")
+                self.assertEqual(mock_cls.call_count, 2)
+                self.assertEqual(mock_cls.call_args_list[0].kwargs["device"], "cuda")
+                self.assertEqual(mock_cls.call_args_list[0].kwargs["local_files_only"], True)
+                self.assertEqual(mock_cls.call_args_list[1].kwargs["device"], "cpu")
+                self.assertEqual(mock_cls.call_args_list[1].kwargs["local_files_only"], True)
 
 
 if __name__ == "__main__":

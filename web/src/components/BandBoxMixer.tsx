@@ -1,6 +1,6 @@
 'use client';
 
-import type { CSSProperties } from 'react';
+import { memo, useEffect, useRef, type CSSProperties } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -31,13 +31,14 @@ import {
   type StemName,
   type VoiceCoverFile,
 } from '@/lib/types';
-import type { StemMeterSnapshot } from '@/lib/audio/stem-mixer-engine';
+import type { PlaybackClockStore } from '@/lib/audio/playback-clock-store';
 
 interface BandBoxMixerProps {
   levels: MixerLevels;
   muted: MixerFlags;
   solo: MixerFlags;
-  meters: StemMeterSnapshot;
+  clockStore: PlaybackClockStore;
+  visible?: boolean;
   masterVolume: number;
   pitchSemitones: number;
   tempoRate: number;
@@ -96,11 +97,88 @@ function sliderStyle(value: number, min: number, max: number, color: string): CS
   } as CSSProperties;
 }
 
-export function BandBoxMixer({
+function formatEngineBadge(engineBackend: string): { label: string; cls: string } {
+  switch (engineBackend) {
+    case 'web-audio-native':
+      return {
+        label: 'Native Zero-WASM',
+        cls: 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30',
+      };
+    case 'signalsmith-stretch':
+      return {
+        label: 'Signalsmith Stretch',
+        cls: 'bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-400/30',
+      };
+    case 'web-audio-fallback':
+      return {
+        label: 'Web Audio Fallback',
+        cls: 'bg-amber-500/15 text-amber-200 ring-1 ring-amber-400/30',
+      };
+    default:
+      return {
+        label: engineBackend || 'idle',
+        cls: 'bg-white/8 text-slate-300',
+      };
+  }
+}
+
+interface StemVuMeterProps {
+  channel: MixerChannelName;
+  clockStore: PlaybackClockStore;
+  active: boolean;
+  color: string;
+  className?: string;
+}
+
+const StemVuMeter = memo(function StemVuMeter({
+  channel,
+  clockStore,
+  active,
+  color,
+  className = 'mb-2 h-1.5 w-full overflow-hidden rounded-full bg-black/50',
+}: StemVuMeterProps) {
+  const barRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = barRef.current;
+    if (!active) {
+      if (el) el.style.transform = 'scaleX(0)';
+      return;
+    }
+
+    const applyLevel = (rawPct: number) => {
+      const node = barRef.current;
+      if (!node) return;
+      const ratio = Math.max(0, Math.min(1, (rawPct || 0) / 100));
+      node.style.transform = `scaleX(${ratio.toFixed(3)})`;
+    };
+
+    applyLevel(clockStore.getSnapshot().meters[channel] ?? 0);
+    return clockStore.subscribeMeters((meters) => {
+      applyLevel(meters[channel] ?? 0);
+    });
+  }, [active, channel, clockStore]);
+
+  return (
+    <div className={className}>
+      <div
+        ref={barRef}
+        className="h-full w-full origin-left rounded-full will-change-transform"
+        style={{
+          transform: 'scaleX(0)',
+          backgroundColor: color,
+        }}
+      />
+    </div>
+  );
+});
+
+export const BandBoxMixer = memo(function BandBoxMixer({
   levels,
   muted,
   solo,
-  meters,
+  clockStore,
+  visible = true,
   masterVolume,
   pitchSemitones,
   tempoRate,
@@ -144,7 +222,7 @@ export function BandBoxMixer({
   const stemsDisabled = Boolean(disabled || !engineLoaded);
   const aiTrackDisabled = Boolean(stemsDisabled || !hasAiVocalLoaded);
   const aiDimmed = muted.ai_vocals || (anySolo && !solo.ai_vocals);
-  const aiMeterVal = aiTrackDisabled || aiDimmed ? 0 : meters.ai_vocals;
+  const engineBadge = formatEngineBadge(engineBackend);
   const isProcessing =
     songStatus === 'processing_lane1' || songStatus === 'processing_lane2' || Boolean(isDispatchingAi);
 
@@ -163,9 +241,11 @@ export function BandBoxMixer({
             <h2 className="font-display text-base font-bold tracking-wide text-white">
               STEM AI CONSOLE <span className="text-[#ff7a2f]">4+1 CH</span>
             </h2>
-            <p className="text-xs text-slate-400">
-              ปรับอิสระ 0–100% + แทร็กเสียงโคลน AI ร้องคู่ศิลปิน • Engine:{' '}
-              <span className="font-mono-tech text-slate-200">{engineBackend}</span>
+            <p className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+              <span>ปรับอิสระ 0–100% + แทร็กเสียงโคลน AI ร้องคู่ศิลปิน • Engine:</span>
+              <span className={`rounded px-1.5 py-0.5 font-mono-tech text-[11px] font-semibold ${engineBadge.cls}`}>
+                {engineBadge.label}
+              </span>
             </p>
           </div>
         </div>
@@ -312,7 +392,6 @@ export function BandBoxMixer({
           const isMuted = muted[stem];
           const isSolo = solo[stem];
           const dimmed = isMuted || (anySolo && !isSolo);
-          const meterVal = dimmed ? 0 : meters[stem];
 
           return (
             <div
@@ -349,16 +428,13 @@ export function BandBoxMixer({
                 </span>
               </div>
 
-              {/* Live LED VU Bar */}
-              <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-black/50">
-                <div
-                  className="h-full rounded-full transition-[width] duration-75"
-                  style={{
-                    width: `${meterVal}%`,
-                    backgroundColor: ui.color,
-                  }}
-                />
-              </div>
+              {/* Live GPU-accelerated LED VU Bar (Zero React re-renders!) */}
+              <StemVuMeter
+                channel={stem}
+                clockStore={clockStore}
+                active={visible && !stemsDisabled && !dimmed}
+                color={ui.color}
+              />
 
               {/* Native Range Slider (0-100%) */}
               <label className="sr-only" htmlFor={`stem-slider-${stem}`}>
@@ -537,12 +613,13 @@ export function BandBoxMixer({
             <div className="mt-3 grid grid-cols-1 items-center gap-3 border-t border-white/10 pt-3 lg:grid-cols-12">
               <div className="lg:col-span-6">
                 <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/50">
-                    <div
-                      className="h-full rounded-full bg-fuchsia-400 transition-[width] duration-75"
-                      style={{ width: `${aiMeterVal}%` }}
-                    />
-                  </div>
+                  <StemVuMeter
+                    channel="ai_vocals"
+                    clockStore={clockStore}
+                    active={visible && !aiTrackDisabled && !aiDimmed}
+                    color="#e879f9"
+                    className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/50"
+                  />
                   <span
                     className="w-12 text-right font-mono-tech text-base font-bold tabular-nums"
                     style={{ color: aiDimmed ? '#64748b' : '#e879f9' }}
@@ -795,4 +872,4 @@ export function BandBoxMixer({
       </div>
     </section>
   );
-}
+});

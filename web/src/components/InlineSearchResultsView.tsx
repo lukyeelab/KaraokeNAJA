@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -13,9 +13,20 @@ import {
   User,
   Youtube,
 } from 'lucide-react';
-import type { AudioFormat, QueueMode, SlimQueueSong } from '@/lib/types';
+import type { AudioFormat, SlimQueueSong } from '@/lib/types';
 import type { YouTubeSearchItem } from '@/lib/youtube-search';
-import type { SongSubmitPayload } from './YouTubeMusicSearchBar';
+import {
+  invalidateLibraryQuickCache,
+  type SongSubmitPayload,
+} from './YouTubeMusicSearchBar';
+
+const FULL_LIBRARY_CACHE_TTL_MS = 30_000;
+let fullLibraryCache: {
+  fetchedAt: number;
+  songs: SlimQueueSong[];
+  total: number;
+  hasMore: boolean;
+} | null = null;
 
 interface InlineSearchResultsViewProps {
   query: string;
@@ -52,7 +63,7 @@ function formatDurationClock(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function InlineSearchResultsView({
+export const InlineSearchResultsView = memo(function InlineSearchResultsView({
   query,
   defaultAudioFormat,
   defaultReplaceExisting,
@@ -79,14 +90,20 @@ export function InlineSearchResultsView({
   const [error, setError] = useState<string | null>(null);
 
   // Ready Library state
-  const [readyLibrary, setReadyLibrary] = useState<SlimQueueSong[]>([]);
-  const [readyTotal, setReadyTotal] = useState(0);
-  const [readyHasMore, setReadyHasMore] = useState(false);
+  const [readyLibrary, setReadyLibrary] = useState<SlimQueueSong[]>(
+    () => fullLibraryCache?.songs ?? []
+  );
+  const [readyTotal, setReadyTotal] = useState<number>(
+    () => fullLibraryCache?.total ?? 0
+  );
+  const [readyHasMore, setReadyHasMore] = useState<boolean>(
+    () => fullLibraryCache?.hasMore ?? false
+  );
   const [loadingLibrary, setLoadingLibrary] = useState(false);
   const [loadingMoreLibrary, setLoadingMoreLibrary] = useState(false);
 
-  // Per-card add feedback
-  const [addingKey, setAddingKey] = useState<string | null>(null);
+  // Per-card concurrent add feedback (Set allows rapid multi-song tapping!)
+  const [addingKeys, setAddingKeys] = useState<Set<string>>(() => new Set());
   const [addedKeys, setAddedKeys] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -95,17 +112,38 @@ export function InlineSearchResultsView({
   }, [defaultAudioFormat, defaultReplaceExisting]);
 
   const loadReadyLibrary = useCallback(async (offset = 0, append = false) => {
+    if (
+      !append &&
+      offset === 0 &&
+      fullLibraryCache &&
+      Date.now() - fullLibraryCache.fetchedAt < FULL_LIBRARY_CACHE_TTL_MS
+    ) {
+      setReadyLibrary(fullLibraryCache.songs);
+      setReadyTotal(fullLibraryCache.total);
+      setReadyHasMore(fullLibraryCache.hasMore);
+      return;
+    }
+
     if (append) setLoadingMoreLibrary(true);
     else setLoadingLibrary(true);
     try {
       const res = await fetch(`/api/songs/library?limit=12&offset=${offset}`);
       if (!res.ok) return;
       const data = (await res.json()) as LibraryApiResponse;
+      const songs = data.songs || [];
+      if (!append && offset === 0) {
+        fullLibraryCache = {
+          fetchedAt: Date.now(),
+          songs,
+          total: data.total || 0,
+          hasMore: Boolean(data.hasMore),
+        };
+      }
       setReadyLibrary((prev) => {
-        if (!append) return data.songs || [];
+        if (!append) return songs;
         const seen = new Set(prev.map((s) => s.id));
         const merged = [...prev];
-        for (const item of data.songs || []) {
+        for (const item of songs) {
           if (!seen.has(item.id)) merged.push(item);
         }
         return merged;
@@ -176,10 +214,23 @@ export function InlineSearchResultsView({
 
   const handleQueueSong = useCallback(
     async (key: string, payload: SongSubmitPayload) => {
-      setAddingKey(key);
+      let alreadyAdding = false;
+      setAddingKeys((prev) => {
+        if (prev.has(key)) {
+          alreadyAdding = true;
+          return prev;
+        }
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      if (alreadyAdding) return;
+
       setError(null);
       try {
         await onSubmitSong(payload);
+        fullLibraryCache = null;
+        invalidateLibraryQuickCache();
         setAddedKeys((prev) => ({ ...prev, [key]: true }));
         setTimeout(() => {
           setAddedKeys((prev) => {
@@ -191,7 +242,12 @@ export function InlineSearchResultsView({
       } catch (err) {
         setError(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
       } finally {
-        setAddingKey(null);
+        setAddingKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
     },
     [onSubmitSong]
@@ -210,7 +266,7 @@ export function InlineSearchResultsView({
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-white/20"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-white/10 px-4 py-2 text-xs font-bold text-white transition hover:bg-white/20 active:scale-[0.98]"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             กลับหน้าเวที
@@ -227,14 +283,14 @@ export function InlineSearchResultsView({
 
         {/* Compact Settings Pills */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <label className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/30 px-3 py-1 text-slate-300">
+          <label className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full border border-white/10 bg-black/30 px-3 py-1 text-slate-300">
             <User className="h-3.5 w-3.5 text-slate-400" />
             <span className="text-slate-400">ผู้ขอ:</span>
             <input
               type="text"
               value={requestedBy}
               onChange={(e) => onRequestedByChange(e.target.value)}
-              className="w-20 bg-transparent text-xs font-semibold text-white focus:outline-none"
+              className="w-24 bg-transparent text-base font-semibold text-white focus:outline-none [@media(pointer:fine)]:w-20 [@media(pointer:fine)]:text-xs"
             />
           </label>
 
@@ -312,20 +368,20 @@ export function InlineSearchResultsView({
                   value={probeTitle}
                   onChange={(e) => setProbeTitle(e.target.value)}
                   placeholder="ชื่อเพลง"
-                  className="rounded-lg border border-white/15 bg-black/40 px-3 py-2 text-sm text-white focus:border-[#ff5a1f] focus:outline-none"
+                  className="rounded-lg border border-white/15 bg-black/40 px-3 py-2 text-base text-white focus:border-[#ff5a1f] focus:outline-none [@media(pointer:fine)]:text-sm"
                 />
                 <input
                   type="text"
                   value={probeArtist}
                   onChange={(e) => setProbeArtist(e.target.value)}
                   placeholder="ศิลปิน"
-                  className="rounded-lg border border-white/15 bg-black/40 px-3 py-2 text-sm text-white focus:border-[#ff5a1f] focus:outline-none"
+                  className="rounded-lg border border-white/15 bg-black/40 px-3 py-2 text-base text-white focus:border-[#ff5a1f] focus:outline-none [@media(pointer:fine)]:text-sm"
                 />
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={addingKey === 'probe_full'}
+                  disabled={addingKeys.has('probe_full')}
                   onClick={() =>
                     void handleQueueSong('probe_full', {
                       sourceInput: youtubeProbe.sourceUrl,
@@ -342,9 +398,9 @@ export function InlineSearchResultsView({
                       playNext: false,
                     })
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#ff5a1f] px-4 py-2 text-xs font-bold text-white transition hover:bg-[#ff6d38]"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-[#ff5a1f] px-4 py-2 text-xs font-bold text-white transition hover:bg-[#ff6d38] active:scale-[0.98]"
                 >
-                  {addingKey === 'probe_full' ? (
+                  {addingKeys.has('probe_full') ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : addedKeys['probe_full'] ? (
                     <Check className="h-3.5 w-3.5" />
@@ -355,7 +411,7 @@ export function InlineSearchResultsView({
                 </button>
                 <button
                   type="button"
-                  disabled={addingKey === 'probe_full_next'}
+                  disabled={addingKeys.has('probe_full_next')}
                   onClick={() =>
                     void handleQueueSong('probe_full_next', {
                       sourceInput: youtubeProbe.sourceUrl,
@@ -372,7 +428,7 @@ export function InlineSearchResultsView({
                       playNext: true,
                     })
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/20 px-4 py-2 text-xs font-bold text-amber-200 transition hover:bg-amber-500 hover:text-slate-950"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/20 px-4 py-2 text-xs font-bold text-amber-200 transition hover:bg-amber-500 hover:text-slate-950 active:scale-[0.98]"
                 >
                   <CornerDownRight className="h-3.5 w-3.5" />
                   {addedKeys['probe_full_next'] ? 'ลัดคิวแล้ว ✓' : 'ลัดคิว'}
@@ -401,8 +457,8 @@ export function InlineSearchResultsView({
                 {readyLibrary.map((song) => {
                   const key = `full_lib_${song.id}`;
                   const jumpKey = `${key}_next`;
-                  const isAdding = addingKey === key;
-                  const isJumping = addingKey === jumpKey;
+                  const isAdding = addingKeys.has(key);
+                  const isJumping = addingKeys.has(jumpKey);
                   const isAdded = Boolean(addedKeys[key]);
                   const isJumped = Boolean(addedKeys[jumpKey]);
                   const sourceUrl = song.youtubeId
@@ -412,7 +468,7 @@ export function InlineSearchResultsView({
                   return (
                     <article
                       key={song.id}
-                      className="group flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#12141c] transition hover:border-emerald-400/40"
+                      className="card-deferred group flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#12141c] transition hover:border-emerald-400/40"
                     >
                       <button
                         type="button"
@@ -434,7 +490,7 @@ export function InlineSearchResultsView({
                           })
                         }
                         title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
-                        className="flex flex-1 flex-col text-left disabled:opacity-60"
+                        className="flex flex-1 flex-col text-left transition active:scale-[0.98] disabled:opacity-60"
                       >
                         <div className="relative aspect-video w-full overflow-hidden bg-black">
                           {song.thumbnailUrl ? (
@@ -442,7 +498,9 @@ export function InlineSearchResultsView({
                             <img
                               src={song.thumbnailUrl}
                               alt={song.title}
-                              className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                              loading="lazy"
+                              decoding="async"
+                              className="h-full w-full object-cover transition duration-300 [@media(hover:hover)]:group-hover:scale-105"
                             />
                           ) : (
                             <div className="flex h-full w-full items-center justify-center text-slate-500">
@@ -458,7 +516,7 @@ export function InlineSearchResultsView({
                             </span>
                           )}
                           {isAdded && (
-                            <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-xs font-bold text-emerald-300 backdrop-blur-[1px]">
+                            <span className="absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-bold text-emerald-300">
                               <Check className="mr-1 h-4 w-4" />
                               เพิ่มเข้าคิวแล้ว
                             </span>
@@ -512,7 +570,7 @@ export function InlineSearchResultsView({
                               playNext: true,
                             })
                           }
-                          className={`inline-flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                          className={`inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition active:scale-[0.98] ${
                             isJumped
                               ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
                               : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
@@ -576,8 +634,8 @@ export function InlineSearchResultsView({
                     {cachedResults.map((song) => {
                       const key = `match_${song.id}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKey === key;
-                      const isJumping = addingKey === jumpKey;
+                      const isAdding = addingKeys.has(key);
+                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const sourceUrl = song.youtubeId
@@ -587,7 +645,7 @@ export function InlineSearchResultsView({
                       return (
                         <div
                           key={song.id}
-                          className="flex items-center gap-2.5 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.06] p-2.5"
+                          className="card-deferred flex items-center gap-2.5 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.06] p-2.5"
                         >
                           <button
                             type="button"
@@ -608,7 +666,7 @@ export function InlineSearchResultsView({
                                 playNext: false,
                               })
                             }
-                            className="group flex min-w-0 flex-1 items-center gap-3 text-left"
+                            className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left transition active:scale-[0.98]"
                           >
                             <div className="h-14 w-24 shrink-0 overflow-hidden rounded-lg bg-black">
                               {song.thumbnailUrl ? (
@@ -616,6 +674,8 @@ export function InlineSearchResultsView({
                                 <img
                                   src={song.thumbnailUrl}
                                   alt={song.title}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="h-full w-full object-cover"
                                 />
                               ) : (
@@ -657,7 +717,7 @@ export function InlineSearchResultsView({
                                 playNext: true,
                               })
                             }
-                            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-bold transition ${
+                            className={`inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-bold transition active:scale-[0.98] ${
                               isJumped
                                 ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-100'
                                 : 'border-amber-400/35 bg-amber-500/18 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
@@ -695,8 +755,8 @@ export function InlineSearchResultsView({
                     {youtubeResults.map((yt) => {
                       const key = `yt_full_${yt.youtubeId}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKey === key;
-                      const isJumping = addingKey === jumpKey;
+                      const isAdding = addingKeys.has(key);
+                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const isReadyCached = yt.cachedSong?.status === 'ready';
@@ -704,7 +764,7 @@ export function InlineSearchResultsView({
                       return (
                         <article
                           key={yt.youtubeId}
-                          className="group flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#12141c] transition hover:border-white/25"
+                          className="card-deferred group flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#12141c] transition hover:border-white/25"
                         >
                           <button
                             type="button"
@@ -726,14 +786,16 @@ export function InlineSearchResultsView({
                               })
                             }
                             title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
-                            className="flex flex-1 flex-col text-left disabled:opacity-60"
+                            className="flex flex-1 flex-col text-left transition active:scale-[0.98] disabled:opacity-60"
                           >
                             <div className="relative aspect-video w-full overflow-hidden bg-black">
                               {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
                                 src={yt.thumbnailUrl}
                                 alt={yt.title}
-                                className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                                loading="lazy"
+                                decoding="async"
+                                className="h-full w-full object-cover transition duration-300 [@media(hover:hover)]:group-hover:scale-105"
                               />
                               {isReadyCached && (
                                 <span className="absolute left-2 top-2 rounded-full bg-emerald-500/90 px-2 py-0.5 text-[10px] font-bold text-slate-950">
@@ -751,7 +813,7 @@ export function InlineSearchResultsView({
                                 </span>
                               )}
                               {isAdded && (
-                                <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-xs font-bold text-emerald-300 backdrop-blur-[1px]">
+                                <span className="absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-bold text-emerald-300">
                                   <Check className="mr-1 h-4 w-4" />
                                   เพิ่มเข้าคิวแล้ว
                                 </span>
@@ -794,7 +856,7 @@ export function InlineSearchResultsView({
                                   playNext: true,
                                 })
                               }
-                              className={`inline-flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                              className={`inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition active:scale-[0.98] ${
                                 isJumped
                                   ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
                                   : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
@@ -822,7 +884,7 @@ export function InlineSearchResultsView({
                       type="button"
                       disabled={loadingMore}
                       onClick={() => void runSearch(trimmed, Math.min(24, resultLimit + 8), true)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/8 px-5 py-2 text-xs font-semibold text-white transition hover:bg-white/15 disabled:opacity-50"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-white/15 bg-white/8 px-5 py-2 text-xs font-semibold text-white transition hover:bg-white/15 active:scale-[0.98] disabled:opacity-50"
                     >
                       {loadingMore ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
@@ -840,4 +902,4 @@ export function InlineSearchResultsView({
       )}
     </section>
   );
-}
+});

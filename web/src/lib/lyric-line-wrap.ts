@@ -238,6 +238,9 @@ function scoreSplitWidths(
   return score;
 }
 
+const SPLIT_CACHE_MAX = 256;
+const splitBalancedCache = new Map<string, BalancedTextLine[]>();
+
 /**
  * Splits a single karaoke lyric string into 1, 2, or 3 visually balanced lines
  * without mid-word breaks (Thai or English) and without lonely orphan words.
@@ -251,15 +254,35 @@ export function splitBalancedLyricLines(
   const clean = rawText.trim().replace(/\s+/g, ' ');
   if (!clean) return [];
 
+  const cacheKey = `${maxUnitsPerLine}|${clean}`;
+  const cached = splitBalancedCache.get(cacheKey);
+  if (cached) {
+    // Promote entry in LRU order
+    splitBalancedCache.delete(cacheKey);
+    splitBalancedCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const storeResult = (result: BalancedTextLine[]): BalancedTextLine[] => {
+    if (splitBalancedCache.size >= SPLIT_CACHE_MAX) {
+      const oldestKey = splitBalancedCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        splitBalancedCache.delete(oldestKey);
+      }
+    }
+    splitBalancedCache.set(cacheKey, result);
+    return result;
+  };
+
   const isThai = hasThaiScript(clean);
   const totalWidth = measureVisualWidth(clean);
   if (totalWidth <= maxUnitsPerLine) {
-    return [{ text: clean, startRatio: 0, endRatio: 1, isThai }];
+    return storeResult([{ text: clean, startRatio: 0, endRatio: 1, isThai }]);
   }
 
   const tokens = tokenizeLyricText(clean);
   if (tokens.length <= 1) {
-    return [{ text: clean, startRatio: 0, endRatio: 1, isThai }];
+    return storeResult([{ text: clean, startRatio: 0, endRatio: 1, isThai }]);
   }
 
   const wantThreeLines = totalWidth > maxUnitsPerLine * 1.95 && tokens.length >= 4;
@@ -335,17 +358,19 @@ export function splitBalancedLyricLines(
   const sumW = lineWidths.reduce((a, b) => a + b, 0);
 
   let cursor = 0;
-  return rawLines.map((lineText, idx) => {
-    const startRatio = cursor;
-    const endRatio = idx === rawLines.length - 1 ? 1 : Math.min(1, cursor + lineWidths[idx] / sumW);
-    cursor = endRatio;
-    return {
-      text: lineText,
-      startRatio,
-      endRatio,
-      isThai: hasThaiScript(lineText) || isThai,
-    };
-  });
+  return storeResult(
+    rawLines.map((lineText, idx) => {
+      const startRatio = cursor;
+      const endRatio = idx === rawLines.length - 1 ? 1 : Math.min(1, cursor + lineWidths[idx] / sumW);
+      cursor = endRatio;
+      return {
+        text: lineText,
+        startRatio,
+        endRatio,
+        isThai: hasThaiScript(lineText) || isThai,
+      };
+    })
+  );
 }
 
 export interface BalancedWordEntry {

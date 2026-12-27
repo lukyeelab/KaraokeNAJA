@@ -2,6 +2,7 @@ const DB_NAME = 'bandbox_guest_profile_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'profile';
 const PROFILE_KEY = 'current';
+const LOCAL_STORAGE_KEY = 'bandbox_guest_profile_v1';
 
 export interface GuestProfile {
   name: string;
@@ -14,6 +15,49 @@ function createDeviceId(): string {
     return `dev_${crypto.randomUUID()}`;
   }
   return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function normalizeProfile(raw: Partial<GuestProfile> | null | undefined): GuestProfile | null {
+  if (!raw || typeof raw.name !== 'string') return null;
+  const name = raw.name.trim().slice(0, 32);
+  if (!name) return null;
+  const deviceId = typeof raw.deviceId === 'string' ? raw.deviceId.trim() : '';
+  if (!deviceId) return null;
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+      ? raw.updatedAt
+      : Date.now();
+  return { name, deviceId, updatedAt };
+}
+
+function writeLocalStorageMirror(profile: GuestProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(profile));
+  } catch {
+    // Ignore Safari private browsing / quota / SSR restrictions
+  }
+}
+
+function clearLocalStorageMirror(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LOCAL_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function getGuestProfileSync(): GuestProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const rawText = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (!rawText) return null;
+    const parsed = JSON.parse(rawText) as Partial<GuestProfile> | null;
+    return normalizeProfile(parsed);
+  } catch {
+    return null;
+  }
 }
 
 function openGuestDb(): Promise<IDBDatabase> {
@@ -43,17 +87,22 @@ export async function getGuestProfile(): Promise<GuestProfile | null> {
       req.onsuccess = () => resolve((req.result as Partial<GuestProfile> | undefined) ?? null);
       req.onerror = () => reject(req.error);
     });
-    if (!raw || !raw.name) return null;
+    if (!raw || !raw.name) {
+      return getGuestProfileSync();
+    }
     if (!raw.deviceId) {
       return await saveGuestProfile(raw.name, createDeviceId());
     }
-    return {
-      name: raw.name,
+    const profile: GuestProfile = {
+      name: raw.name.trim().slice(0, 32),
       deviceId: raw.deviceId,
       updatedAt: raw.updatedAt ?? Date.now(),
     };
+    if (!profile.name) return getGuestProfileSync();
+    writeLocalStorageMirror(profile);
+    return profile;
   } catch {
-    return null;
+    return getGuestProfileSync();
   }
 }
 
@@ -63,6 +112,12 @@ export async function saveGuestProfile(
 ): Promise<GuestProfile> {
   const clean = name.trim().slice(0, 32);
   let deviceId = (existingDeviceId || '').trim();
+  if (!deviceId) {
+    const syncCached = getGuestProfileSync();
+    if (syncCached?.deviceId) {
+      deviceId = syncCached.deviceId;
+    }
+  }
   if (!deviceId) {
     try {
       const db = await openGuestDb();
@@ -78,6 +133,7 @@ export async function saveGuestProfile(
     }
   }
   const profile: GuestProfile = { name: clean, deviceId, updatedAt: Date.now() };
+  writeLocalStorageMirror(profile);
   try {
     const db = await openGuestDb();
     await new Promise<void>((resolve, reject) => {
@@ -93,6 +149,7 @@ export async function saveGuestProfile(
 }
 
 export async function clearGuestProfile(): Promise<void> {
+  clearLocalStorageMirror();
   try {
     const db = await openGuestDb();
     await new Promise<void>((resolve, reject) => {

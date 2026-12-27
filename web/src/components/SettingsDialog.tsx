@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef } from 'react';
+import { memo, useEffect, useId, useRef } from 'react';
 import { Cloud, Cpu, Database, HardDrive, Settings, Trash2, X } from 'lucide-react';
 import {
   AUDIO_FORMAT_META,
@@ -27,7 +27,7 @@ function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function SettingsDialog({
+export const SettingsDialog = memo(function SettingsDialog({
   open,
   settings,
   workerStatus,
@@ -40,6 +40,8 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -53,11 +55,11 @@ export function SettingsDialog({
     if (!dialog) return;
     const handleClose = () => {
       dialog.returnValue = '';
-      onClose();
+      onCloseRef.current();
     };
     dialog.addEventListener('close', handleClose);
     return () => dialog.removeEventListener('close', handleClose);
-  }, [onClose]);
+  }, []);
 
   const formats: AudioFormat[] = ['flac', 'opus', 'wav'];
   const usedMb = cacheStats.totalBytes / (1024 * 1024);
@@ -146,7 +148,7 @@ export function SettingsDialog({
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-white">
                   <Cpu className="h-4 w-4 text-cyan-300" />
-                  Tier 1: Tablet WebGPU (เครื่องนี้)
+                  Tier 1: Tablet / Browser Device Info (เครื่องนี้)
                 </span>
                 <span
                   className={`rounded-full px-2 py-0.5 font-mono-tech text-[10px] ${
@@ -160,6 +162,9 @@ export function SettingsDialog({
               </div>
               <p className="mt-1 text-[11px] text-slate-400">
                 {tabletCapability?.reason || 'กำลังตรวจสอบความสามารถ GPU บนเครื่องนี้...'}
+              </p>
+              <p className="mt-1 text-[11px] text-emerald-300/90">
+                iPad/Tablet จะไม่มีวันดาวน์โหลดโมเดล AI ลงเครื่อง — โมเดล AI ทั้งหมด (Demucs, Whisper, MMS_FA, RVC, UVR5) เก็บแคชล่วงหน้าไว้บนคอมที่บ้าน (worker/.cache) และดาวน์โหลดครั้งเดียวบน PC เท่านั้นหากยังไม่มี
               </p>
             </div>
 
@@ -185,7 +190,7 @@ export function SettingsDialog({
                 </span>
               </div>
               <p className="mt-1 text-[11px] text-slate-400">
-                รองรับทั้ง Lane 1 (ด่วน) และ Lane 2 (แอบแยกเพลงที่ถูกลบเก็บเข้า Google Drive 5TB ตอนว่าง)
+                รันโมเดล Demucs, Whisper, MMS_FA, RVC, UVR5 จาก worker/.cache บนคอมที่บ้านโดยตรง • รองรับทั้ง Lane 1 (ด่วน) และ Lane 2 (แอบแยกเพลงที่ถูกลบเก็บเข้า Google Drive 5TB ตอนว่าง)
               </p>
             </div>
 
@@ -263,4 +268,4 @@ export function SettingsDialog({
       </div>
     </dialog>
   );
-}
+});

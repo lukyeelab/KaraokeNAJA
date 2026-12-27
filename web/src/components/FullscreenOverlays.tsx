@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AudioLines,
   Check,
@@ -54,7 +54,7 @@ export interface FullscreenUpNextShelfProps {
   onPointerLeave?: () => void;
 }
 
-export function FullscreenUpNextShelf({
+export const FullscreenUpNextShelf = memo(function FullscreenUpNextShelf({
   items,
   cachedKeys,
   onPlayItem,
@@ -70,7 +70,7 @@ export function FullscreenUpNextShelf({
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       aria-label="เพลงถัดไปในคิว"
-      className="absolute inset-x-3 bottom-[84px] z-30 mx-auto max-w-[1440px] rounded-2xl border border-white/14 bg-[#0b0d14]/90 p-3.5 shadow-2xl backdrop-blur-xl sm:inset-x-5"
+      className="absolute inset-x-3 bottom-[84px] z-30 mx-auto max-w-[1440px] rounded-2xl border border-white/14 bg-[#0b0d14]/95 p-3.5 shadow-2xl sm:inset-x-5 [@media(pointer:fine)]:bg-[#0b0d14]/90 [@media(pointer:fine)]:backdrop-blur-md"
     >
       <div className="mb-2.5 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -88,7 +88,7 @@ export function FullscreenUpNextShelf({
             <button
               type="button"
               onClick={onAddSong}
-              className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/8 px-3 py-1 text-xs font-semibold text-white transition hover:bg-white/16"
+              className="inline-flex min-h-[40px] items-center gap-1 rounded-full border border-white/15 bg-white/8 px-3.5 text-xs font-semibold text-white transition hover:bg-white/16 active:scale-[0.98]"
             >
               <Plus className="h-3.5 w-3.5" />
               เพิ่มเพลง
@@ -98,7 +98,7 @@ export function FullscreenUpNextShelf({
             type="button"
             onClick={onHide}
             aria-label="ซ่อนแถบเพลงถัดไป"
-            className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-white/6 px-2.5 py-1 text-xs font-semibold text-slate-300 transition hover:bg-white/14 hover:text-white"
+            className="inline-flex min-h-[40px] items-center gap-1 rounded-full border border-white/12 bg-white/6 px-3 text-xs font-semibold text-slate-300 transition hover:bg-white/14 hover:text-white active:scale-[0.98]"
           >
             <ChevronDown className="h-3.5 w-3.5" />
             ซ่อน
@@ -122,7 +122,7 @@ export function FullscreenUpNextShelf({
                 key={item.id}
                 type="button"
                 onClick={() => onPlayItem(item.id)}
-                className="group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04] text-left transition hover:border-[#ff5a1f]/60 hover:bg-white/[0.09] focus-visible:outline-2 focus-visible:outline-[#ff5a1f]"
+                className="card-deferred group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04] text-left transition hover:border-[#ff5a1f]/60 hover:bg-white/[0.09] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-[#ff5a1f]"
               >
                 <div className="relative aspect-video w-full overflow-hidden bg-black/60">
                   {item.song.thumbnailUrl ? (
@@ -130,7 +130,9 @@ export function FullscreenUpNextShelf({
                     <img
                       src={item.song.thumbnailUrl}
                       alt={item.song.title}
-                      className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover transition duration-300 [@media(hover:hover)]:group-hover:scale-105"
                     />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center text-slate-500">
@@ -139,7 +141,7 @@ export function FullscreenUpNextShelf({
                   )}
 
                   {/* Rank Badge */}
-                  <span className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono-tech text-[10px] font-bold text-white backdrop-blur-xs">
+                  <span className="absolute left-1.5 top-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono-tech text-[10px] font-bold text-white">
                     #{idx + 1}
                   </span>
 
@@ -201,7 +203,7 @@ export function FullscreenUpNextShelf({
       )}
     </div>
   );
-}
+});
 
 export interface FullscreenMixerControlProps {
   levels: MixerLevels;
@@ -283,7 +285,7 @@ const CHANNEL_META: Array<{
   },
 ];
 
-export function FullscreenMixerDrawer({
+export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
   levels,
   muted,
   solo,
@@ -322,7 +324,7 @@ export function FullscreenMixerDrawer({
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       aria-label="สตูดิโอมิกเซอร์เต็มจอ"
-      className="absolute bottom-[84px] right-3 z-30 flex max-h-[calc(100vh-116px)] w-[min(94vw,420px)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0c0f18]/92 shadow-2xl backdrop-blur-xl sm:right-5"
+      className="absolute bottom-[84px] right-3 z-30 flex max-h-[calc(100vh-116px)] w-[min(94vw,420px)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0c0f18]/95 shadow-2xl sm:right-5 [@media(pointer:fine)]:bg-[#0c0f18]/92 [@media(pointer:fine)]:backdrop-blur-md"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
@@ -344,7 +346,7 @@ export function FullscreenMixerDrawer({
             onClick={onResetAll}
             disabled={!canMix}
             title="รีเซ็ตทุกแทร็ก คีย์ และความเร็ว"
-            className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/6 px-2.5 py-1 text-[11px] font-semibold text-slate-200 transition hover:bg-white/14 disabled:opacity-35"
+            className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-white/12 bg-white/6 px-3 text-[11px] font-semibold text-slate-200 transition hover:bg-white/14 disabled:opacity-35"
           >
             <RotateCcw className="h-3 w-3" />
             รีเซ็ต
@@ -353,7 +355,7 @@ export function FullscreenMixerDrawer({
             type="button"
             onClick={onClose}
             aria-label="ปิดมิกเซอร์"
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -419,7 +421,7 @@ export function FullscreenMixerDrawer({
                       type="button"
                       disabled={channelDisabled}
                       onClick={() => onToggleMute(ch.key)}
-                      className={`h-6 w-6 rounded text-[10px] font-bold transition ${
+                      className={`flex min-h-[36px] min-w-[36px] items-center justify-center rounded text-[11px] font-bold transition [@media(pointer:fine)]:min-h-[28px] [@media(pointer:fine)]:min-w-[28px] ${
                         isMuted
                           ? 'bg-rose-500 text-white'
                           : 'bg-white/8 text-slate-300 hover:bg-white/16'
@@ -431,7 +433,7 @@ export function FullscreenMixerDrawer({
                       type="button"
                       disabled={channelDisabled}
                       onClick={() => onToggleSolo(ch.key)}
-                      className={`h-6 w-6 rounded text-[10px] font-bold transition ${
+                      className={`flex min-h-[36px] min-w-[36px] items-center justify-center rounded text-[11px] font-bold transition [@media(pointer:fine)]:min-h-[28px] [@media(pointer:fine)]:min-w-[28px] ${
                         isSolo
                           ? 'bg-amber-400 text-slate-950'
                           : 'bg-white/8 text-slate-300 hover:bg-white/16'
@@ -671,7 +673,7 @@ export function FullscreenMixerDrawer({
               <button
                 type="button"
                 onClick={onOpenAddSong}
-                className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/6 px-2 py-2 text-[11px] font-semibold text-white transition hover:bg-white/14"
+                className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/6 px-2 py-2 text-[11px] font-semibold text-white transition hover:bg-white/14"
               >
                 <Plus className="h-3.5 w-3.5 text-[#ff7a2f]" />
                 เพิ่มเพลง
@@ -681,7 +683,7 @@ export function FullscreenMixerDrawer({
               <button
                 type="button"
                 onClick={onOpenVoiceStudio}
-                className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/6 px-2 py-2 text-[11px] font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/20"
+                className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/6 px-2 py-2 text-[11px] font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/20"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 โคลนเสียง
@@ -691,7 +693,7 @@ export function FullscreenMixerDrawer({
               <button
                 type="button"
                 onClick={onOpenQr}
-                className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/6 px-2 py-2 text-[11px] font-semibold text-slate-200 transition hover:bg-white/14"
+                className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/6 px-2 py-2 text-[11px] font-semibold text-slate-200 transition hover:bg-white/14"
               >
                 <QrCode className="h-3.5 w-3.5" />
                 QR เพื่อน
@@ -702,7 +704,7 @@ export function FullscreenMixerDrawer({
       </div>
     </aside>
   );
-}
+});
 
 export interface FullscreenSearchControlProps {
   defaultAudioFormat: AudioFormat;
@@ -731,7 +733,7 @@ interface FsLibraryApiResponse {
   hasMore: boolean;
 }
 
-export function FullscreenSearchOverlay({
+export const FullscreenSearchOverlay = memo(function FullscreenSearchOverlay({
   defaultAudioFormat,
   defaultReplaceExisting,
   requestedBy,
@@ -759,7 +761,7 @@ export function FullscreenSearchOverlay({
   const [libraryHasMore, setLibraryHasMore] = useState(false);
   const [loadingLibrary, setLoadingLibrary] = useState(false);
 
-  const [addingKey, setAddingKey] = useState<string | null>(null);
+  const [addingKeys, setAddingKeys] = useState<Set<string>>(() => new Set());
   const [addedKeys, setAddedKeys] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
 
@@ -876,7 +878,18 @@ export function FullscreenSearchOverlay({
 
   const handleQueue = useCallback(
     async (key: string, payload: SongSubmitPayload) => {
-      setAddingKey(key);
+      let alreadyAdding = false;
+      setAddingKeys((prev) => {
+        if (prev.has(key)) {
+          alreadyAdding = true;
+          return prev;
+        }
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      if (alreadyAdding) return;
+
       setError(null);
       try {
         await onSubmitSong(payload);
@@ -891,7 +904,12 @@ export function FullscreenSearchOverlay({
       } catch (err) {
         setError(err instanceof Error ? err.message : 'เพิ่มเพลงไม่สำเร็จ');
       } finally {
-        setAddingKey(null);
+        setAddingKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
     },
     [onSubmitSong]
@@ -905,14 +923,14 @@ export function FullscreenSearchOverlay({
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       aria-label="ค้นหาเพลงในโหมดเต็มจอ"
-      className="absolute inset-0 z-40 flex items-start justify-center bg-black/55 px-3 pb-24 pt-10 backdrop-blur-[2px] sm:px-6"
+      className="absolute inset-0 z-40 flex items-start justify-center bg-black/85 px-3 pb-24 pt-10 sm:px-6 [@media(pointer:fine)]:bg-black/70 [@media(pointer:fine)]:backdrop-blur-md"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-full w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0c0e17]/95 shadow-2xl backdrop-blur-xl"
+        className="flex max-h-full w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0c0e17] shadow-2xl"
       >
         {/* Top YouTube Music Search Input */}
-        <div className="flex items-center gap-2.5 border-b border-white/10 px-4 py-3">
+        <div className="flex min-h-[52px] items-center gap-2.5 border-b border-white/10 px-4 py-2.5">
           <Search className="h-4 w-4 shrink-0 text-[#ff7a2f]" />
           <input
             ref={inputRef}
@@ -926,7 +944,7 @@ export function FullscreenSearchOverlay({
               }
             }}
             placeholder="ค้นหาเพลง ศิลปิน หรือวางลิงก์ YouTube (ไม่ต้องออกจากเต็มจอ)..."
-            className="w-full bg-transparent text-sm text-white placeholder:text-slate-400 focus:outline-none"
+            className="w-full bg-transparent text-base text-white placeholder:text-slate-400 focus:outline-none [@media(pointer:fine)]:text-sm"
           />
           {searching && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-400" />}
           {query && (
@@ -937,7 +955,7 @@ export function FullscreenSearchOverlay({
                 inputRef.current?.focus();
               }}
               aria-label="ล้างคำค้นหา"
-              className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full text-slate-400 hover:bg-white/10 hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
@@ -945,30 +963,36 @@ export function FullscreenSearchOverlay({
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/15 bg-white/8 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-white/18"
+            className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-full border border-white/15 bg-white/8 px-3.5 text-xs font-bold text-white transition hover:bg-white/18 active:scale-[0.98]"
           >
             <X className="h-3.5 w-3.5" />
             ปิด
           </button>
         </div>
 
-        {/* Autocomplete Suggestion Chips */}
-        {suggestions.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 border-b border-white/8 bg-white/[0.02] px-4 py-2">
-            {suggestions.map((sug) => (
-              <button
-                key={sug}
-                type="button"
-                onClick={() => {
-                  setQuery(sug);
-                  void runSearch(sug, 8, false);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/6 px-3 py-1 text-xs text-slate-200 transition hover:border-[#ff5a1f]/50 hover:bg-white/12 hover:text-white"
-              >
-                <Search className="h-3 w-3 text-slate-400" />
-                {sug}
-              </button>
-            ))}
+        {/* Reserved-Height Autocomplete Suggestion Strip (prevents vertical layout jump mid-tap!) */}
+        {trimmed && (
+          <div className="flex h-12 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/8 bg-white/[0.02] px-4">
+            {suggestions.length > 0 ? (
+              suggestions.map((sug) => (
+                <button
+                  key={sug}
+                  type="button"
+                  onClick={() => {
+                    setQuery(sug);
+                    void runSearch(sug, 8, false);
+                  }}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-white/12 bg-white/6 px-3 text-xs text-slate-200 transition hover:border-[#ff5a1f]/50 hover:bg-white/12 hover:text-white"
+                >
+                  <Search className="h-3 w-3 text-slate-400" />
+                  {sug}
+                </button>
+              ))
+            ) : (
+              <span className="text-xs text-slate-500">
+                กด Enter เพื่อค้นหา &ldquo;{trimmed}&rdquo;
+              </span>
+            )}
           </div>
         )}
 
@@ -1000,8 +1024,8 @@ export function FullscreenSearchOverlay({
                   {librarySongs.map((song) => {
                     const key = `fs_lib_${song.id}`;
                     const jumpKey = `${key}_next`;
-                    const isAdding = addingKey === key;
-                    const isJumping = addingKey === jumpKey;
+                    const isAdding = addingKeys.has(key);
+                    const isJumping = addingKeys.has(jumpKey);
                     const isAdded = Boolean(addedKeys[key]);
                     const isJumped = Boolean(addedKeys[jumpKey]);
                     const sourceUrl = song.youtubeId
@@ -1011,7 +1035,7 @@ export function FullscreenSearchOverlay({
                     return (
                       <div
                         key={song.id}
-                        className="group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]"
+                        className="card-deferred group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]"
                       >
                         <button
                           type="button"
@@ -1030,7 +1054,7 @@ export function FullscreenSearchOverlay({
                             })
                           }
                           title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
-                          className="flex flex-1 flex-col text-left"
+                          className="flex flex-1 flex-col text-left transition active:scale-[0.98]"
                         >
                           <div className="relative aspect-video w-full overflow-hidden bg-black">
                             {song.thumbnailUrl ? (
@@ -1038,6 +1062,8 @@ export function FullscreenSearchOverlay({
                               <img
                                 src={song.thumbnailUrl}
                                 alt={song.title}
+                                loading="lazy"
+                                decoding="async"
                                 className="h-full w-full object-cover"
                               />
                             ) : (
@@ -1054,7 +1080,7 @@ export function FullscreenSearchOverlay({
                               </span>
                             )}
                             {isAdded && (
-                              <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-xs font-bold text-emerald-300">
+                              <span className="absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-bold text-emerald-300">
                                 <Check className="mr-1 h-3.5 w-3.5" />
                                 เข้าคิวแล้ว
                               </span>
@@ -1084,7 +1110,7 @@ export function FullscreenSearchOverlay({
                                 playNext: true,
                               })
                             }
-                            className={`inline-flex w-full items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                            className={`inline-flex min-h-[40px] w-full items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition active:scale-[0.98] ${
                               isJumped
                                 ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
                                 : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
@@ -1141,7 +1167,7 @@ export function FullscreenSearchOverlay({
               </div>
               <button
                 type="button"
-                disabled={addingKey === 'fs_probe'}
+                disabled={addingKeys.has('fs_probe')}
                 onClick={() =>
                   void handleQueue('fs_probe', {
                     sourceInput: youtubeProbe.sourceUrl,
@@ -1155,7 +1181,7 @@ export function FullscreenSearchOverlay({
                     playNext: false,
                   })
                 }
-                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#ff5a1f] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#ff6d38]"
+                className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-full bg-[#ff5a1f] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#ff6d38] active:scale-[0.98]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 เพิ่มลิงก์นี้
@@ -1175,8 +1201,8 @@ export function FullscreenSearchOverlay({
                     {cachedResults.map((song) => {
                       const key = `fs_c_${song.id}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKey === key;
-                      const isJumping = addingKey === jumpKey;
+                      const isAdding = addingKeys.has(key);
+                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const sourceUrl = song.youtubeId
@@ -1186,7 +1212,7 @@ export function FullscreenSearchOverlay({
                       return (
                         <div
                           key={song.id}
-                          className="flex items-center gap-2.5 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.07] p-2"
+                          className="card-deferred flex items-center gap-2.5 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.07] p-2"
                         >
                           <button
                             type="button"
@@ -1204,7 +1230,7 @@ export function FullscreenSearchOverlay({
                                 playNext: false,
                               })
                             }
-                            className="group flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                            className="group flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left transition active:scale-[0.98]"
                           >
                             <div className="h-11 w-18 shrink-0 overflow-hidden rounded bg-black">
                               {song.thumbnailUrl && (
@@ -1212,6 +1238,8 @@ export function FullscreenSearchOverlay({
                                 <img
                                   src={song.thumbnailUrl}
                                   alt={song.title}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="h-full w-full object-cover"
                                 />
                               )}
@@ -1239,7 +1267,7 @@ export function FullscreenSearchOverlay({
                                 playNext: true,
                               })
                             }
-                            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold ${
+                            className={`inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-bold transition active:scale-[0.98] ${
                               isJumped
                                 ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-100'
                                 : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
@@ -1275,8 +1303,8 @@ export function FullscreenSearchOverlay({
                     {youtubeResults.map((yt) => {
                       const key = `fs_yt_${yt.youtubeId}`;
                       const jumpKey = `${key}_next`;
-                      const isAdding = addingKey === key;
-                      const isJumping = addingKey === jumpKey;
+                      const isAdding = addingKeys.has(key);
+                      const isJumping = addingKeys.has(jumpKey);
                       const isAdded = Boolean(addedKeys[key]);
                       const isJumped = Boolean(addedKeys[jumpKey]);
                       const isReadyCached = yt.cachedSong?.status === 'ready';
@@ -1284,7 +1312,7 @@ export function FullscreenSearchOverlay({
                       return (
                         <div
                           key={yt.youtubeId}
-                          className="group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]"
+                          className="card-deferred group flex flex-col overflow-hidden rounded-xl border border-white/10 bg-white/[0.04]"
                         >
                           <button
                             type="button"
@@ -1303,13 +1331,15 @@ export function FullscreenSearchOverlay({
                               })
                             }
                             title="กดที่ปกหรือชื่อเพลงเพื่อเพิ่มเข้าคิวทันที"
-                            className="flex flex-1 flex-col text-left"
+                            className="flex flex-1 flex-col text-left transition active:scale-[0.98]"
                           >
                             <div className="relative aspect-video w-full overflow-hidden bg-black">
                               {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
                                 src={yt.thumbnailUrl}
                                 alt={yt.title}
+                                loading="lazy"
+                                decoding="async"
                                 className="h-full w-full object-cover"
                               />
                               {isReadyCached && (
@@ -1323,7 +1353,7 @@ export function FullscreenSearchOverlay({
                                 </span>
                               )}
                               {isAdded && (
-                                <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-xs font-bold text-emerald-300">
+                                <span className="absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-bold text-emerald-300">
                                   <Check className="mr-1 h-3.5 w-3.5" />
                                   เข้าคิวแล้ว
                                 </span>
@@ -1355,7 +1385,7 @@ export function FullscreenSearchOverlay({
                                   playNext: true,
                                 })
                               }
-                              className={`inline-flex w-full items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                              className={`inline-flex min-h-[40px] w-full items-center justify-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition active:scale-[0.98] ${
                                 isJumped
                                   ? 'border-emerald-400/40 bg-emerald-500/25 text-emerald-200'
                                   : 'border-amber-400/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500 hover:text-slate-950'
@@ -1412,4 +1442,4 @@ export function FullscreenSearchOverlay({
       </div>
     </div>
   );
-}
+});

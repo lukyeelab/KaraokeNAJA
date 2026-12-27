@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, QrCode, Radio, Settings, Sparkles } from 'lucide-react';
@@ -13,9 +13,18 @@ import { InlineSearchResultsView } from '@/components/InlineSearchResultsView';
 import { QrShareDialog } from '@/components/QrShareDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { VoiceCloneDialog } from '@/components/VoiceCloneDialog';
-import { StemMixerEngine, type StemMeterSnapshot } from '@/lib/audio/stem-mixer-engine';
+import { StemMixerEngine } from '@/lib/audio/stem-mixer-engine';
+import {
+  createPlaybackClockStore,
+  type PlaybackClockStore,
+} from '@/lib/audio/playback-clock-store';
 import { karaokeCache, type CacheStats } from '@/lib/cache/indexeddb-cache';
-import { detectTabletWebGpuCapability, type TabletCapabilityReport } from '@/lib/ai/tablet-capability';
+import {
+  detectDeviceAudioProfile,
+  detectTabletWebGpuCapability,
+  type DeviceAudioProfile,
+  type TabletCapabilityReport,
+} from '@/lib/ai/tablet-capability';
 import { GoogleDriveGasAdapter } from '@/lib/storage/drive-client';
 import { getSupabaseBrowserClient } from '@/lib/data/supabase-client';
 import {
@@ -23,6 +32,7 @@ import {
   STEM_NAMES,
   type AudioFormat,
   type LyricsAlignmentMode,
+  type MixerChannelName,
   type MixerFlags,
   type MixerLevels,
   type QueueItem,
@@ -44,23 +54,93 @@ interface QueueApiPayload {
   wishlist: QueueItem[];
 }
 
+function fingerprintQueueItem(item: QueueItem | null): string {
+  if (!item) return 'null';
+  const s = item.song as SongRecord;
+  const df = s.driveFiles;
+  const vcKeys = df?.voiceCovers ? Object.keys(df.voiceCovers).sort().join(',') : '';
+  return [
+    item.id,
+    item.position,
+    item.mode,
+    item.status,
+    item.isPriorityJump ? '1' : '0',
+    s.id,
+    s.status,
+    s.audioFormat,
+    s.durationSec,
+    s.lyricsSource || '',
+    s.lyricsSynced?.length || 0,
+    s.errorMessage || '',
+    df?.vocals?.fileId || '',
+    df?.localCached ? '1' : '0',
+    df?.vocals?.localOnly ? '1' : '0',
+    df?.subtitles?.updatedAt || '',
+    df?.subtitles?.mode || '',
+    df?.lyricsOffsetMs ?? '',
+    df?.driveUploadError || '',
+    vcKeys,
+  ].join('|');
+}
+
+function fingerprintQueuePayload(data: QueueApiPayload): string {
+  const r = data.room;
+  const rs = r?.settings;
+  const roomSig = r
+    ? [
+        r.id,
+        r.name,
+        rs?.audioFormat,
+        rs?.replaceExistingFormat ? '1' : '0',
+        rs?.allowGuestReorder ? '1' : '0',
+        rs?.indexedDbQuotaMb,
+      ].join('|')
+    : 'null';
+  const playingSig = fingerprintQueueItem(data.playing);
+  const queuedSig = data.queued.map(fingerprintQueueItem).join(';');
+  const wishSig = data.wishlist.map((w) => `${w.id}:${w.song.status}`).join(';');
+  return `${roomSig}#${playingSig}#${queuedSig}#${data.wishlistCount}#${wishSig}`;
+}
+
 export default function HostStagePage() {
   const params = useParams<{ roomCode: string }>();
   const roomCode = (params.roomCode || 'DEMO01').toUpperCase();
 
+  // Isolated 60fps PlaybackClockStore — ZERO 60fps React re-renders on HostStagePage!
+  const clockStoreRef = useRef<PlaybackClockStore | null>(null);
+  const clockStoreDisposedRef = useRef(false);
+  const [, setClockStoreEpoch] = useState(0);
+  if (!clockStoreRef.current) {
+    clockStoreRef.current = createPlaybackClockStore();
+  }
+  const clockStore = clockStoreRef.current;
+
+  const deviceProfileRef = useRef<DeviceAudioProfile | null>(null);
+  const getDeviceProfile = useCallback((): DeviceAudioProfile => {
+    if (!deviceProfileRef.current) {
+      deviceProfileRef.current = detectDeviceAudioProfile();
+    }
+    return deviceProfileRef.current;
+  }, []);
+
   const engineRef = useRef<StemMixerEngine | null>(null);
   const stageRef = useRef<StagePlayerHandle | null>(null);
-  const preloadingKeysRef = useRef<Set<string>>(new Set());
   const activeQueueItemIdRef = useRef<string | null>(null);
   const loadedStemsKeyRef = useRef<string | null>(null);
-  const appliedWorkerLyricsRef = useRef<string | null>(null);
+  const loadingStemsKeyRef = useRef<string | null>(null);
+  const pendingUnloadPromiseRef = useRef<Promise<void> | null>(null);
   const fetchedSubtitlesKeyRef = useRef<string | null>(null);
   const syncSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoDispatchedSongIdsRef = useRef<Set<string>>(new Set());
   const originalVocalsBlobRef = useRef<Blob | null>(null);
   const voiceVocalBlobsRef = useRef<Map<string, Blob>>(new Map());
-  const currentTimeSecRef = useRef(0);
+  const lastQueueFingerprintRef = useRef<string>('');
+  const realtimeDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isPlayingRef = useRef(false);
+  const playingRef = useRef<QueueItem | null>(null);
+  const stageLyricsRef = useRef<SyncedLine[]>([]);
+  const handleSkipNextRef = useRef<() => Promise<void>>(async () => {});
+  const syncEngineSnapshotRef = useRef<() => void>(() => {});
 
   const [hostToken, setHostToken] = useState<string>('');
   const [room, setRoom] = useState<RoomRecord | null>(null);
@@ -94,7 +174,6 @@ export default function HostStagePage() {
   const [hasAiVocalLoaded, setHasAiVocalLoaded] = useState(false);
   const [engineBackend, setEngineBackend] = useState('idle');
   const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [durationSec, setDurationSec] = useState(0);
   const [levels, setLevels] = useState<MixerLevels>({
     vocals: 100,
@@ -117,13 +196,6 @@ export default function HostStagePage() {
     drums: false,
     others: false,
   });
-  const [meters, setMeters] = useState<StemMeterSnapshot>({
-    vocals: 0,
-    ai_vocals: 0,
-    guitar: 0,
-    drums: 0,
-    others: 0,
-  });
   const [masterVolume, setMasterVolume] = useState(90);
   const [pitchSemitones, setPitchSemitones] = useState(0);
   const [tempoRate, setTempoRate] = useState(1.0);
@@ -131,7 +203,6 @@ export default function HostStagePage() {
 
   // Inline YouTube Music Search & Modals
   const [searchViewOpen, setSearchViewOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
   const [submittedSearchQuery, setSubmittedSearchQuery] = useState('');
   const [searchFocusSignal, setSearchFocusSignal] = useState(0);
   const [requestedBy, setRequestedBy] = useState('Host');
@@ -158,8 +229,9 @@ export default function HostStagePage() {
   const prefetchInFlightRef = useRef(false);
   const autoPlayNextRef = useRef(false);
 
-  currentTimeSecRef.current = currentTimeSec;
   isPlayingRef.current = isPlaying;
+  playingRef.current = playing;
+  stageLyricsRef.current = stageLyrics;
 
   const showToast = useCallback((msg: string) => {
     setStatusBanner(msg);
@@ -186,13 +258,13 @@ export default function HostStagePage() {
   const syncEngineSnapshot = useCallback(() => {
     const eng = engineRef.current;
     if (!eng) return;
+    clockStore.syncFromEngine();
     const st = eng.getState();
     setEngineLoaded(st.loaded);
     setHasAiVocalLoaded(st.hasAiVocalLoaded);
     setEngineBackend(st.engineBackend);
     setIsPlaying(st.isPlaying);
     setDurationSec(st.durationSec);
-    setCurrentTimeSec(st.currentTimeSec);
     setLevels(st.levels);
     setMuted(st.muted);
     setSolo(st.solo);
@@ -200,7 +272,8 @@ export default function HostStagePage() {
     setPitchSemitones(st.pitchSemitones);
     setTempoRate(st.tempoRate);
     setLockDrumsPitch(st.lockDrumsPitch);
-  }, []);
+  }, [clockStore]);
+  syncEngineSnapshotRef.current = syncEngineSnapshot;
 
   // Initialize room & host token (supports #ht=<token> handoff from LAN IP -> localhost, auto-creates room if missing)
   useEffect(() => {
@@ -261,7 +334,7 @@ export default function HostStagePage() {
     }
   }, [hostToken]);
 
-  const fetchHostQueue = useCallback(async () => {
+  const fetchHostQueue = useCallback(async (force = false) => {
     try {
       const res = await fetch(
         `/api/rooms/${encodeURIComponent(roomCode)}/queue?role=host`,
@@ -271,6 +344,11 @@ export default function HostStagePage() {
       );
       if (!res.ok) return;
       const data = (await res.json()) as QueueApiPayload;
+      const fp = fingerprintQueuePayload(data);
+      if (!force && fp === lastQueueFingerprintRef.current) {
+        return;
+      }
+      lastQueueFingerprintRef.current = fp;
       setRoom(data.room);
       setPlaying(data.playing);
       setQueued(data.queued);
@@ -290,33 +368,65 @@ export default function HostStagePage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'skip', hostToken }),
     });
-    await fetchHostQueue();
+    await fetchHostQueue(true);
   }, [roomCode, hostToken, fetchHostQueue, syncEngineSnapshot]);
+  handleSkipNextRef.current = handleSkipNext;
 
-  // Initialize StemMixerEngine once on client + unlock AudioContext on first user interaction
+  // Mount StemMixerEngine STRICTLY ONCE (hostToken hydration NEVER recreates AudioContext!)
   useEffect(() => {
+    // Handle React StrictMode dev remount cleanly if previous cleanup disposed the store
+    if (clockStoreDisposedRef.current || !clockStoreRef.current) {
+      clockStoreRef.current = createPlaybackClockStore();
+      clockStoreDisposedRef.current = false;
+      setClockStoreEpoch((n) => n + 1);
+    }
+    const store = clockStoreRef.current;
+
+    const profile = getDeviceProfile();
     const engine = new StemMixerEngine();
+    engine.setPreferCheaperStretch(profile.preferCheaperStretch);
     engineRef.current = engine;
+    store.bindEngine(engine);
+
     engine.onEnded(() => {
-      syncEngineSnapshot();
-      void handleSkipNext();
+      syncEngineSnapshotRef.current();
+      void handleSkipNextRef.current();
     });
 
-    const handleUserGesture = () => {
-      void engine.unlockAudio();
+    let unlocked = false;
+    const detachUnlockListeners = () => {
+      window.removeEventListener('pointerdown', handleUserGesture);
+      window.removeEventListener('touchstart', handleUserGesture);
+      window.removeEventListener('keydown', handleUserGesture);
     };
+
+    const handleUserGesture = () => {
+      if (unlocked) return;
+      void engine.unlockAudio().then(() => {
+        if (engine.getState().audioContextState === 'running') {
+          unlocked = true;
+          detachUnlockListeners();
+        }
+      });
+    };
+
     window.addEventListener('pointerdown', handleUserGesture, { passive: true });
+    window.addEventListener('touchstart', handleUserGesture, { passive: true });
     window.addEventListener('keydown', handleUserGesture, { passive: true });
 
     return () => {
-      window.removeEventListener('pointerdown', handleUserGesture);
-      window.removeEventListener('keydown', handleUserGesture);
+      detachUnlockListeners();
+      store.bindEngine(null);
+      store.dispose();
+      clockStoreDisposedRef.current = true;
       void engine.dispose();
       engineRef.current = null;
     };
-  }, [handleSkipNext, syncEngineSnapshot]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Host Realtime subscription (1 connection on Host Tablet!) + smart polling while AI is processing
+  // Host Realtime subscription (room-scoped filter + 250ms debounce!) + smart polling while AI is processing
+  const roomId = room?.id ?? null;
   const activePlayingSongStatus = playing?.mode === 'stem_ai' ? playing.song.status : null;
   const pollIntervalMs =
     activePlayingSongStatus === 'pending' ||
@@ -328,17 +438,32 @@ export default function HostStagePage() {
   useEffect(() => {
     void fetchHostQueue();
 
+    const scheduleRealtimeRefresh = () => {
+      if (realtimeDebounceTimerRef.current) {
+        clearTimeout(realtimeDebounceTimerRef.current);
+      }
+      realtimeDebounceTimerRef.current = setTimeout(() => {
+        realtimeDebounceTimerRef.current = null;
+        void fetchHostQueue();
+      }, 250);
+    };
+
     const sb = getSupabaseBrowserClient();
     let unsubscribe: (() => void) | null = null;
     if (sb) {
+      const queueFilter = roomId ? { filter: `room_id=eq.${roomId}` } : {};
       const channel = sb
-        .channel(`host_room_${roomCode}`)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'queue_items' }, () => {
-          void fetchHostQueue();
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'songs_cache' }, () => {
-          void fetchHostQueue();
-        })
+        .channel(`host_room_${roomCode}_${roomId || 'init'}`)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'queue_items', ...queueFilter },
+          scheduleRealtimeRefresh
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'songs_cache' },
+          scheduleRealtimeRefresh
+        )
         .subscribe();
       unsubscribe = () => {
         void sb.removeChannel(channel);
@@ -351,9 +476,13 @@ export default function HostStagePage() {
 
     return () => {
       clearInterval(fallbackTimer);
+      if (realtimeDebounceTimerRef.current) {
+        clearTimeout(realtimeDebounceTimerRef.current);
+        realtimeDebounceTimerRef.current = null;
+      }
       unsubscribe?.();
     };
-  }, [roomCode, fetchHostQueue, pollIntervalMs]);
+  }, [roomCode, roomId, fetchHostQueue, pollIntervalMs]);
 
   const fetchSubtitlesForSong = useCallback(
     async (song: SongRecord): Promise<{ lines: SyncedLine[]; mode: LyricsAlignmentMode | null; updatedAt: string | null }> => {
@@ -499,14 +628,16 @@ export default function HostStagePage() {
     [roomCode, hostToken]
   );
 
-  // Priority Background Prefetcher:
-  // 1) Downloads upcoming queued songs #1..#3 in parallel (Promise.all) into IndexedDB
-  // 2) Pre-decodes queued[0] AudioBuffers into RAM so switching to the next song starts in <80ms with ZERO stutter!
+  // Priority Background Prefetcher (device-profile aware for iPad/Tablet memory safety!):
+  // 1) Downloads up to profile.maxPrefetchSongs upcoming ready songs into IndexedDB
+  // 2) Pre-decodes queued[0] AudioBuffers into RAM ONLY when profile.allowRamPredecode is true!
   useEffect(() => {
     if (!room) return;
+    const profile = getDeviceProfile();
 
     const nextUp = queued[0];
     if (
+      !profile.allowRamPredecode ||
       !nextUp ||
       nextUp.mode !== 'stem_ai' ||
       (preloadedNextRef.current &&
@@ -519,7 +650,7 @@ export default function HostStagePage() {
       }
     }
 
-    if (isLoadingStems || prefetchInFlightRef.current) return;
+    if (isLoadingStems || prefetchInFlightRef.current || profile.maxPrefetchSongs <= 0) return;
 
     let cancelled = false;
     const timer = setTimeout(() => {
@@ -528,10 +659,10 @@ export default function HostStagePage() {
 
       void (async () => {
         try {
-          const top3 = queued.slice(0, 3);
+          const upcomingSlice = queued.slice(0, profile.maxPrefetchSongs);
 
-          // Pass 1: Ensure top 3 ready songs are cached in IndexedDB (in strict queue priority order)
-          for (const item of top3) {
+          // Pass 1: Ensure top N ready songs are cached in IndexedDB (in strict queue priority order)
+          for (const item of upcomingSlice) {
             if (cancelled) return;
             const song = item.song as SongRecord;
             const hasStemsSource = Boolean(
@@ -572,10 +703,11 @@ export default function HostStagePage() {
               }
             }
 
-            // Pass 2: Pre-decode queued[0] (immediate next song) into RAM AudioBuffers non-disruptively!
+            // Pass 2: Pre-decode queued[0] into RAM ONLY on high-memory desktop devices!
             if (
+              profile.allowRamPredecode &&
               !cancelled &&
-              item.id === top3[0]?.id &&
+              item.id === upcomingSlice[0]?.id &&
               engineRef.current &&
               (preloadedNextRef.current?.canonicalKey !== song.canonicalKey ||
                 preloadedNextRef.current?.audioFormat !== song.audioFormat)
@@ -583,7 +715,9 @@ export default function HostStagePage() {
               const cachedNext = await karaokeCache.get(song.canonicalKey);
               if (cachedNext && !cancelled && engineRef.current) {
                 try {
-                  const buffers = await engineRef.current.decodeBlobsToBuffers(cachedNext.stems);
+                  const buffers = await engineRef.current.decodeBlobsToBuffers(cachedNext.stems, {
+                    sequential: profile.decodeSequential,
+                  });
                   if (!cancelled) {
                     preloadedNextRef.current = {
                       canonicalKey: song.canonicalKey,
@@ -615,6 +749,7 @@ export default function HostStagePage() {
     playing?.id,
     isLoadingStems,
     room,
+    getDeviceProfile,
     downloadAllStemsParallel,
     fetchSubtitlesForSong,
     refreshCacheStats,
@@ -661,24 +796,42 @@ export default function HostStagePage() {
     [playing, room, fetchHostQueue, showToast]
   );
 
+  // Primitive keys for serialized Track Switch (Effect 1) & Stem Loader (Effect 4) — prevents object-identity re-runs!
+  const playingSongRecord = playing ? (playing.song as SongRecord) : null;
+  const playingId = playing?.id ?? null;
+  const playingMode = playing?.mode ?? null;
+  const playingSongId = playingSongRecord?.id ?? null;
+  const playingCanonicalKey = playingSongRecord?.canonicalKey ?? null;
+  const playingAudioFormat = playingSongRecord?.audioFormat ?? null;
+  const playingHasRemoteStems = Boolean(
+    playingSongRecord &&
+      playingSongRecord.status === 'ready' &&
+      (playingSongRecord.driveFiles?.vocals?.fileId ||
+        playingSongRecord.driveFiles?.localCached ||
+        playingSongRecord.driveFiles?.vocals?.localOnly)
+  );
+  const roomQuotaMb = room?.settings.indexedDbQuotaMb ?? 5120;
+
   // 1) Track switch effect: ONLY resets timeline/engine when switching to a DIFFERENT queue item!
+  //    Stores pendingUnloadPromiseRef so Effect 4 awaits unload cleanly (ZERO race condition!).
   useEffect(() => {
-    if (!playing) {
+    const currentPlaying = playingRef.current;
+    if (!playingId || !currentPlaying) {
       activeQueueItemIdRef.current = null;
       loadedStemsKeyRef.current = null;
-      appliedWorkerLyricsRef.current = null;
+      loadingStemsKeyRef.current = null;
       return;
     }
-    if (activeQueueItemIdRef.current === playing.id) return;
-    activeQueueItemIdRef.current = playing.id;
+    if (activeQueueItemIdRef.current === playingId) return;
+    activeQueueItemIdRef.current = playingId;
     loadedStemsKeyRef.current = null;
-    appliedWorkerLyricsRef.current = null;
+    loadingStemsKeyRef.current = null;
     fetchedSubtitlesKeyRef.current = null;
     originalVocalsBlobRef.current = null;
     voiceVocalBlobsRef.current.clear();
     setActiveVoiceId(null);
 
-    const song = playing.song as SongRecord;
+    const song = currentPlaying.song as SongRecord;
     const hasInlineLyrics = Boolean(song.lyricsSynced && song.lyricsSynced.length > 0);
     const hasServerSubtitles = Boolean(
       hasInlineLyrics ||
@@ -689,7 +842,7 @@ export default function HostStagePage() {
     setStageTitle(song.title);
     setStageArtist(song.artist);
     setStageYoutubeId(song.youtubeId);
-    setStageMode(playing.mode);
+    setStageMode(currentPlaying.mode);
     setStageLyrics(hasInlineLyrics ? song.lyricsSynced : []);
     setLyricsAlignedByWorker(hasServerSubtitles);
     setLyricsMode(song.driveFiles?.subtitles?.mode ?? null);
@@ -701,12 +854,23 @@ export default function HostStagePage() {
         : null;
     setShowLyricsOverlay(savedCcPref === 'off' ? false : true);
     setMvIntroEndSec(0);
-    setCurrentTimeSec(0);
+    clockStore.setTime(0);
     setDurationSec(song.durationSec || 0);
     setIsPlaying(false);
     setEngineLoaded(false);
     setAudioUnlockNeeded(false);
-    void engineRef.current?.unload().then(syncEngineSnapshot);
+
+    if (engineRef.current) {
+      const unloadPromise = engineRef.current
+        .unload()
+        .then(() => {
+          syncEngineSnapshot();
+        })
+        .catch(() => {});
+      pendingUnloadPromiseRef.current = unloadPromise;
+    } else {
+      pendingUnloadPromiseRef.current = null;
+    }
 
     const cloudOffset =
       typeof song.driveFiles?.lyricsOffsetMs === 'number' &&
@@ -726,7 +890,7 @@ export default function HostStagePage() {
           : 0
     );
 
-    if (playing.mode === 'karaoke_direct') {
+    if (currentPlaying.mode === 'karaoke_direct') {
       showToast(`โหมด Direct Karaoke: "${song.title}" (ข้าม Stem AI)`);
       return;
     }
@@ -744,7 +908,7 @@ export default function HostStagePage() {
           mvIntroEndSec?: number;
           suggestedOffsetMs?: number;
         }) => {
-          if (activeQueueItemIdRef.current !== playing.id) return;
+          if (activeQueueItemIdRef.current !== playingId) return;
           if (data.mvIntroEndSec && data.mvIntroEndSec > 3) {
             setMvIntroEndSec(data.mvIntroEndSec);
           }
@@ -767,7 +931,7 @@ export default function HostStagePage() {
         }
       )
       .catch(() => {});
-  }, [playing, showToast, syncEngineSnapshot]);
+  }, [playingId, clockStore, showToast, syncEngineSnapshot]);
 
   // 2) Load worker-aligned subtitles cleanly (IndexedDB -> Home PC / Google Drive 5TB -> Supabase fallback = 0 Supabase Egress!)
   useEffect(() => {
@@ -855,20 +1019,30 @@ export default function HostStagePage() {
   }, [playing, queued, workerStatus?.homePc.online, handleTriggerAiSeparation]);
 
   // 4) Zero-Stutter 4-Stem Loader & Crossfade Mid-Song Handoff
+  //    Serialized with Effect 1 unload() + depends strictly on primitive keys (NEVER on `playing` object or `stageLyrics.length`!)
   //    Priority: RAM Pre-Decoded Buffers (<80ms) -> IndexedDB -> Parallel Proxy Download
   useEffect(() => {
-    if (!playing || playing.mode !== 'stem_ai') return;
-    const song = playing.song as SongRecord;
-    const stemsKey = `${playing.id}:${song.canonicalKey}:${song.audioFormat}`;
-    if (loadedStemsKeyRef.current === stemsKey) return;
+    const currentPlaying = playingRef.current;
+    if (
+      !playingId ||
+      playingMode !== 'stem_ai' ||
+      !playingSongId ||
+      !playingCanonicalKey ||
+      !playingAudioFormat ||
+      !currentPlaying
+    ) {
+      return;
+    }
 
-    const hasRemoteStems = Boolean(
-      song.status === 'ready' &&
-        (song.driveFiles?.vocals?.fileId ||
-          song.driveFiles?.localCached ||
-          song.driveFiles?.vocals?.localOnly)
-    );
+    const stemsKey = `${playingId}:${playingCanonicalKey}:${playingAudioFormat}`;
+    if (loadedStemsKeyRef.current === stemsKey || loadingStemsKeyRef.current === stemsKey) {
+      return;
+    }
+    // Synchronously lock BEFORE first await so overlapping loads cannot start
+    loadingStemsKeyRef.current = stemsKey;
 
+    const song = currentPlaying.song as SongRecord;
+    const profile = getDeviceProfile();
     let cancelled = false;
 
     const finalizeSmoothActivation = async (
@@ -876,9 +1050,10 @@ export default function HostStagePage() {
       sourceKind: 'ram' | 'cache' | 'network'
     ) => {
       const eng = engineRef.current;
-      if (!eng || cancelled || activeQueueItemIdRef.current !== playing.id) return;
+      if (!eng || cancelled || activeQueueItemIdRef.current !== playingId) return;
 
       loadedStemsKeyRef.current = stemsKey;
+      loadingStemsKeyRef.current = null;
 
       // CRITICAL: Sample FRESH YouTube timestamp AFTER decoding & AudioWorklets are 100% ready!
       const liveYtPos = stageRef.current?.ytGetCurrentTime() ?? 0;
@@ -889,10 +1064,10 @@ export default function HostStagePage() {
       if (shouldStart) {
         const isMidSong = liveYtPos > 0.3;
         if (isMidSong) {
-          stageRef.current?.ytFadeOutAndMute(170);
+          stageRef.current?.ytFadeOutAndMute(profile.isMobileOrTablet ? 0 : 170);
           const res = await eng.playSmoothHandoff(
-            () => stageRef.current?.ytGetCurrentTime() ?? currentTimeSecRef.current,
-            190
+            () => stageRef.current?.ytGetCurrentTime() ?? clockStore.getSnapshot().currentTimeSec,
+            profile.isMobileOrTablet ? 80 : 190
           );
           started = res.started;
         } else {
@@ -923,54 +1098,83 @@ export default function HostStagePage() {
 
     void (async () => {
       try {
+        // Coordinate strictly after any in-flight unload() from Effect 1
+        if (pendingUnloadPromiseRef.current) {
+          await pendingUnloadPromiseRef.current;
+        }
+        if (cancelled || activeQueueItemIdRef.current !== playingId || !engineRef.current) {
+          if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
+          return;
+        }
+
         // Fast Path A: Instant RAM Pre-Decoded Hit (<80ms, zero decode stall!)
         const preloaded = preloadedNextRef.current;
         if (
           preloaded &&
-          preloaded.canonicalKey === song.canonicalKey &&
-          preloaded.audioFormat === song.audioFormat &&
-          engineRef.current
+          preloaded.canonicalKey === playingCanonicalKey &&
+          preloaded.audioFormat === playingAudioFormat
         ) {
           preloadedNextRef.current = null;
           setPreloadedReadyKey(null);
           if (
             (!song.lyricsSynced || song.lyricsSynced.length === 0) &&
             preloaded.lyricsSynced.length > 0 &&
-            stageLyrics.length === 0
+            stageLyricsRef.current.length === 0
           ) {
             setStageLyrics(preloaded.lyricsSynced);
           }
           originalVocalsBlobRef.current = preloaded.originalVocalsBlob;
           await engineRef.current.loadBuffers(preloaded.buffers);
-          if (cancelled || activeQueueItemIdRef.current !== playing.id) return;
+          if (cancelled || activeQueueItemIdRef.current !== playingId) {
+            if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
+            return;
+          }
           await finalizeSmoothActivation(preloaded.audioFormat.toUpperCase(), 'ram');
           return;
         }
 
         // Fast Path B: IndexedDB Cache Hit (zero network!)
-        const cached = await karaokeCache.get(song.canonicalKey);
-        if (cached && cached.audioFormat === song.audioFormat && !cancelled && engineRef.current) {
+        const cached = await karaokeCache.get(playingCanonicalKey);
+        if (
+          cached &&
+          cached.audioFormat === playingAudioFormat &&
+          !cancelled &&
+          activeQueueItemIdRef.current === playingId &&
+          engineRef.current
+        ) {
           if (
             (!song.lyricsSynced || song.lyricsSynced.length === 0) &&
             cached.lyricsSynced.length > 0 &&
-            stageLyrics.length === 0
+            stageLyricsRef.current.length === 0
           ) {
             setStageLyrics(cached.lyricsSynced);
           }
           originalVocalsBlobRef.current = cached.stems.vocals;
-          await engineRef.current.loadBlobs(cached.stems);
-          if (cancelled || activeQueueItemIdRef.current !== playing.id) return;
+          await engineRef.current.loadBlobs(cached.stems, {
+            sequential: profile.decodeSequential,
+          });
+          if (cancelled || activeQueueItemIdRef.current !== playingId) {
+            if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
+            return;
+          }
           await finalizeSmoothActivation(cached.audioFormat.toUpperCase(), 'cache');
           return;
         }
 
-        if (!hasRemoteStems || !engineRef.current) return;
+        if (!playingHasRemoteStems || !engineRef.current) {
+          // Stems aren't ready on server yet — release lock so we run once playingHasRemoteStems flips true
+          if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
+          return;
+        }
 
         // Path C: Parallel 4-Stem Download -> Cache -> Smooth Crossfade Handoff
         setIsLoadingStems(true);
-        showToast(`กำลังโหลด 4 แทร็ก (${song.audioFormat.toUpperCase()}) แบบขนาน...`);
+        showToast(`กำลังโหลด 4 แทร็ก (${playingAudioFormat.toUpperCase()}) แบบขนาน...`);
         const blobs = await downloadAllStemsParallel(song);
-        if (cancelled || activeQueueItemIdRef.current !== playing.id) return;
+        if (cancelled || activeQueueItemIdRef.current !== playingId) {
+          if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
+          return;
+        }
 
         const sub = await fetchSubtitlesForSong(song);
         await karaokeCache.put(
@@ -984,16 +1188,25 @@ export default function HostStagePage() {
             lyricsSynced: sub.lines.length > 0 ? sub.lines : song.lyricsSynced || [],
             lyricsUpdatedAt: sub.updatedAt ?? undefined,
           },
-          room?.settings.indexedDbQuotaMb ?? 5120
+          roomQuotaMb
         );
         await refreshCacheStats();
-        if (cancelled || activeQueueItemIdRef.current !== playing.id) return;
+        if (cancelled || activeQueueItemIdRef.current !== playingId || !engineRef.current) {
+          if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
+          return;
+        }
 
         originalVocalsBlobRef.current = blobs.vocals;
-        await engineRef.current.loadBlobs(blobs);
-        if (cancelled || activeQueueItemIdRef.current !== playing.id) return;
-        await finalizeSmoothActivation(song.audioFormat.toUpperCase(), 'network');
+        await engineRef.current.loadBlobs(blobs, {
+          sequential: profile.decodeSequential,
+        });
+        if (cancelled || activeQueueItemIdRef.current !== playingId) {
+          if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
+          return;
+        }
+        await finalizeSmoothActivation(playingAudioFormat.toUpperCase(), 'network');
       } catch (err) {
+        if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
         if (!cancelled) {
           showToast(err instanceof Error ? err.message : 'โหลดไฟล์ 4 แทร็กไม่สำเร็จ');
         }
@@ -1004,67 +1217,67 @@ export default function HostStagePage() {
 
     return () => {
       cancelled = true;
+      if (loadingStemsKeyRef.current === stemsKey) {
+        loadingStemsKeyRef.current = null;
+      }
     };
   }, [
-    playing,
-    room?.settings.indexedDbQuotaMb,
+    playingId,
+    playingMode,
+    playingSongId,
+    playingCanonicalKey,
+    playingAudioFormat,
+    playingHasRemoteStems,
+    roomQuotaMb,
+    clockStore,
+    getDeviceProfile,
     downloadAllStemsParallel,
     fetchSubtitlesForSong,
     refreshCacheStats,
     showToast,
     syncEngineSnapshot,
-    stageLyrics.length,
   ]);
 
-  // Smooth 60fps animation frame for playback clock & live VU meters
-  useEffect(() => {
-    let rafId = 0;
-    const tick = () => {
-      const eng = engineRef.current;
-      if (eng && eng.getState().isPlaying) {
-        setCurrentTimeSec(eng.getCurrentTime());
-        setMeters(eng.getMeterLevels());
+  const handleUpdateSettings = useCallback(
+    async (patch: Partial<RoomSettings>) => {
+      setRoom((prev) =>
+        prev ? { ...prev, settings: { ...prev.settings, ...patch } } : prev
+      );
+      await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostToken, settings: patch }),
+      });
+    },
+    [roomCode, hostToken]
+  );
+
+  const handleQueueAction = useCallback(
+    async (
+      action: 'play_next' | 'move_up' | 'move_down' | 'set_playing' | 'remove' | 'reprocess_format',
+      queueItemId: string
+    ) => {
+      if (action === 'set_playing') {
+        autoPlayNextRef.current = true;
       }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, []);
-
-  const handleUpdateSettings = async (patch: Partial<RoomSettings>) => {
-    setRoom((prev) =>
-      prev ? { ...prev, settings: { ...prev.settings, ...patch } } : prev
-    );
-    await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/settings`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ hostToken, settings: patch }),
-    });
-  };
-
-  const handleQueueAction = async (
-    action: 'play_next' | 'move_up' | 'move_down' | 'set_playing' | 'remove' | 'reprocess_format',
-    queueItemId: string
-  ) => {
-    if (action === 'set_playing') {
-      autoPlayNextRef.current = true;
-    }
-    await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action,
-        queueItemId,
-        hostToken,
-        audioFormat: room?.settings.audioFormat,
-        replaceExisting: room?.settings.replaceExistingFormat ?? true,
-      }),
-    });
-    if (action === 'remove') {
-      showToast('ย้ายออกจากคิวไป Lane 2 แล้ว (คอมที่บ้านจะแอบแยกเก็บเผื่อเรียกใหม่)');
-    }
-    await fetchHostQueue();
-  };
+      await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/queue`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          queueItemId,
+          hostToken,
+          audioFormat: room?.settings.audioFormat,
+          replaceExisting: room?.settings.replaceExistingFormat ?? true,
+        }),
+      });
+      if (action === 'remove') {
+        showToast('ย้ายออกจากคิวไป Lane 2 แล้ว (คอมที่บ้านจะแอบแยกเก็บเผื่อเรียกใหม่)');
+      }
+      await fetchHostQueue(true);
+    },
+    [roomCode, hostToken, room?.settings.audioFormat, room?.settings.replaceExistingFormat, showToast, fetchHostQueue]
+  );
 
   const handleSelectVoice = useCallback(
     async (voiceId: string | null) => {
@@ -1202,16 +1415,19 @@ export default function HostStagePage() {
   );
 
   const settings = room?.settings ?? DEFAULT_ROOM_SETTINGS;
-  const playingSongRecord = playing ? (playing.song as SongRecord) : null;
-  const sortedVoiceCovers: VoiceCoverFile[] = playingSongRecord?.driveFiles?.voiceCovers
-    ? Object.entries(playingSongRecord.driveFiles.voiceCovers)
-        .map(([k, v]) => ({ ...v, coverId: v.coverId || k, version: v.version ?? 1 }))
-        .sort((a, b) => {
-          const nameCmp = (a.voiceName || '').localeCompare(b.voiceName || '');
-          if (nameCmp !== 0) return nameCmp;
-          return (a.version ?? 1) - (b.version ?? 1);
-        })
-    : [];
+  const sortedVoiceCovers: VoiceCoverFile[] = useMemo(
+    () =>
+      playingSongRecord?.driveFiles?.voiceCovers
+        ? Object.entries(playingSongRecord.driveFiles.voiceCovers)
+            .map(([k, v]) => ({ ...v, coverId: v.coverId || k, version: v.version ?? 1 }))
+            .sort((a, b) => {
+              const nameCmp = (a.voiceName || '').localeCompare(b.voiceName || '');
+              if (nameCmp !== 0) return nameCmp;
+              return (a.version ?? 1) - (b.version ?? 1);
+            })
+        : [],
+    [playingSongRecord?.driveFiles?.voiceCovers]
+  );
 
   const handlePlayPause = useCallback(() => {
     if (engineLoaded && stageMode === 'stem_ai') {
@@ -1236,7 +1452,7 @@ export default function HostStagePage() {
   const handleSeek = useCallback(
     (sec: number) => {
       const target = Math.max(0, sec);
-      setCurrentTimeSec(target);
+      clockStore.setTime(target);
       if (engineLoaded && stageMode === 'stem_ai') {
         void engineRef.current?.seek(target).then(syncEngineSnapshot);
       }
@@ -1244,7 +1460,7 @@ export default function HostStagePage() {
         stageRef.current?.ytSeek(target);
       }
     },
-    [engineLoaded, stageMode, stageYoutubeId, syncEngineSnapshot]
+    [clockStore, engineLoaded, stageMode, stageYoutubeId, syncEngineSnapshot]
   );
 
   const handleMasterVolumeChange = useCallback(
@@ -1299,7 +1515,9 @@ export default function HostStagePage() {
 
   const handleSyncFirstLineHere = useCallback(() => {
     if (stageLyrics.length === 0) return;
-    const next = Math.round((stageLyrics[0].start - currentTimeSecRef.current) * 1000);
+    const next = Math.round(
+      (stageLyrics[0].start - clockStore.getSnapshot().currentTimeSec) * 1000
+    );
     setSyncOffsetMs(next);
     if (activeCanonicalKey) {
       const key = `bandbox_lyrics_offset_${activeCanonicalKey}_${lyricsAlignedByWorker ? 'aligned' : 'raw'}`;
@@ -1310,6 +1528,7 @@ export default function HostStagePage() {
     }
     showToast(`ซิงค์ท่อนแรกตรงนี้แล้ว (${(next / 1000).toFixed(1)}s) และจำค่าไว้บนคลาวด์ให้เพลงนี้!`);
   }, [
+    clockStore,
     stageLyrics,
     activeCanonicalKey,
     lyricsAlignedByWorker,
@@ -1371,13 +1590,12 @@ export default function HostStagePage() {
   );
 
   const openInlineSearch = useCallback((q?: string) => {
-    if (typeof q === 'string') {
-      setSearchQuery(q);
-      setSubmittedSearchQuery(q);
-    } else {
-      setSubmittedSearchQuery('');
-    }
+    setSubmittedSearchQuery(typeof q === 'string' ? q : '');
     setSearchViewOpen(true);
+  }, []);
+
+  const closeInlineSearch = useCallback(() => {
+    setSearchViewOpen(false);
   }, []);
 
   const focusSearchFromQueue = useCallback(() => {
@@ -1402,6 +1620,249 @@ export default function HostStagePage() {
       action();
     }
   }, []);
+
+  // Memoized callbacks & prop bags so React.memo prevents wasted re-renders across Stage/Mixer/Queue/Controls
+  const handleLevelChange = useCallback((stem: MixerChannelName, val: number) => {
+    engineRef.current?.setStemLevel(stem, val);
+    setLevels((prev) => ({ ...prev, [stem]: val }));
+  }, []);
+
+  const handleToggleMute = useCallback(
+    (stem: MixerChannelName) => {
+      engineRef.current?.toggleMute(stem);
+      syncEngineSnapshot();
+    },
+    [syncEngineSnapshot]
+  );
+
+  const handleToggleSolo = useCallback(
+    (stem: MixerChannelName) => {
+      engineRef.current?.toggleSolo(stem);
+      syncEngineSnapshot();
+    },
+    [syncEngineSnapshot]
+  );
+
+  const handlePitchChange = useCallback(
+    (semi: number) => {
+      setPitchSemitones(semi);
+      void engineRef.current?.setPitch(semi).then(syncEngineSnapshot);
+    },
+    [syncEngineSnapshot]
+  );
+
+  const handleTempoChange = useCallback(
+    (rate: number) => {
+      setTempoRate(rate);
+      void engineRef.current?.setTempo(rate).then(syncEngineSnapshot);
+    },
+    [syncEngineSnapshot]
+  );
+
+  const handleToggleLockDrumsPitch = useCallback(() => {
+    setLockDrumsPitch((prev) => {
+      const next = !prev;
+      void engineRef.current?.setLockDrumsPitch(next).then(syncEngineSnapshot);
+      return next;
+    });
+  }, [syncEngineSnapshot]);
+
+  const handleResetAllMixer = useCallback(() => {
+    void engineRef.current?.resetAll().then(syncEngineSnapshot);
+  }, [syncEngineSnapshot]);
+
+  const handleSkipNextSync = useCallback(() => {
+    void handleSkipNext();
+  }, [handleSkipNext]);
+
+  const handleSkipMvIntro = useCallback(() => {
+    if (mvIntroEndSec > 0) handleSeek(mvIntroEndSec);
+  }, [mvIntroEndSec, handleSeek]);
+
+  const handleExternalDuration = useCallback(
+    (dur: number) => {
+      if (!engineLoaded || stageMode === 'karaoke_direct') {
+        if (dur > 0) setDurationSec(dur);
+      }
+    },
+    [engineLoaded, stageMode]
+  );
+
+  const handleExternalPlayStateChange = useCallback(
+    (playingNow: boolean) => {
+      if (!engineLoaded || stageMode === 'karaoke_direct') {
+        setIsPlaying(playingNow);
+      }
+    },
+    [engineLoaded, stageMode]
+  );
+
+  const handlePlayQueueItem = useCallback(
+    (id: string) => {
+      void handleQueueAction('set_playing', id);
+    },
+    [handleQueueAction]
+  );
+
+  const handlePlayNextQueueItem = useCallback(
+    (id: string) => {
+      void handleQueueAction('play_next', id);
+    },
+    [handleQueueAction]
+  );
+
+  const handleMoveQueueItem = useCallback(
+    (id: string, dir: 'move_up' | 'move_down') => {
+      void handleQueueAction(dir, id);
+    },
+    [handleQueueAction]
+  );
+
+  const handleRemoveQueueItem = useCallback(
+    (id: string) => {
+      void handleQueueAction('remove', id);
+    },
+    [handleQueueAction]
+  );
+
+  const handleReprocessQueueItem = useCallback(
+    (id: string) => {
+      void handleQueueAction('reprocess_format', id);
+    },
+    [handleQueueAction]
+  );
+
+  const handleSelectVoiceSync = useCallback(
+    (vid: string | null) => {
+      void handleSelectVoice(vid);
+    },
+    [handleSelectVoice]
+  );
+
+  const handleTriggerAiSync = useCallback(() => {
+    void handleTriggerAiSeparation();
+  }, [handleTriggerAiSeparation]);
+
+  const handleAiRealignSync = useCallback(
+    (custom?: string) => {
+      void handleAiRealignLyrics(custom);
+    },
+    [handleAiRealignLyrics]
+  );
+
+  const handleUnlockAudio = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    void (async () => {
+      await eng.unlockAudio();
+      const ytPos = stageRef.current?.ytGetCurrentTime() ?? 0;
+      const resumeSec = ytPos > 0.2 ? ytPos : clockStore.getSnapshot().currentTimeSec;
+      await eng.seek(resumeSec);
+      await eng.play();
+      setAudioUnlockNeeded(false);
+      syncEngineSnapshot();
+    })();
+  }, [clockStore, syncEngineSnapshot]);
+
+  const handleOpenSettingsModal = useCallback(() => setSettingsOpen(true), []);
+  const handleCloseSettingsModal = useCallback(() => setSettingsOpen(false), []);
+  const handleOpenVoiceModal = useCallback(() => setVoiceOpen(true), []);
+  const handleCloseQrModal = useCallback(() => setQrOpen(false), []);
+  const handleToggleFullscreen = useCallback(() => stageRef.current?.toggleFullscreen(), []);
+  const handleExitAndOpenAddSong = useCallback(
+    () => exitFullscreenThen(focusSearchFromQueue),
+    [exitFullscreenThen, focusSearchFromQueue]
+  );
+  const handleExitAndOpenVoiceStudio = useCallback(
+    () => exitFullscreenThen(() => setVoiceOpen(true)),
+    [exitFullscreenThen]
+  );
+  const handleExitAndOpenQr = useCallback(
+    () => exitFullscreenThen(() => setQrOpen(true)),
+    [exitFullscreenThen]
+  );
+  const handleToggleGuestReorder = useCallback(
+    (allowed: boolean) => {
+      void handleUpdateSettings({ allowGuestReorder: allowed });
+    },
+    [handleUpdateSettings]
+  );
+  const handleUpdateSettingsSync = useCallback(
+    (patch: Partial<RoomSettings>) => {
+      void handleUpdateSettings(patch);
+    },
+    [handleUpdateSettings]
+  );
+  const handleClearCacheSync = useCallback(() => {
+    void karaokeCache.clearAll().then(async () => {
+      await refreshCacheStats();
+      showToast('ล้างแคช IndexedDB เรียบร้อย');
+    });
+  }, [refreshCacheStats, showToast]);
+  const handleRefreshWorkerStatusSync = useCallback(() => {
+    void refreshWorkerStatus();
+  }, [refreshWorkerStatus]);
+
+  const upcomingQueue6 = useMemo(() => queued.slice(0, 6), [queued]);
+
+  const fullscreenSearchProps = useMemo(
+    () => ({
+      defaultAudioFormat: settings.audioFormat,
+      defaultReplaceExisting: settings.replaceExistingFormat,
+      requestedBy,
+      onSubmitSong: handleAddSongSubmit,
+    }),
+    [settings.audioFormat, settings.replaceExistingFormat, requestedBy, handleAddSongSubmit]
+  );
+
+  const mixerProps = useMemo(
+    () => ({
+      levels,
+      muted,
+      solo,
+      pitchSemitones,
+      lockDrumsPitch,
+      hasAiVocalLoaded,
+      songStatus: playingSongRecord ? playingSongRecord.status : null,
+      isDispatchingAi,
+      voiceCovers: sortedVoiceCovers,
+      activeVoiceId,
+      isSwappingVoice,
+      onLevelChange: handleLevelChange,
+      onToggleMute: handleToggleMute,
+      onToggleSolo: handleToggleSolo,
+      onPitchChange: handlePitchChange,
+      onTempoChange: handleTempoChange,
+      onToggleLockDrumsPitch: handleToggleLockDrumsPitch,
+      onResetAll: handleResetAllMixer,
+      onSelectVoice: handleSelectVoiceSync,
+      onApplyVocalBlend: handleApplyVocalBlend,
+      onTriggerAiSeparation: handleTriggerAiSync,
+    }),
+    [
+      levels,
+      muted,
+      solo,
+      pitchSemitones,
+      lockDrumsPitch,
+      hasAiVocalLoaded,
+      playingSongRecord,
+      isDispatchingAi,
+      sortedVoiceCovers,
+      activeVoiceId,
+      isSwappingVoice,
+      handleLevelChange,
+      handleToggleMute,
+      handleToggleSolo,
+      handlePitchChange,
+      handleTempoChange,
+      handleToggleLockDrumsPitch,
+      handleResetAllMixer,
+      handleSelectVoiceSync,
+      handleApplyVocalBlend,
+      handleTriggerAiSync,
+    ]
+  );
 
   return (
     <div className="mx-auto flex min-h-screen max-w-[1580px] flex-col gap-4 px-3 pb-24 pt-3 sm:px-5 sm:pt-4">
@@ -1444,10 +1905,9 @@ export default function HostStagePage() {
           </button>
         </div>
 
-        {/* Center YouTube Music–Style Live Autocomplete & Instant Search Bar */}
+        {/* Center YouTube Music–Style Live Autocomplete & Instant Search Bar (local typing isolated!) */}
         <YouTubeMusicSearchBar
-          query={searchQuery}
-          onQueryChange={setSearchQuery}
+          query={submittedSearchQuery}
           onOpenFullSearch={openInlineSearch}
           onQuickAddSong={handleAddSongSubmit}
           defaultAudioFormat={settings.audioFormat}
@@ -1552,7 +2012,7 @@ export default function HostStagePage() {
           defaultReplaceExisting={settings.replaceExistingFormat}
           requestedBy={requestedBy}
           onRequestedByChange={handleRequestedByChange}
-          onClose={() => setSearchViewOpen(false)}
+          onClose={closeInlineSearch}
           onSubmitSong={handleAddSongSubmit}
         />
       ) : null}
@@ -1585,7 +2045,7 @@ export default function HostStagePage() {
               mode={stageMode}
               isPlaying={isPlaying}
               hasAudioLoaded={engineLoaded}
-              currentTimeSec={currentTimeSec}
+              clockStore={clockStore}
               durationSec={durationSec}
               masterVolume={masterVolume}
               tempoRate={tempoRate}
@@ -1599,193 +2059,108 @@ export default function HostStagePage() {
               mvIntroEndSec={mvIntroEndSec}
               statusBanner={statusBanner}
               miniMode={searchViewOpen}
-              onRestoreFromMini={() => setSearchViewOpen(false)}
+              onRestoreFromMini={closeInlineSearch}
               onPlayPause={handlePlayPause}
               onSeek={handleSeek}
-              onSkipNext={() => void handleSkipNext()}
+              onSkipNext={handleSkipNextSync}
               onMasterVolumeChange={handleMasterVolumeChange}
               onToggleLyricsOverlay={handleToggleLyricsOverlay}
-              onSkipMvIntro={() => {
-                if (mvIntroEndSec > 0) handleSeek(mvIntroEndSec);
-              }}
+              onSkipMvIntro={handleSkipMvIntro}
               onFullscreenChange={setIsFullscreen}
-              onYoutubeClockTick={(tick) => {
-                if (!engineLoaded || stageMode === 'karaoke_direct') {
-                  setCurrentTimeSec(tick.currentTimeSec);
-                  if (tick.durationSec > 0) setDurationSec(tick.durationSec);
-                  setIsPlaying(tick.isPlaying);
-                }
-              }}
-              onYoutubeEnded={() => void handleSkipNext()}
+              onExternalDuration={handleExternalDuration}
+              onExternalPlayStateChange={handleExternalPlayStateChange}
+              onYoutubeEnded={handleSkipNextSync}
               onAdjustSyncOffset={handleAdjustSyncOffset}
               onResetSyncOffset={handleResetSyncOffset}
               onSyncFirstLineHere={handleSyncFirstLineHere}
-              onAiRealignLyrics={(custom) => void handleAiRealignLyrics(custom)}
-              upcomingQueue={queued.slice(0, 6)}
+              onAiRealignLyrics={handleAiRealignSync}
+              upcomingQueue={upcomingQueue6}
               cachedKeys={cachedKeys}
-              onPlayQueueItem={(id) => void handleQueueAction('set_playing', id)}
-              onExitAndOpenAddSong={() => exitFullscreenThen(focusSearchFromQueue)}
-              onExitAndOpenVoiceStudio={() => exitFullscreenThen(() => setVoiceOpen(true))}
-              onExitAndOpenQr={() => exitFullscreenThen(() => setQrOpen(true))}
-              fullscreenSearchProps={{
-                defaultAudioFormat: settings.audioFormat,
-                defaultReplaceExisting: settings.replaceExistingFormat,
-                requestedBy,
-                onSubmitSong: handleAddSongSubmit,
-              }}
-              mixerProps={{
-                levels,
-                muted,
-                solo,
-                pitchSemitones,
-                lockDrumsPitch,
-                hasAiVocalLoaded,
-                songStatus: playing ? (playing.song as SongRecord).status : null,
-                isDispatchingAi,
-                voiceCovers: sortedVoiceCovers,
-                activeVoiceId,
-                isSwappingVoice,
-                onLevelChange: (stem, val) => {
-                  engineRef.current?.setStemLevel(stem, val);
-                  setLevels((prev) => ({ ...prev, [stem]: val }));
-                },
-                onToggleMute: (stem) => {
-                  engineRef.current?.toggleMute(stem);
-                  syncEngineSnapshot();
-                },
-                onToggleSolo: (stem) => {
-                  engineRef.current?.toggleSolo(stem);
-                  syncEngineSnapshot();
-                },
-                onPitchChange: (semi) => {
-                  setPitchSemitones(semi);
-                  void engineRef.current?.setPitch(semi);
-                },
-                onTempoChange: (rate) => {
-                  setTempoRate(rate);
-                  void engineRef.current?.setTempo(rate);
-                },
-                onToggleLockDrumsPitch: () => {
-                  const next = !lockDrumsPitch;
-                  setLockDrumsPitch(next);
-                  void engineRef.current?.setLockDrumsPitch(next);
-                },
-                onResetAll: () => {
-                  void engineRef.current?.resetAll().then(syncEngineSnapshot);
-                },
-                onSelectVoice: (vid) => void handleSelectVoice(vid),
-                onApplyVocalBlend: handleApplyVocalBlend,
-                onTriggerAiSeparation: () => void handleTriggerAiSeparation(),
-              }}
+              onPlayQueueItem={handlePlayQueueItem}
+              onExitAndOpenAddSong={handleExitAndOpenAddSong}
+              onExitAndOpenVoiceStudio={handleExitAndOpenVoiceStudio}
+              onExitAndOpenQr={handleExitAndOpenQr}
+              fullscreenSearchProps={fullscreenSearchProps}
+              mixerProps={mixerProps}
             />
           </div>
 
           <div className={searchViewOpen ? 'hidden' : ''}>
             <BandBoxMixer
-            levels={levels}
-            muted={muted}
-            solo={solo}
-            meters={meters}
-            masterVolume={masterVolume}
-            pitchSemitones={pitchSemitones}
-            tempoRate={tempoRate}
-            lockDrumsPitch={lockDrumsPitch}
-            audioFormat={settings.audioFormat}
-            engineBackend={engineBackend}
-            engineLoaded={engineLoaded}
-            hasAiVocalLoaded={hasAiVocalLoaded}
-            audioUnlockNeeded={audioUnlockNeeded}
-            songStatus={playing ? (playing.song as SongRecord).status : null}
-            songErrorMessage={playing ? (playing.song as SongRecord).errorMessage : null}
-            driveUploadWarning={
-              playing ? (playing.song as SongRecord).driveFiles?.driveUploadError ?? null : null
-            }
-            isLoadingStems={isLoadingStems}
-            isDispatchingAi={isDispatchingAi}
-            hasActiveSong={Boolean(playing)}
-            workerOnline={workerStatus ? workerStatus.homePc.online : null}
-            workerCurrentTask={workerStatus?.homePc.currentTaskLabel ?? null}
-            disabled={stageMode === 'karaoke_direct'}
-            onLevelChange={(stem, val) => {
-              engineRef.current?.setStemLevel(stem, val);
-              setLevels((prev) => ({ ...prev, [stem]: val }));
-            }}
-            onToggleMute={(stem) => {
-              engineRef.current?.toggleMute(stem);
-              syncEngineSnapshot();
-            }}
-            onToggleSolo={(stem) => {
-              engineRef.current?.toggleSolo(stem);
-              syncEngineSnapshot();
-            }}
-            onMasterVolumeChange={handleMasterVolumeChange}
-            onPitchChange={(semi) => {
-              setPitchSemitones(semi);
-              void engineRef.current?.setPitch(semi);
-            }}
-            onTempoChange={(rate) => {
-              setTempoRate(rate);
-              void engineRef.current?.setTempo(rate);
-            }}
-            onToggleLockDrumsPitch={() => {
-              const next = !lockDrumsPitch;
-              setLockDrumsPitch(next);
-              void engineRef.current?.setLockDrumsPitch(next);
-            }}
-            onResetAll={() => {
-              void engineRef.current?.resetAll().then(syncEngineSnapshot);
-            }}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onTriggerAiSeparation={() => void handleTriggerAiSeparation()}
-            onUnlockAudio={() => {
-              const eng = engineRef.current;
-              if (!eng) return;
-              void (async () => {
-                await eng.unlockAudio();
-                const ytPos = stageRef.current?.ytGetCurrentTime() ?? 0;
-                const resumeSec = ytPos > 0.2 ? ytPos : currentTimeSecRef.current;
-                await eng.seek(resumeSec);
-                await eng.play();
-                setAudioUnlockNeeded(false);
-                syncEngineSnapshot();
-              })();
-            }}
-            voiceCovers={sortedVoiceCovers}
-            activeVoiceId={activeVoiceId}
-            isSwappingVoice={isSwappingVoice}
-            onSelectVoice={(vid) => void handleSelectVoice(vid)}
-            onApplyVocalBlend={handleApplyVocalBlend}
-            onOpenVoiceStudio={() => setVoiceOpen(true)}
-            onExportFullCover={handleExportFullCover}
-            localhostUpgradeUrl={localhostUpgradeUrl}
-          />
+              levels={levels}
+              muted={muted}
+              solo={solo}
+              clockStore={clockStore}
+              visible={!searchViewOpen && !isFullscreen}
+              masterVolume={masterVolume}
+              pitchSemitones={pitchSemitones}
+              tempoRate={tempoRate}
+              lockDrumsPitch={lockDrumsPitch}
+              audioFormat={settings.audioFormat}
+              engineBackend={engineBackend}
+              engineLoaded={engineLoaded}
+              hasAiVocalLoaded={hasAiVocalLoaded}
+              audioUnlockNeeded={audioUnlockNeeded}
+              songStatus={playingSongRecord ? playingSongRecord.status : null}
+              songErrorMessage={playingSongRecord ? playingSongRecord.errorMessage : null}
+              driveUploadWarning={
+                playingSongRecord ? playingSongRecord.driveFiles?.driveUploadError ?? null : null
+              }
+              isLoadingStems={isLoadingStems}
+              isDispatchingAi={isDispatchingAi}
+              hasActiveSong={Boolean(playing)}
+              workerOnline={workerStatus ? workerStatus.homePc.online : null}
+              workerCurrentTask={workerStatus?.homePc.currentTaskLabel ?? null}
+              disabled={stageMode === 'karaoke_direct'}
+              onLevelChange={handleLevelChange}
+              onToggleMute={handleToggleMute}
+              onToggleSolo={handleToggleSolo}
+              onMasterVolumeChange={handleMasterVolumeChange}
+              onPitchChange={handlePitchChange}
+              onTempoChange={handleTempoChange}
+              onToggleLockDrumsPitch={handleToggleLockDrumsPitch}
+              onResetAll={handleResetAllMixer}
+              onOpenSettings={handleOpenSettingsModal}
+              onTriggerAiSeparation={handleTriggerAiSync}
+              onUnlockAudio={handleUnlockAudio}
+              voiceCovers={sortedVoiceCovers}
+              activeVoiceId={activeVoiceId}
+              isSwappingVoice={isSwappingVoice}
+              onSelectVoice={handleSelectVoiceSync}
+              onApplyVocalBlend={handleApplyVocalBlend}
+              onOpenVoiceStudio={handleOpenVoiceModal}
+              onExportFullCover={handleExportFullCover}
+              localhostUpgradeUrl={localhostUpgradeUrl}
+            />
           </div>
         </div>
 
-        {/* Right: YouTube Music Tabbed Queue / Lyrics / Wishlist Panel */}
-        <div className={searchViewOpen ? 'hidden' : 'lg:col-span-4'}>
-          <QueuePanel
-            playing={playing}
-            queued={queued}
-            wishlistCount={wishlistCount}
-            wishlist={wishlist}
-            cachedKeys={cachedKeys}
-            prefetchingKey={prefetchingKey}
-            preloadedReadyKey={preloadedReadyKey}
-            roomAudioFormat={settings.audioFormat}
-            lyrics={stageLyrics}
-            currentTimeSec={currentTimeSec}
-            syncOffsetMs={syncOffsetMs}
-            isPlaying={isPlaying}
-            onAddSongClick={focusSearchFromQueue}
-            onPlayItem={(id) => void handleQueueAction('set_playing', id)}
-            onPlayNext={(id) => void handleQueueAction('play_next', id)}
-            onMove={(id, dir) => void handleQueueAction(dir, id)}
-            onRemove={(id) => void handleQueueAction('remove', id)}
-            onReprocessFormat={(id) => void handleQueueAction('reprocess_format', id)}
-            onSeekToTime={handleSeek}
-          />
-        </div>
+        {/* Right: YouTube Music Tabbed Queue / Lyrics / Wishlist Panel (unmounted during inline search!) */}
+        {!searchViewOpen && (
+          <div className="lg:col-span-4">
+            <QueuePanel
+              playing={playing}
+              queued={queued}
+              wishlistCount={wishlistCount}
+              wishlist={wishlist}
+              cachedKeys={cachedKeys}
+              prefetchingKey={prefetchingKey}
+              preloadedReadyKey={preloadedReadyKey}
+              roomAudioFormat={settings.audioFormat}
+              lyrics={stageLyrics}
+              clockStore={clockStore}
+              syncOffsetMs={syncOffsetMs}
+              isPlaying={isPlaying}
+              onAddSongClick={focusSearchFromQueue}
+              onPlayItem={handlePlayQueueItem}
+              onPlayNext={handlePlayNextQueueItem}
+              onMove={handleMoveQueueItem}
+              onRemove={handleRemoveQueueItem}
+              onReprocessFormat={handleReprocessQueueItem}
+              onSeekToTime={handleSeek}
+            />
+          </div>
+        )}
       </div>
 
       {/* Unified Sticky YouTube Music Bottom Playback Control Bar */}
@@ -1798,7 +2173,7 @@ export default function HostStagePage() {
           hasAudioLoaded={engineLoaded}
           isPlaying={isPlaying}
           canControlPlayback={canControlPlayback}
-          currentTimeSec={currentTimeSec}
+          clockStore={clockStore}
           durationSec={durationSec}
           masterVolume={masterVolume}
           isFullscreen={isFullscreen}
@@ -1811,15 +2186,15 @@ export default function HostStagePage() {
           syncSavedToCloud={syncSavedToCloud}
           onPlayPause={handlePlayPause}
           onSeek={handleSeek}
-          onSkipNext={() => void handleSkipNext()}
+          onSkipNext={handleSkipNextSync}
           onMasterVolumeChange={handleMasterVolumeChange}
-          onToggleFullscreen={() => stageRef.current?.toggleFullscreen()}
+          onToggleFullscreen={handleToggleFullscreen}
           onToggleLyricsOverlay={handleToggleLyricsOverlay}
           onAdjustSyncOffset={handleAdjustSyncOffset}
           onResetSyncOffset={handleResetSyncOffset}
           onSyncFirstLineHere={handleSyncFirstLineHere}
-          onAiRealignLyrics={() => void handleAiRealignLyrics()}
-          onTrackClick={searchViewOpen ? () => setSearchViewOpen(false) : undefined}
+          onAiRealignLyrics={handleAiRealignSync}
+          onTrackClick={searchViewOpen ? closeInlineSearch : undefined}
         />
       )}
 
@@ -1828,8 +2203,8 @@ export default function HostStagePage() {
         open={qrOpen}
         roomCode={roomCode}
         allowGuestReorder={settings.allowGuestReorder}
-        onToggleGuestReorder={(allowed) => void handleUpdateSettings({ allowGuestReorder: allowed })}
-        onClose={() => setQrOpen(false)}
+        onToggleGuestReorder={handleToggleGuestReorder}
+        onClose={handleCloseQrModal}
       />
 
       <SettingsDialog
@@ -1838,15 +2213,10 @@ export default function HostStagePage() {
         workerStatus={workerStatus}
         tabletCapability={tabletCapability}
         cacheStats={cacheStats}
-        onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
-        onClearCache={() => {
-          void karaokeCache.clearAll().then(async () => {
-            await refreshCacheStats();
-            showToast('ล้างแคช IndexedDB เรียบร้อย');
-          });
-        }}
-        onRefreshWorkerStatus={() => void refreshWorkerStatus()}
-        onClose={() => setSettingsOpen(false)}
+        onUpdateSettings={handleUpdateSettingsSync}
+        onClearCache={handleClearCacheSync}
+        onRefreshWorkerStatus={handleRefreshWorkerStatusSync}
+        onClose={handleCloseSettingsModal}
       />
 
       <VoiceCloneDialog

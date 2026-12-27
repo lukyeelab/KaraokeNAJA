@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, QrCode, Users, X } from 'lucide-react';
 
@@ -12,7 +12,7 @@ interface QrShareDialogProps {
   onClose: () => void;
 }
 
-export function QrShareDialog({
+export const QrShareDialog = memo(function QrShareDialog({
   open,
   roomCode,
   allowGuestReorder,
@@ -21,6 +21,8 @@ export function QrShareDialog({
 }: QrShareDialogProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [svgMarkup, setSvgMarkup] = useState('');
   const [joinUrl, setJoinUrl] = useState('');
   const [copied, setCopied] = useState(false);
@@ -37,11 +39,11 @@ export function QrShareDialog({
     if (!dialog) return;
     const handleClose = () => {
       dialog.returnValue = '';
-      onClose();
+      onCloseRef.current();
     };
     dialog.addEventListener('close', handleClose);
     return () => dialog.removeEventListener('close', handleClose);
-  }, [onClose]);
+  }, []);
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') return;
@@ -121,21 +123,23 @@ export function QrShareDialog({
         <div className="rounded-xl border border-white/10 bg-white/5 p-3.5 text-left text-xs">
           <label className="flex cursor-pointer items-center justify-between gap-3">
             <span className="flex items-center gap-2 text-slate-200">
-              <Users className="h-4 w-4 text-cyan-300" />
-              อนุญาตให้เพื่อนลัดคิว / ลบคิวเองได้
+              <Users className="h-4 w-4 shrink-0 text-cyan-300" />
+              <span>
+                อนุญาตให้เพื่อนใช้สิทธิ์ <strong>&ldquo;ลัดคิว&rdquo;</strong> (1 ครั้งต่อเพลง)
+              </span>
             </span>
             <input
               type="checkbox"
               checked={allowGuestReorder}
               onChange={(e) => onToggleGuestReorder(e.target.checked)}
-              className="h-4 w-4 accent-[#ff5a1f]"
+              className="h-5 w-5 shrink-0 accent-[#ff5a1f]"
             />
           </label>
           <p className="mt-1.5 text-[11px] text-slate-400">
-            หน้า Guest ใช้ Vercel Edge Cache (2s) + ตัดการดึงข้อมูลเมื่อพับหน้าจอ จึงรองรับ 50–100+ คนได้โดยไม่เปลือง Supabase Egress
+            ควบคุมว่าแขกในห้องสามารถกดปุ่มลัดคิว 1 ครั้ง (Priority Jump) หรือเลื่อนลำดับเพลงของตัวเองได้หรือไม่ • หน้า Guest ใช้ Vercel Edge Cache (2s) รองรับ 50–100+ คนได้โดยไม่เปลือง Supabase Egress
           </p>
         </div>
       </div>
     </dialog>
   );
-}
+});

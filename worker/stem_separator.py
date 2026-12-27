@@ -8,6 +8,7 @@ and ready to scale up on a 12GB GPU via VRAM_PROFILE=12gb.
 from __future__ import annotations
 
 import gc
+import os
 import shutil
 import subprocess
 import sys
@@ -60,6 +61,95 @@ def _detect_device() -> str:
     return "cpu"
 
 
+def _demucs_hf_repo_dirname(model_name: str) -> tuple[str, str]:
+    """Maps a Demucs model name to its HuggingFace cache folder name (`models--...`) and short name."""
+    raw = (model_name or "htdemucs_6s").strip()
+    if raw.startswith("hf://"):
+        raw = raw[len("hf://") :]
+    if "/" in raw:
+        namespace, short_name = raw.split("/", 1)
+    else:
+        namespace, short_name = "adefossez", raw
+    if short_name == "htdemucs":
+        repo_name = "HTDemucs"
+    elif short_name.startswith("htdemucs_"):
+        repo_name = "HTDemucs-" + short_name[len("htdemucs_") :]
+    else:
+        repo_name = "Demucs-" + short_name
+    return f"models--{namespace}--{repo_name}", short_name
+
+
+def _has_local_demucs_model(config: WorkerConfig, model_name: str | None = None) -> bool:
+    """Checks whether Demucs weights already exist in the PC's local cache under `config.cache_dir`."""
+    name = (model_name or config.demucs_model or "htdemucs_6s").strip()
+    cache_dir = Path(config.cache_dir)
+    repo_dirname, short_name = _demucs_hf_repo_dirname(name)
+
+    # 1. HuggingFace hub cache (default layout used by demucs 4.x: models--adefossez--HTDemucs-6s/snapshots/...)
+    hf_snapshots = cache_dir / "huggingface" / "hub" / repo_dirname / "snapshots"
+    if hf_snapshots.is_dir():
+        for snap_dir in hf_snapshots.iterdir():
+            if not snap_dir.is_dir():
+                continue
+            has_weights = any(
+                p.is_file() and p.stat().st_size > 0
+                for p in snap_dir.glob("*.safetensors")
+            )
+            has_yaml = (snap_dir / f"{short_name}.yaml").is_file() or any(
+                p.is_file() and p.stat().st_size > 0 for p in snap_dir.glob("*.yaml")
+            )
+            if has_weights and has_yaml:
+                return True
+
+    # 2. PyTorch Hub checkpoints (`cache_dir/torch/hub/checkpoints`: legacy Demucs `.th` / `.pt` weights)
+    #    Exclude torchaudio MMS_FA checkpoint filenames (`model.pt`, `ctc_alignment_base_960h.pt`).
+    torch_ckpts = cache_dir / "torch" / "hub" / "checkpoints"
+    if torch_ckpts.is_dir():
+        for ckpt in torch_ckpts.iterdir():
+            if not ckpt.is_file() or ckpt.stat().st_size <= 0:
+                continue
+            if ckpt.suffix.lower() == ".th":
+                return True
+            if ckpt.suffix.lower() == ".pt" and ckpt.name.lower() not in (
+                "model.pt",
+                "ctc_alignment_base_960h.pt",
+            ):
+                return True
+
+    # 3. Dedicated local Demucs cache directory (`cache_dir/demucs`)
+    demucs_dir = cache_dir / "demucs"
+    if demucs_dir.is_dir():
+        for p in demucs_dir.rglob("*"):
+            if (
+                p.is_file()
+                and p.stat().st_size > 0
+                and p.suffix.lower() in (".th", ".pt", ".safetensors", ".yaml")
+            ):
+                return True
+
+    return False
+
+
+def _build_demucs_env(config: WorkerConfig, offline: bool) -> dict[str, str]:
+    cache_dir = Path(config.cache_dir)
+    torch_home = cache_dir / "torch"
+    hf_home = cache_dir / "huggingface"
+    torch_home.mkdir(parents=True, exist_ok=True)
+    hf_home.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env["TORCH_HOME"] = str(torch_home)
+    env["HF_HOME"] = str(hf_home)
+    env["XDG_CACHE_HOME"] = str(cache_dir)
+    if offline:
+        env["HF_HUB_OFFLINE"] = "1"
+        env["TORCH_HUB_OFFLINE"] = "1"
+    else:
+        env.pop("HF_HUB_OFFLINE", None)
+        env.pop("TORCH_HUB_OFFLINE", None)
+    return env
+
+
 def _run_ffmpeg(args: list[str]) -> None:
     cmd = [resolve_binary("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error", *args]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -108,7 +198,45 @@ def separate_to_four_stems(
         str(demucs_out),
         str(input_audio),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    has_local_model = _has_local_demucs_model(config, config.demucs_model)
+    if has_local_model:
+        print(
+            f"[demucs] Reusing local cached model '{config.demucs_model}' in {config.cache_dir} (offline)",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(
+            f"[demucs] Model '{config.demucs_model}' not found locally; performing one-time download to {config.cache_dir}...",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    demucs_env = _build_demucs_env(config, offline=has_local_model)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False, env=demucs_env)
+    if res.returncode != 0 and has_local_model:
+        stderr_low = (res.stderr or "").lower()
+        if any(
+            tok in stderr_low
+            for tok in (
+                "offline",
+                "localentrynotfound",
+                "cannot find",
+                "not found",
+                "no such file",
+                "modelloadingerror",
+                "connection",
+                "download",
+            )
+        ):
+            print(
+                f"[demucs] Offline load for '{config.demucs_model}' missed a weight file; "
+                f"retrying once with one-time download to {config.cache_dir}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            online_env = _build_demucs_env(config, offline=False)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, env=online_env)
     if res.returncode != 0:
         raise RuntimeError(f"Demucs failed ({res.returncode}): {res.stderr.strip()[-800:]}")
 

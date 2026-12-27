@@ -2,18 +2,25 @@
 
 import {
   forwardRef,
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from 'react';
 import { Maximize2, Music2, Play } from 'lucide-react';
 import { computeRowWipePercents, findActiveLyric } from '@/lib/lrc-parser';
 import {
   hasThaiScript,
   splitBalancedLyricLines,
+  type BalancedTextLine,
 } from '@/lib/lyric-line-wrap';
+import type { PlaybackClockStore } from '@/lib/audio/playback-clock-store';
+import { detectDeviceAudioProfile } from '@/lib/ai/tablet-capability';
 import type { LyricsAlignmentMode, QueueItem, QueueMode, SyncedLine } from '@/lib/types';
 import {
   FullscreenMixerDrawer,
@@ -42,7 +49,7 @@ interface StagePlayerProps {
   mode: QueueMode;
   isPlaying: boolean;
   hasAudioLoaded: boolean;
-  currentTimeSec: number;
+  clockStore: PlaybackClockStore;
   durationSec: number;
   masterVolume: number;
   tempoRate: number;
@@ -66,11 +73,8 @@ interface StagePlayerProps {
   onAiRealignLyrics?: (customLyrics?: string) => void;
   onSkipMvIntro?: () => void;
   onFullscreenChange?: (isFs: boolean) => void;
-  onYoutubeClockTick?: (tick: {
-    currentTimeSec: number;
-    durationSec: number;
-    isPlaying: boolean;
-  }) => void;
+  onExternalDuration?: (durationSec: number) => void;
+  onExternalPlayStateChange?: (isPlaying: boolean) => void;
   onYoutubeEnded?: () => void;
   upcomingQueue?: QueueItem[];
   cachedKeys?: Set<string>;
@@ -142,103 +146,425 @@ function formatClock(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(function StagePlayer(
-  {
-    title,
-    artist,
-    thumbnailUrl,
-    youtubeId,
-    mode,
-    isPlaying,
-    hasAudioLoaded,
-    currentTimeSec,
-    durationSec,
-    masterVolume,
-    tempoRate,
-    lyrics,
-    showLyricsOverlay,
-    syncOffsetMs,
-    lyricsMode = null,
-    isRealigningLyrics = false,
-    canRealignLyrics = false,
-    syncSavedToCloud = false,
-    mvIntroEndSec = 0,
-    statusBanner,
-    onPlayPause,
-    onSeek,
-    onSkipNext,
-    onMasterVolumeChange,
-    onToggleLyricsOverlay,
-    onAdjustSyncOffset,
-    onResetSyncOffset,
-    onSyncFirstLineHere,
-    onAiRealignLyrics,
-    onSkipMvIntro,
-    onFullscreenChange,
-    onYoutubeClockTick,
-    onYoutubeEnded,
-    upcomingQueue = [],
-    cachedKeys,
-    onPlayQueueItem,
-    onExitAndOpenAddSong,
-    onExitAndOpenVoiceStudio,
-    onExitAndOpenQr,
-    mixerProps,
-    fullscreenSearchProps,
-    miniMode = false,
-    onRestoreFromMini,
-  },
-  ref
-) {
-  const stageRootRef = useRef<HTMLElement | null>(null);
-  const ytHostRef = useRef<HTMLDivElement | null>(null);
-  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
-  const ytReadyRef = useRef(false);
-  const loadedVideoIdRef = useRef<string | null>(null);
-  const onClockTickRef = useRef(onYoutubeClockTick);
-  const onEndedRef = useRef(onYoutubeEnded);
-  const onFsChangeRef = useRef(onFullscreenChange);
-  const stemAudioMasterRef = useRef(hasAudioLoaded && mode === 'stem_ai');
-  const isPlayingPropRef = useRef(isPlaying);
-  const currentTimeSecRef = useRef(currentTimeSec);
-  const durationSecRef = useRef(durationSec);
-  const masterVolumeRef = useRef(masterVolume);
-  const prevNonZeroVolRef = useRef(90);
-  const lastDriftSeekAtRef = useRef(0);
-  const handoffGraceUntilRef = useRef(0);
-  const ytFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+const LYRIC_TEXT_SHADOW: CSSProperties = {
+  textShadow: '0 2px 8px rgba(0,0,0,0.92), 0 0 2px rgba(0,0,0,0.95)',
+};
 
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [fsControlsVisible, setFsControlsVisible] = useState(true);
-  const [fsUpNextOpen, setFsUpNextOpen] = useState(false);
-  const [fsUpNextPinned, setFsUpNextPinned] = useState(false);
-  const [fsUpNextDismissedForPause, setFsUpNextDismissedForPause] = useState(false);
-  const [fsMixerOpen, setFsMixerOpen] = useState(false);
-  const [fsSearchOpen, setFsSearchOpen] = useState(false);
-  const [fsSyncPopoverOpen, setFsSyncPopoverOpen] = useState(false);
+type LyricViewKind = 'empty' | 'intro' | 'line' | 'countdown' | 'break' | 'wait';
 
-  const isFullscreenRef = useRef(isFullscreen);
-  const fsUpNextOpenRef = useRef(fsUpNextOpen);
-  const fsMixerOpenRef = useRef(fsMixerOpen);
-  const fsSearchOpenRef = useRef(fsSearchOpen);
-  const fsSyncPopoverOpenRef = useRef(fsSyncPopoverOpen);
-  const fsHoveringUiRef = useRef(false);
-  const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+interface LyricDiscreteState {
+  kind: LyricViewKind;
+  activeIndex: number;
+  nextIndex: number;
+  countdownSec: number | null;
+}
 
-  onClockTickRef.current = onYoutubeClockTick;
-  onEndedRef.current = onYoutubeEnded;
-  onFsChangeRef.current = onFullscreenChange;
-  stemAudioMasterRef.current = hasAudioLoaded && mode === 'stem_ai';
-  isPlayingPropRef.current = isPlaying;
-  currentTimeSecRef.current = currentTimeSec;
-  durationSecRef.current = durationSec;
-  masterVolumeRef.current = masterVolume;
-  if (masterVolume > 0) prevNonZeroVolRef.current = masterVolume;
-  isFullscreenRef.current = isFullscreen;
-  fsUpNextOpenRef.current = fsUpNextOpen;
-  fsMixerOpenRef.current = fsMixerOpen;
-  fsSearchOpenRef.current = fsSearchOpen;
-  fsSyncPopoverOpenRef.current = fsSyncPopoverOpen;
+function computeDiscreteState(
+  lyrics: SyncedLine[],
+  timeSec: number,
+  syncOffsetMs: number,
+  mvIntroEndSec: number
+): LyricDiscreteState {
+  if (mvIntroEndSec > 3 && timeSec < mvIntroEndSec - 0.5) {
+    return {
+      kind: 'intro',
+      activeIndex: -1,
+      nextIndex: -1,
+      countdownSec: Math.max(1, Math.ceil(mvIntroEndSec - timeSec)),
+    };
+  }
+  const active = findActiveLyric(lyrics, timeSec, syncOffsetMs);
+  if (active.line) {
+    return {
+      kind: 'line',
+      activeIndex: active.activeIndex,
+      nextIndex: active.nextLine ? active.activeIndex + 1 : -1,
+      countdownSec: null,
+    };
+  }
+  if (active.nextLine) {
+    const nextIndex = active.activeIndex < 0 ? 0 : active.activeIndex + 1;
+    const rem = active.nextLineStartsInSec;
+    if (rem !== null && rem <= 4.0) {
+      return {
+        kind: 'countdown',
+        activeIndex: active.activeIndex,
+        nextIndex,
+        countdownSec: Math.max(1, Math.ceil(rem)),
+      };
+    }
+    if (active.isInstrumentalBreak) {
+      return {
+        kind: 'break',
+        activeIndex: active.activeIndex,
+        nextIndex,
+        countdownSec: rem !== null ? Math.max(1, Math.ceil(rem)) : null,
+      };
+    }
+    return {
+      kind: 'wait',
+      activeIndex: active.activeIndex,
+      nextIndex,
+      countdownSec: rem !== null && rem > 1 ? Math.ceil(rem) : null,
+    };
+  }
+  return { kind: 'empty', activeIndex: -1, nextIndex: -1, countdownSec: null };
+}
+
+interface KaraokeLyricsOverlayProps {
+  clockStore: PlaybackClockStore;
+  lyrics: SyncedLine[];
+  syncOffsetMs: number;
+  mvIntroEndSec: number;
+  isFullscreen: boolean;
+  lyricsBottomClass: string;
+  onSkipMvIntro?: () => void;
+}
+
+/**
+ * Isolated 60fps Karaoke Lyrics Overlay:
+ * - React state ONLY updates when the active lyric line index (or 1Hz countdown) changes.
+ * - Between line changes, drives the orange karaoke wipe by mutating `clipPath` directly
+ *   on GPU-cheap 2-layer DOM refs — ZERO React re-renders per frame!
+ */
+const KaraokeLyricsOverlay = memo(function KaraokeLyricsOverlay({
+  clockStore,
+  lyrics,
+  syncOffsetMs,
+  mvIntroEndSec,
+  isFullscreen,
+  lyricsBottomClass,
+  onSkipMvIntro,
+}: KaraokeLyricsOverlayProps) {
+  const maxLyricUnits = isFullscreen ? 38 : 30;
+  const overlayRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const lastTimeRef = useRef(clockStore.getSnapshot().currentTimeSec);
+
+  const [view, setView] = useState<LyricDiscreteState>(() =>
+    computeDiscreteState(
+      lyrics,
+      clockStore.getSnapshot().currentTimeSec,
+      syncOffsetMs,
+      mvIntroEndSec
+    )
+  );
+
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
+  const activeLine =
+    view.kind === 'line' && view.activeIndex >= 0 && view.activeIndex < lyrics.length
+      ? lyrics[view.activeIndex]
+      : null;
+
+  const nextLine =
+    view.nextIndex >= 0 && view.nextIndex < lyrics.length ? lyrics[view.nextIndex] : null;
+
+  const balancedTextLines: BalancedTextLine[] = useMemo(() => {
+    if (!activeLine) return [];
+    return splitBalancedLyricLines(activeLine.text, maxLyricUnits);
+  }, [activeLine, maxLyricUnits]);
+
+  const balancedRowsRef = useRef(balancedTextLines);
+  balancedRowsRef.current = balancedTextLines;
+  const activeLineRef = useRef(activeLine);
+  activeLineRef.current = activeLine;
+
+  const applyClipWipe = useCallback(
+    (timeSec: number, line: SyncedLine | null, rows: BalancedTextLine[]) => {
+      if (!line || rows.length === 0) return;
+      const active = findActiveLyric(lyrics, timeSec, syncOffsetMs);
+      const percents = computeRowWipePercents(
+        line,
+        rows,
+        timeSec,
+        syncOffsetMs,
+        active.lineProgress
+      );
+      for (let i = 0; i < rows.length; i++) {
+        const el = overlayRefs.current[i];
+        if (!el) continue;
+        const pct = Math.max(0, Math.min(100, percents[i] ?? 0));
+        const rightInset = Math.max(0, 100 - pct);
+        el.style.clipPath = `inset(0 ${rightInset.toFixed(2)}% 0 0)`;
+      }
+    },
+    [lyrics, syncOffsetMs]
+  );
+
+  // Immediately sync clipPath right after a new lyric line mounts (no 1-frame 0% flash)
+  useLayoutEffect(() => {
+    if (view.kind === 'line' && activeLine) {
+      applyClipWipe(lastTimeRef.current, activeLine, balancedTextLines);
+    }
+  }, [view.kind, view.activeIndex, activeLine, balancedTextLines, applyClipWipe]);
+
+  // Subscribe directly to the PlaybackClockStore at 60fps
+  useEffect(() => {
+    const handleFrame = (timeSec: number) => {
+      lastTimeRef.current = timeSec;
+      const next = computeDiscreteState(lyrics, timeSec, syncOffsetMs, mvIntroEndSec);
+      const cur = viewRef.current;
+
+      if (
+        next.kind !== cur.kind ||
+        next.activeIndex !== cur.activeIndex ||
+        next.nextIndex !== cur.nextIndex ||
+        next.countdownSec !== cur.countdownSec
+      ) {
+        viewRef.current = next;
+        setView(next);
+        return;
+      }
+
+      // Same active line -> mutate DOM clipPath directly (ZERO React render!)
+      if (next.kind === 'line') {
+        applyClipWipe(timeSec, activeLineRef.current, balancedRowsRef.current);
+      }
+    };
+
+    handleFrame(clockStore.getSnapshot().currentTimeSec);
+    return clockStore.subscribeFrame((timeSec) => {
+      handleFrame(timeSec);
+    });
+  }, [clockStore, lyrics, syncOffsetMs, mvIntroEndSec, applyClipWipe]);
+
+  if (view.kind === 'empty') return null;
+
+  const activeLineIsThai = activeLine ? hasThaiScript(activeLine.text) : false;
+
+  return (
+    <div
+      className={`pointer-events-none absolute inset-x-0 z-20 flex flex-col items-center justify-end px-4 pb-1 text-center transition-all duration-300 ${lyricsBottomClass}`}
+    >
+      {view.kind === 'intro' ? (
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-xl border border-amber-400/35 bg-black/80 px-4 py-2">
+          <span className="text-xs font-medium text-amber-200">
+            ช่วงเกริ่นนำ MV (เริ่มร้องที่ {formatClock(mvIntroEndSec)} • อีก {view.countdownSec ?? 1} วิ)
+          </span>
+          {onSkipMvIntro && (
+            <button
+              type="button"
+              onClick={onSkipMvIntro}
+              className="min-h-[36px] rounded-lg bg-[#ff5a1f] px-3 py-1 text-xs font-bold text-white hover:bg-[#ff6d38]"
+            >
+              ข้ามเกริ่นนำ →
+            </button>
+          )}
+        </div>
+      ) : view.kind === 'line' && activeLine ? (
+        <div className="max-w-[92%] space-y-1.5 rounded-xl bg-black/75 px-5 py-2.5">
+          <p
+            lang={activeLineIsThai ? 'th' : 'en'}
+            style={LYRIC_TEXT_SHADOW}
+            className={`font-display font-bold leading-snug tracking-normal ${
+              isFullscreen
+                ? 'text-[clamp(1.85rem,3.6vw,3.5rem)]'
+                : 'text-[clamp(1.2rem,2.3vw,2.05rem)]'
+            }`}
+          >
+            {balancedTextLines.map((row, rowIdx) => (
+              <span key={`line-${rowIdx}`} className="block">
+                <span className="relative inline-block">
+                  <span className="text-white/95">{row.text}</span>
+                  <span
+                    ref={(el) => {
+                      overlayRefs.current[rowIdx] = el;
+                    }}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 text-[#ff8c3a]"
+                    style={{
+                      clipPath: 'inset(0 100% 0 0)',
+                      willChange: 'clip-path',
+                    }}
+                  >
+                    {row.text}
+                  </span>
+                </span>
+              </span>
+            ))}
+          </p>
+
+          {nextLine && (
+            <p
+              lang={hasThaiScript(nextLine.text) ? 'th' : 'en'}
+              style={LYRIC_TEXT_SHADOW}
+              className={`font-medium text-slate-200/90 ${
+                isFullscreen ? 'text-lg sm:text-2xl' : 'text-xs sm:text-base'
+              }`}
+            >
+              {nextLine.text}
+            </p>
+          )}
+        </div>
+      ) : nextLine ? (
+        <div className="max-w-3xl rounded-xl border border-white/12 bg-black/75 px-5 py-2.5">
+          {view.kind === 'countdown' ? (
+            <div className="mb-1 flex items-center justify-center gap-2">
+              <span className="text-xs font-bold text-[#ff8c3a]">เตรียมร้อง...</span>
+              <span className="inline-flex items-center gap-1.5 font-mono-tech text-xs font-bold text-amber-200">
+                {[3, 2, 1].map((dot) => {
+                  const rem = view.countdownSec ?? 0;
+                  const lit = rem <= dot && rem >= 1;
+                  return (
+                    <span
+                      key={dot}
+                      className={`flex h-5 w-5 items-center justify-center rounded-full text-xs transition ${
+                        lit ? 'bg-[#ff5a1f] text-white' : 'bg-white/15 text-slate-400'
+                      }`}
+                    >
+                      {dot}
+                    </span>
+                  );
+                })}
+              </span>
+            </div>
+          ) : view.kind === 'break' ? (
+            <p className="text-xs font-medium text-cyan-300">
+              ท่อนดนตรี — รอเข้าท่อนถัดไป
+              {view.countdownSec !== null ? ` (อีก ${view.countdownSec} วิ)` : ''}
+            </p>
+          ) : (
+            <p className="text-xs text-amber-300">
+              เตรียมร้อง
+              {view.countdownSec !== null ? ` (อีก ${view.countdownSec} วิ)` : '...'}
+            </p>
+          )}
+          <p
+            style={LYRIC_TEXT_SHADOW}
+            className={`mt-0.5 font-semibold ${
+              view.kind === 'countdown' ? 'text-white' : 'text-slate-200/90'
+            } ${isFullscreen ? 'text-2xl sm:text-3xl' : 'text-base sm:text-lg'}`}
+          >
+            {nextLine.text}
+          </p>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+export const StagePlayer = memo(
+  forwardRef<StagePlayerHandle, StagePlayerProps>(function StagePlayer(
+    {
+      title,
+      artist,
+      thumbnailUrl,
+      youtubeId,
+      mode,
+      isPlaying,
+      hasAudioLoaded,
+      clockStore,
+      durationSec,
+      masterVolume,
+      tempoRate,
+      lyrics,
+      showLyricsOverlay,
+      syncOffsetMs,
+      lyricsMode = null,
+      isRealigningLyrics = false,
+      canRealignLyrics = false,
+      syncSavedToCloud = false,
+      mvIntroEndSec = 0,
+      statusBanner,
+      onPlayPause,
+      onSeek,
+      onSkipNext,
+      onMasterVolumeChange,
+      onToggleLyricsOverlay,
+      onAdjustSyncOffset,
+      onResetSyncOffset,
+      onSyncFirstLineHere,
+      onAiRealignLyrics,
+      onSkipMvIntro,
+      onFullscreenChange,
+      onExternalDuration,
+      onExternalPlayStateChange,
+      onYoutubeEnded,
+      upcomingQueue = [],
+      cachedKeys,
+      onPlayQueueItem,
+      onExitAndOpenAddSong,
+      onExitAndOpenVoiceStudio,
+      onExitAndOpenQr,
+      mixerProps,
+      fullscreenSearchProps,
+      miniMode = false,
+      onRestoreFromMini,
+    },
+    ref
+  ) {
+    const stageRootRef = useRef<HTMLElement | null>(null);
+    const ytHostRef = useRef<HTMLDivElement | null>(null);
+    const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+    const ytReadyRef = useRef(false);
+    const loadedVideoIdRef = useRef<string | null>(null);
+    const onExternalDurationRef = useRef(onExternalDuration);
+    const onExternalPlayStateRef = useRef(onExternalPlayStateChange);
+    const onEndedRef = useRef(onYoutubeEnded);
+    const onFsChangeRef = useRef(onFullscreenChange);
+    const lastReportedDurRef = useRef(0);
+    const lastReportedPlayingRef = useRef<boolean | null>(null);
+    const stemAudioMasterRef = useRef(hasAudioLoaded && mode === 'stem_ai');
+    const isPlayingPropRef = useRef(isPlaying);
+    const durationSecRef = useRef(durationSec);
+    const masterVolumeRef = useRef(masterVolume);
+    const prevNonZeroVolRef = useRef(90);
+    const lastDriftSeekAtRef = useRef(0);
+    const handoffGraceUntilRef = useRef(0);
+    const ytFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const isMobileOrTabletRef = useRef(false);
+
+    useEffect(() => {
+      isMobileOrTabletRef.current = detectDeviceAudioProfile().isMobileOrTablet;
+    }, []);
+
+    const [isFullscreen, setIsFullscreen] = useState(false);
+    const [fsControlsVisible, setFsControlsVisible] = useState(true);
+    const [fsUpNextOpen, setFsUpNextOpen] = useState(false);
+    const [fsUpNextPinned, setFsUpNextPinned] = useState(false);
+    const [fsUpNextDismissedForPause, setFsUpNextDismissedForPause] = useState(false);
+    const [fsMixerOpen, setFsMixerOpen] = useState(false);
+    const [fsSearchOpen, setFsSearchOpen] = useState(false);
+    const [fsSyncPopoverOpen, setFsSyncPopoverOpen] = useState(false);
+
+    const isFullscreenRef = useRef(isFullscreen);
+    const fsUpNextOpenRef = useRef(fsUpNextOpen);
+    const fsMixerOpenRef = useRef(fsMixerOpen);
+    const fsSearchOpenRef = useRef(fsSearchOpen);
+    const fsSyncPopoverOpenRef = useRef(fsSyncPopoverOpen);
+    const fsHoveringUiRef = useRef(false);
+    const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    onExternalDurationRef.current = onExternalDuration;
+    onExternalPlayStateRef.current = onExternalPlayStateChange;
+    onEndedRef.current = onYoutubeEnded;
+    onFsChangeRef.current = onFullscreenChange;
+    stemAudioMasterRef.current = hasAudioLoaded && mode === 'stem_ai';
+    isPlayingPropRef.current = isPlaying;
+    durationSecRef.current = durationSec;
+    masterVolumeRef.current = masterVolume;
+    if (masterVolume > 0) prevNonZeroVolRef.current = masterVolume;
+    isFullscreenRef.current = isFullscreen;
+    fsUpNextOpenRef.current = fsUpNextOpen;
+    fsMixerOpenRef.current = fsMixerOpen;
+    fsSearchOpenRef.current = fsSearchOpen;
+    fsSyncPopoverOpenRef.current = fsSyncPopoverOpen;
+
+    const pushExternalYoutubeClock = useCallback(
+      (cur: number, dur: number, playingNow: boolean) => {
+        clockStore.setExternalClock(cur, dur, playingNow);
+        if (dur > 0 && Math.abs(dur - lastReportedDurRef.current) >= 0.5) {
+          lastReportedDurRef.current = dur;
+          onExternalDurationRef.current?.(dur);
+        }
+        if (lastReportedPlayingRef.current !== playingNow) {
+          lastReportedPlayingRef.current = playingNow;
+          onExternalPlayStateRef.current?.(playingNow);
+        }
+      },
+      [clockStore]
+    );
 
   const scheduleFsAutoHide = useCallback(() => {
     if (fsHideTimerRef.current) {
@@ -413,12 +739,12 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         wakeFsControls();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        onSeek(Math.max(0, currentTimeSecRef.current - 5));
+        onSeek(Math.max(0, clockStore.getSnapshot().currentTimeSec - 5));
         wakeFsControls();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         const maxDur = durationSecRef.current > 0 ? durationSecRef.current : 9999;
-        onSeek(Math.min(maxDur, currentTimeSecRef.current + 5));
+        onSeek(Math.min(maxDur, clockStore.getSnapshot().currentTimeSec + 5));
         wakeFsControls();
       } else if (e.key === 'c' || e.key === 'C') {
         onToggleLyricsOverlay();
@@ -449,6 +775,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     handleToggleFsSearch,
     fullscreenSearchProps,
     wakeFsControls,
+    clockStore,
   ]);
 
   const toggleFullscreen = useCallback(async () => {
@@ -532,7 +859,8 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         const player = ytPlayerRef.current;
         if (!player || !ytReadyRef.current) return;
         const startVol = Math.max(0, Math.min(100, Math.round(masterVolumeRef.current || 90)));
-        if (durationMs <= 20 || startVol <= 0) {
+        // iOS/iPadOS & mobile WebKit ignore YT setVolume(); mute immediately to avoid audio double-echo!
+        if (isMobileOrTabletRef.current || durationMs <= 20 || startVol <= 0) {
           try {
             player.mute();
           } catch {
@@ -673,19 +1001,19 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             disableYouTubeCaptions(ev.target);
             if (stemAudioMasterRef.current) {
               if (isPlayingPropRef.current) {
-                ev.target.seekTo(currentTimeSecRef.current, true);
+                ev.target.seekTo(clockStore.getSnapshot().currentTimeSec, true);
                 ev.target.playVideo();
               } else {
                 ev.target.pauseVideo();
               }
             }
             const dur = ev.target.getDuration?.() ?? 0;
-            if (dur > 0) {
-              onClockTickRef.current?.({
-                currentTimeSec: ev.target.getCurrentTime?.() ?? 0,
-                durationSec: dur,
-                isPlaying: ev.target.getPlayerState?.() === 1,
-              });
+            if (dur > 0 && !stemAudioMasterRef.current) {
+              pushExternalYoutubeClock(
+                ev.target.getCurrentTime?.() ?? 0,
+                dur,
+                ev.target.getPlayerState?.() === 1
+              );
             }
           },
           onApiChange: (ev) => {
@@ -697,9 +1025,10 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
             // Enforce strict lockstep when 4-stem Web Audio is master clock:
             // never let YouTube silently play ahead while Web Audio is paused!
             if (stemAudioMasterRef.current && ytPlayerRef.current) {
+              ytPlayerRef.current.mute();
               if (!isPlayingPropRef.current && ev.data === 1) {
                 ytPlayerRef.current.pauseVideo();
-                ytPlayerRef.current.seekTo(currentTimeSecRef.current, true);
+                ytPlayerRef.current.seekTo(clockStore.getSnapshot().currentTimeSec, true);
               }
               return;
             }
@@ -708,11 +1037,11 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
               onEndedRef.current?.();
             }
             if (ytPlayerRef.current) {
-              onClockTickRef.current?.({
-                currentTimeSec: ytPlayerRef.current.getCurrentTime?.() ?? 0,
-                durationSec: ytPlayerRef.current.getDuration?.() ?? 0,
-                isPlaying: ev.data === 1,
-              });
+              pushExternalYoutubeClock(
+                ytPlayerRef.current.getCurrentTime?.() ?? 0,
+                ytPlayerRef.current.getDuration?.() ?? 0,
+                ev.data === 1
+              );
             }
           },
         },
@@ -735,6 +1064,12 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       prevReady?.();
       mountOrSwitch();
     };
+  }, [youtubeId, clockStore, pushExternalYoutubeClock]);
+
+  // Reset cached external duration/playState on video switch
+  useEffect(() => {
+    lastReportedDurRef.current = 0;
+    lastReportedPlayingRef.current = null;
   }, [youtubeId]);
 
   // Re-sweep and suppress YouTube's built-in captions whenever playback starts or CC overlay toggles
@@ -743,7 +1078,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     disableYouTubeCaptions(ytPlayerRef.current);
   }, [showLyricsOverlay, isPlaying, youtubeId]);
 
-  // Poll YouTube clock every 120ms when YouTube is driving playback (before 4 Stems finish or Karaoke Direct)
+  // Poll YouTube clock every 120ms directly into PlaybackClockStore (ZERO root React state updates!)
   useEffect(() => {
     if (!youtubeId || (hasAudioLoaded && mode === 'stem_ai')) return;
 
@@ -754,18 +1089,14 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         const cur = player.getCurrentTime?.() ?? 0;
         const dur = player.getDuration?.() ?? 0;
         const st = player.getPlayerState?.();
-        onClockTickRef.current?.({
-          currentTimeSec: cur,
-          durationSec: dur,
-          isPlaying: st === 1,
-        });
+        pushExternalYoutubeClock(cur, dur, st === 1);
       } catch {
         // ignore transient iframe readiness errors
       }
     }, 120);
 
     return () => clearInterval(timer);
-  }, [youtubeId, hasAudioLoaded, mode]);
+  }, [youtubeId, hasAudioLoaded, mode, pushExternalYoutubeClock]);
 
   // Lock YouTube playback strictly to 4-stem Web Audio when loaded
   useEffect(() => {
@@ -774,7 +1105,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
 
     if (hasAudioLoaded && mode === 'stem_ai') {
       const inHandoffGrace = Date.now() < handoffGraceUntilRef.current;
-      if (!inHandoffGrace) {
+      if (isMobileOrTabletRef.current || !inHandoffGrace) {
         player.mute();
       }
       try {
@@ -783,12 +1114,14 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         // ignore unsupported rate
       }
       if (isPlaying) {
+        player.mute();
         player.playVideo();
         const ytTime = player.getCurrentTime?.() ?? 0;
+        const target = clockStore.getSnapshot().currentTimeSec;
         const driftLimit = inHandoffGrace ? 1.1 : 0.55;
-        if (Math.abs(ytTime - currentTimeSecRef.current) > driftLimit) {
+        if (Math.abs(ytTime - target) > driftLimit) {
           lastDriftSeekAtRef.current = Date.now();
-          player.seekTo(currentTimeSecRef.current, true);
+          player.seekTo(target, true);
         }
       } else {
         player.pauseVideo();
@@ -801,7 +1134,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
         // ignore
       }
     }
-  }, [youtubeId, hasAudioLoaded, mode, isPlaying, tempoRate]);
+  }, [youtubeId, hasAudioLoaded, mode, isPlaying, tempoRate, clockStore]);
 
   // Gentle 1Hz video drift correction while 4-stem Web Audio is master clock
   useEffect(() => {
@@ -812,12 +1145,13 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       if (!player || !ytReadyRef.current) return;
       if (Date.now() - lastDriftSeekAtRef.current < 1800) return;
       try {
+        player.mute();
         const st = player.getPlayerState?.();
         if (st !== 1 && st !== 3) {
           player.playVideo();
         }
         const ytTime = player.getCurrentTime?.() ?? 0;
-        const target = currentTimeSecRef.current;
+        const target = clockStore.getSnapshot().currentTimeSec;
         if (Math.abs(ytTime - target) > 0.55) {
           lastDriftSeekAtRef.current = Date.now();
           player.seekTo(target, true);
@@ -828,28 +1162,11 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [youtubeId, hasAudioLoaded, mode, isPlaying]);
+  }, [youtubeId, hasAudioLoaded, mode, isPlaying, clockStore]);
 
-  const activeLyric = findActiveLyric(lyrics, currentTimeSec, syncOffsetMs);
   const canControlPlayback = hasAudioLoaded || Boolean(youtubeId);
   const isMiniActive = miniMode && !isFullscreen;
   const shouldRenderLyrics = showLyricsOverlay && mode === 'stem_ai' && !isMiniActive;
-  const maxLyricUnits = isFullscreen ? 38 : 30;
-  const balancedTextLines =
-    shouldRenderLyrics && activeLyric.line
-      ? splitBalancedLyricLines(activeLyric.line.text, maxLyricUnits)
-      : [];
-  const rowWipePercents =
-    shouldRenderLyrics && activeLyric.line && balancedTextLines.length > 0
-      ? computeRowWipePercents(
-          activeLyric.line,
-          balancedTextLines,
-          currentTimeSec,
-          syncOffsetMs,
-          activeLyric.lineProgress
-        )
-      : [];
-  const activeLineIsThai = activeLyric.line ? hasThaiScript(activeLyric.line.text) : false;
   const fsCursorHidden = isFullscreen && isPlaying && !fsControlsVisible;
   const lyricsBottomClass = !isFullscreen
     ? 'bottom-3'
@@ -914,14 +1231,14 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
               }`}
             >
               {isMiniActive ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1.5 text-xs font-bold text-white opacity-0 ring-1 ring-white/25 backdrop-blur-sm transition group-hover:opacity-100">
+                <span className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-black/80 px-3 py-1.5 text-xs font-bold text-white opacity-100 ring-1 ring-white/25 transition [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100">
                   <Maximize2 className="h-3.5 w-3.5 text-[#ff7a2f]" />
                   กลับหน้าเวที
                 </span>
               ) : (
                 !isPlaying &&
                 canControlPlayback && (
-                  <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/65 text-white ring-1 ring-white/25 backdrop-blur-sm transition group-hover:scale-105 group-hover:bg-[#ff5a1f]">
+                  <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/70 text-white ring-1 ring-white/25 transition group-hover:scale-105 group-hover:bg-[#ff5a1f]">
                     <Play className="ml-1 h-8 w-8 fill-current" />
                   </span>
                 )
@@ -998,126 +1315,22 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
 
         {/* Transient Status Toast (only appears briefly on actions) */}
         {statusBanner && !isMiniActive && (
-          <div className="pointer-events-none absolute left-1/2 top-4 z-20 -translate-x-1/2 rounded-full border border-white/15 bg-[#12141c]/90 px-4 py-1.5 text-xs font-medium text-slate-100 shadow-lg backdrop-blur-md">
+          <div className="pointer-events-none absolute left-1/2 top-4 z-20 -translate-x-1/2 rounded-full border border-white/15 bg-[#12141c]/95 px-4 py-1.5 text-xs font-medium text-slate-100 shadow-lg [@media(pointer:fine)]:backdrop-blur-md">
             {statusBanner}
           </div>
         )}
 
-        {/* Synced Karaoke Lyrics Overlay (Balanced Thai + English line wrapping & sequential wipe!) */}
+        {/* Isolated 60fps Synced Karaoke Lyrics Overlay (Direct clipPath ref wipe — ZERO React re-renders per frame!) */}
         {shouldRenderLyrics && (
-          <div
-            className={`pointer-events-none absolute inset-x-0 z-20 flex flex-col items-center justify-end px-4 pb-1 text-center transition-all duration-300 ${lyricsBottomClass}`}
-          >
-            {mvIntroEndSec > 3 && currentTimeSec < mvIntroEndSec - 0.5 ? (
-              <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-xl border border-amber-400/35 bg-black/80 px-4 py-2 backdrop-blur-md">
-                <span className="text-xs font-medium text-amber-200">
-                  ช่วงเกริ่นนำ MV (เริ่มร้องที่ {formatClock(mvIntroEndSec)} • อีก{' '}
-                  {Math.max(1, Math.ceil(mvIntroEndSec - currentTimeSec))} วิ)
-                </span>
-                {onSkipMvIntro && (
-                  <button
-                    type="button"
-                    onClick={onSkipMvIntro}
-                    className="rounded-lg bg-[#ff5a1f] px-3 py-1 text-xs font-bold text-white hover:bg-[#ff6d38]"
-                  >
-                    ข้ามเกริ่นนำ →
-                  </button>
-                )}
-              </div>
-            ) : activeLyric.line ? (
-              <div className="max-w-[92%] space-y-1.5 rounded-xl bg-black/60 px-5 py-2.5 backdrop-blur-[2px]">
-                <p
-                  lang={activeLineIsThai ? 'th' : 'en'}
-                  style={{ textWrap: 'balance' }}
-                  className={`font-display font-bold leading-snug tracking-normal drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)] ${
-                    isFullscreen
-                      ? 'text-[clamp(1.85rem,3.6vw,3.5rem)]'
-                      : 'text-[clamp(1.2rem,2.3vw,2.05rem)]'
-                  }`}
-                >
-                  {balancedTextLines.map((row, rowIdx) => {
-                    const pct = rowWipePercents[rowIdx] ?? 0;
-                    return (
-                      <span key={`line-${rowIdx}`} className="block">
-                        <span
-                          className="bg-clip-text text-transparent"
-                          style={{
-                            backgroundImage: `linear-gradient(90deg, #ff8c3a ${pct.toFixed(
-                              1
-                            )}%, rgba(255,255,255,0.94) ${pct.toFixed(1)}%)`,
-                          }}
-                        >
-                          {row.text}
-                        </span>
-                      </span>
-                    );
-                  })}
-                </p>
-
-                {activeLyric.nextLine && (
-                  <p
-                    lang={hasThaiScript(activeLyric.nextLine.text) ? 'th' : 'en'}
-                    style={{ textWrap: 'balance' }}
-                    className={`font-medium text-slate-200/90 drop-shadow ${
-                      isFullscreen ? 'text-lg sm:text-2xl' : 'text-xs sm:text-base'
-                    }`}
-                  >
-                    {activeLyric.nextLine.text}
-                  </p>
-                )}
-              </div>
-            ) : activeLyric.nextLine ? (
-              <div className="max-w-3xl rounded-xl border border-white/12 bg-black/70 px-5 py-2.5 backdrop-blur-sm">
-                {activeLyric.nextLineStartsInSec !== null &&
-                activeLyric.nextLineStartsInSec <= 4.0 ? (
-                  <div className="mb-1 flex items-center justify-center gap-2">
-                    <span className="text-xs font-bold text-[#ff8c3a]">เตรียมร้อง...</span>
-                    <span className="inline-flex items-center gap-1.5 font-mono-tech text-xs font-bold text-amber-200">
-                      {[3, 2, 1].map((dot) => {
-                        const rem = Math.ceil(activeLyric.nextLineStartsInSec ?? 0);
-                        const lit = rem <= dot && rem >= 1;
-                        return (
-                          <span
-                            key={dot}
-                            className={`flex h-5 w-5 items-center justify-center rounded-full text-xs transition ${
-                              lit ? 'bg-[#ff5a1f] text-white' : 'bg-white/15 text-slate-400'
-                            }`}
-                          >
-                            {dot}
-                          </span>
-                        );
-                      })}
-                    </span>
-                  </div>
-                ) : activeLyric.isInstrumentalBreak ? (
-                  <p className="text-xs font-medium text-cyan-300">
-                    ท่อนดนตรี — รอเข้าท่อนถัดไป
-                    {activeLyric.nextLineStartsInSec !== null
-                      ? ` (อีก ${Math.max(1, Math.ceil(activeLyric.nextLineStartsInSec))} วิ)`
-                      : ''}
-                  </p>
-                ) : (
-                  <p className="text-xs text-amber-300">
-                    เตรียมร้อง
-                    {activeLyric.nextLineStartsInSec !== null &&
-                    activeLyric.nextLineStartsInSec > 1
-                      ? ` (อีก ${Math.ceil(activeLyric.nextLineStartsInSec)} วิ)`
-                      : '...'}
-                  </p>
-                )}
-                <p
-                  className={`mt-0.5 font-semibold ${
-                    activeLyric.nextLineStartsInSec !== null &&
-                    activeLyric.nextLineStartsInSec <= 4.0
-                      ? 'text-white'
-                      : 'text-slate-200/90'
-                  } ${isFullscreen ? 'text-2xl sm:text-3xl' : 'text-base sm:text-lg'}`}
-                >
-                  {activeLyric.nextLine.text}
-                </p>
-              </div>
-            ) : null}
-          </div>
+          <KaraokeLyricsOverlay
+            clockStore={clockStore}
+            lyrics={lyrics}
+            syncOffsetMs={syncOffsetMs}
+            mvIntroEndSec={mvIntroEndSec}
+            isFullscreen={isFullscreen}
+            lyricsBottomClass={lyricsBottomClass}
+            onSkipMvIntro={onSkipMvIntro}
+          />
         )}
       </div>
 
@@ -1219,7 +1432,7 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
           hasAudioLoaded={hasAudioLoaded}
           isPlaying={isPlaying}
           canControlPlayback={canControlPlayback}
-          currentTimeSec={currentTimeSec}
+          clockStore={clockStore}
           durationSec={durationSec}
           masterVolume={masterVolume}
           isFullscreen={isFullscreen}
@@ -1244,4 +1457,5 @@ export const StagePlayer = forwardRef<StagePlayerHandle, StagePlayerProps>(funct
       )}
     </section>
   );
-});
+  })
+);

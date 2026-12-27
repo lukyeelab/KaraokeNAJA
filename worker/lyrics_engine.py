@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import subprocess
 import sys
 import urllib.parse
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -633,6 +635,34 @@ def _load_mono_16k_float32(audio_path: str) -> np.ndarray:
     return np.frombuffer(res.stdout, dtype=np.float32).copy()
 
 
+def _is_missing_local_model_error(exc: Exception) -> bool:
+    """Returns True when an exception indicates a model is not yet cached locally (vs CUDA/GPU error)."""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if mro_names & {"LocalEntryNotFoundError", "EntryNotFoundError", "RepositoryNotFoundError"}:
+        return True
+    msg = str(exc).lower()
+    if any(gpu_tok in msg for gpu_tok in ("cuda", "cublas", "cudnn", "out of memory", "compute type")):
+        return False
+    if isinstance(exc, (OSError, ValueError, RuntimeError)):
+        return any(
+            tok in msg
+            for tok in (
+                "local",
+                "not found",
+                "cannot find",
+                "offline",
+                "does not exist",
+                "no such file",
+                "unable to open file",
+                "cached",
+                "snapshot",
+            )
+        )
+    return False
+
+
 def _create_whisper_model(
     config: WorkerConfig,
     force_cpu: bool = False,
@@ -641,6 +671,42 @@ def _create_whisper_model(
     from faster_whisper import WhisperModel
 
     model_name = (model_override or config.whisper_model or "small").strip()
+    hf_home = Path(config.cache_dir) / "huggingface"
+    download_root = hf_home / "hub"
+    download_root.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("HF_HOME", str(hf_home))
+
+    def _load_on_device(target_device: str, target_compute: str):
+        try:
+            model = WhisperModel(
+                model_name,
+                device=target_device,
+                compute_type=target_compute,
+                download_root=str(download_root),
+                local_files_only=True,
+            )
+            print(
+                f"[whisper] Loaded model '{model_name}' from local PC cache (offline, {target_device}/{target_compute})",
+                file=sys.stderr,
+                flush=True,
+            )
+            return model
+        except Exception as exc:
+            if not _is_missing_local_model_error(exc):
+                raise
+            print(
+                f"[whisper] Model '{model_name}' not found locally; performing one-time download to {download_root}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            return WhisperModel(
+                model_name,
+                device=target_device,
+                compute_type=target_compute,
+                download_root=str(download_root),
+                local_files_only=False,
+            )
+
     device = "cpu"
     if not force_cpu:
         try:
@@ -653,11 +719,7 @@ def _create_whisper_model(
 
     if device == "cuda":
         try:
-            return WhisperModel(
-                model_name,
-                device="cuda",
-                compute_type=config.whisper_compute_type,
-            ), "cuda"
+            return _load_on_device("cuda", config.whisper_compute_type), "cuda"
         except Exception as exc:
             print(
                 f"[WARN] Whisper CUDA init ({model_name}) failed, falling back to CPU int8: {exc}",
@@ -665,7 +727,7 @@ def _create_whisper_model(
                 flush=True,
             )
 
-    return WhisperModel(model_name, device="cpu", compute_type="int8"), "cpu"
+    return _load_on_device("cpu", "int8"), "cpu"
 
 
 def detect_first_vocal_onset_sec(vocals_wav_path: str, config: WorkerConfig) -> float | None:
