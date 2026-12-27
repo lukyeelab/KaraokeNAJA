@@ -3,7 +3,7 @@ import { verifyHostToken } from '@/lib/data/room-store';
 import { createWorkerUploadTicket, resolveHomePcWorker } from '@/lib/worker-registry';
 
 export async function GET(req: NextRequest) {
-  const worker = await resolveHomePcWorker();
+  const worker = await resolveHomePcWorker('voice');
   if (!worker.online || !worker.url) {
     return NextResponse.json(
       { error: 'AI แยกเสียง & RVC บนคอมที่บ้านปิดอยู่ (OFFLINE) — เปิดแอป BandBox AI Studio บนคอมเพื่อรวมไฟล์เพลงเต็ม' },

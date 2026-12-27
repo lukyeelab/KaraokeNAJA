@@ -109,6 +109,8 @@ export class StemMixerEngine {
   private disposed = false;
 
   private onEndedCallback: (() => void) | null = null;
+  private onAudioInterruptedCallback: ((interrupted: boolean) => void) | null = null;
+  private interruptCheckTimer: ReturnType<typeof setTimeout> | null = null;
   private endedWatcherTimer: ReturnType<typeof setInterval> | null = null;
   private needsGestureResume = false;
   private gestureResumeHandler: (() => void) | null = null;
@@ -135,11 +137,30 @@ export class StemMixerEngine {
             .then(() => {
               if (this.ctx?.state === 'running') {
                 this.needsGestureResume = false;
+                if (this.interruptCheckTimer) {
+                  clearTimeout(this.interruptCheckTimer);
+                  this.interruptCheckTimer = null;
+                }
+                this.onAudioInterruptedCallback?.(false);
               }
             })
             .catch(() => {});
+          if (this.interruptCheckTimer) {
+            clearTimeout(this.interruptCheckTimer);
+          }
+          this.interruptCheckTimer = setTimeout(() => {
+            this.interruptCheckTimer = null;
+            if (!this.disposed && this.isPlaying && this.ctx && this.ctx.state !== 'running') {
+              this.onAudioInterruptedCallback?.(true);
+            }
+          }, 350);
         } else if (state === 'running') {
+          if (this.interruptCheckTimer) {
+            clearTimeout(this.interruptCheckTimer);
+            this.interruptCheckTimer = null;
+          }
           this.needsGestureResume = false;
+          this.onAudioInterruptedCallback?.(false);
         }
       };
 
@@ -200,6 +221,10 @@ export class StemMixerEngine {
 
   onEnded(cb: () => void): void {
     this.onEndedCallback = cb;
+  }
+
+  onAudioInterrupted(cb: ((interrupted: boolean) => void) | null): void {
+    this.onAudioInterruptedCallback = cb;
   }
 
   setPreferCheaperStretch(prefer: boolean): void {
@@ -414,6 +439,10 @@ export class StemMixerEngine {
   }
 
   async play(): Promise<boolean> {
+    // Synchronously trigger AudioContext.resume() inside user gesture stack (critical for iOS/iPadOS Safari)
+    if (this.ctx && this.ctx.state !== 'running') {
+      void this.ctx.resume().catch(() => {});
+    }
     return this.enqueueOp(async () => {
       if (this.disposed || this.backend === 'idle') return false;
       if (this.isPlaying) return true;
@@ -631,6 +660,10 @@ export class StemMixerEngine {
     return this.isPlaying;
   }
 
+  isClockAdvancing(): boolean {
+    return Boolean(this.isPlaying && this.ctx && this.ctx.state === 'running');
+  }
+
   getDurationSec(): number {
     return this.durationSec;
   }
@@ -688,6 +721,11 @@ export class StemMixerEngine {
   dispose(): Promise<void> {
     this.loadGeneration++;
     this.disposed = true;
+    if (this.interruptCheckTimer) {
+      clearTimeout(this.interruptCheckTimer);
+      this.interruptCheckTimer = null;
+    }
+    this.onAudioInterruptedCallback = null;
     return this.enqueueOp(async () => {
       await this.stopInternal();
       this.detachGestureRecovery();
@@ -1193,6 +1231,10 @@ export class StemMixerEngine {
 
   private async stopInternal(): Promise<void> {
     this.isPlaying = false;
+    if (this.interruptCheckTimer) {
+      clearTimeout(this.interruptCheckTimer);
+      this.interruptCheckTimer = null;
+    }
     this.stopEndedWatcher();
     this.stopActiveSources();
     await this.stopStretchNodes();

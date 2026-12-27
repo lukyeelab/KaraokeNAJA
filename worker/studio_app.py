@@ -17,16 +17,20 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import requests
+
+from config import build_auto_worker_id, detect_machine_specs, query_nvidia_gpu_live
 
 WORKER_DIR = Path(__file__).resolve().parent
 LOGS_DIR = WORKER_DIR / "logs"
@@ -37,8 +41,76 @@ ASSETS_DIR = WORKER_DIR / "assets"
 ICON_ICO_PATH = ASSETS_DIR / "bandbox-studio.ico"
 ICON_PNG_PATH = ASSETS_DIR / "bandbox-studio.png"
 REGISTRY_CODE = "__WORKER_REGISTRY__"
+NODE_REGISTRY_PREFIX = "__WORKER_NODE__"
+NODE_CONFIG_PATH = CACHE_DIR / "worker_node.json"
 TRYCLOUDFLARE_RE = re.compile(r"https://(?:[a-z0-9-]+\.)+trycloudflare\.com", re.IGNORECASE)
 SUPERVISOR_PORT = 8788
+
+
+def _slugify_node_id(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-_")
+    return cleaned[:48] if cleaned else "home-pc"
+
+
+def _default_node_id() -> str:
+    try:
+        host = socket.gethostname()
+        if host:
+            return f"pc-{_slugify_node_id(host)}"[:48]
+    except Exception:
+        pass
+    return "home-pc"
+
+
+def _load_raw_node_config() -> dict[str, Any]:
+    if not NODE_CONFIG_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(NODE_CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _load_node_config(env_cfg: dict[str, str]) -> dict[str, Any]:
+    persisted = _load_raw_node_config()
+    raw_id = str(persisted.get("workerId") or "").strip() or env_cfg.get("WORKER_ID", "").strip()
+    worker_id = _slugify_node_id(raw_id) if raw_id else _default_node_id()
+    raw_role = (
+        str(persisted.get("role") or "").strip() or env_cfg.get("WORKER_ROLE", "primary")
+    ).strip().lower()
+    role = "helper" if raw_role == "helper" else "primary"
+    merged = dict(persisted)
+    merged["workerId"] = worker_id
+    merged["role"] = role
+    return merged
+
+
+def _save_node_config(
+    worker_id: str, role: str, extra: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    clean_id = _slugify_node_id(worker_id)
+    clean_role = "helper" if str(role).strip().lower() == "helper" else "primary"
+    NODE_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = dict(extra or {})
+    payload["workerId"] = clean_id
+    payload["role"] = clean_role
+    NODE_CONFIG_PATH.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return payload
+
+
+def _has_local_voice_models() -> bool:
+    voices_dir = CACHE_DIR / "voices"
+    if not voices_dir.exists():
+        return False
+    try:
+        return any(p.is_dir() for p in voices_dir.iterdir())
+    except Exception:
+        return False
 
 
 def _now_iso() -> str:
@@ -131,37 +203,14 @@ def _kill_stale_worker_processes() -> None:
 
 
 def _query_nvidia_smi() -> dict[str, Any]:
-    try:
-        res = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=4,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            check=False,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
-            if len(parts) >= 5:
-                return {
-                    "name": parts[0],
-                    "utilPct": int(float(parts[1])),
-                    "vramUsedMb": int(float(parts[2])),
-                    "vramTotalMb": int(float(parts[3])),
-                    "tempC": int(float(parts[4])),
-                }
-    except Exception:
-        pass
-    return {"name": "NVIDIA GPU", "utilPct": 0, "vramUsedMb": 0, "vramTotalMb": 6144, "tempC": 0}
+    return query_nvidia_gpu_live()
 
 
 class StudioSupervisor:
     def __init__(self) -> None:
         self.env_cfg = _load_env_file()
+        self.node_cfg: dict[str, Any] = _load_node_config(self.env_cfg)
+        self.machine_specs: dict[str, Any] = {}
         self.child_env = _build_child_env(self.env_cfg)
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -181,6 +230,7 @@ class StudioSupervisor:
         self.voices_cache: dict[str, Any] = {}
         self.gpu_stats: dict[str, Any] = _query_nvidia_smi()
         self.queue_counts: dict[str, int] = {"pending": 0, "ready": 0}
+        self.cluster_workers: list[dict[str, Any]] = []
         self.last_counts_at = 0.0
         self.last_presence_at: str | None = None
         self.supabase_synced = False
@@ -195,8 +245,137 @@ class StudioSupervisor:
         self.logs: collections.deque[str] = collections.deque(maxlen=250)
         self.activity: collections.deque[dict[str, str]] = collections.deque(maxlen=20)
 
+        self.auto_configure_machine(force=False, restart_if_running=False)
+
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self.monitor_thread.start()
+
+    def auto_configure_machine(
+        self, force: bool = False, restart_if_running: bool = False
+    ) -> dict[str, Any]:
+        """Inspects live PC hardware (GPU/VRAM/RAM/CPU/hostname) and auto-tunes worker settings."""
+        specs = detect_machine_specs(allow_torch_fallback=False)
+        saved = _load_raw_node_config()
+        old_id = str(self.node_cfg.get("workerId") or "").strip()
+        old_role = str(self.node_cfg.get("role") or "primary").strip()
+
+        saved_host = str(saved.get("detectedHostname") or "").strip()
+        saved_gpu = str(saved.get("detectedGpu") or "").strip()
+        same_host = bool(saved_host) and saved_host.lower() == str(specs["hostname"]).lower()
+        same_gpu = bool(saved_gpu) and saved_gpu == str(specs["gpuName"])
+        needs_reconfig = force or (not saved) or (not same_host) or (not same_gpu)
+
+        ram_part = f" • RAM {specs['ramGb']} GB" if specs.get("ramGb") else ""
+        vram_part = (
+            f" ({specs['vramGb']} GB VRAM{ram_part} • {specs['cpuCores']} คอร์)"
+            if specs.get("hasNvidiaGpu")
+            else f" (CPU Mode{ram_part} • {specs['cpuCores']} คอร์)"
+        )
+
+        if needs_reconfig:
+            if same_host and str(saved.get("workerId") or "").strip():
+                worker_id = _slugify_node_id(str(saved["workerId"]))
+            elif (
+                not saved
+                and self.env_cfg.get("WORKER_ID", "").strip()
+                and _has_local_voice_models()
+            ):
+                worker_id = _slugify_node_id(self.env_cfg["WORKER_ID"])
+            else:
+                worker_id = build_auto_worker_id(
+                    str(specs["hostname"]),
+                    str(specs["gpuName"]),
+                    has_gpu=bool(specs["hasNvidiaGpu"]),
+                )
+
+            vram_profile = str(specs["recommendedVramProfile"])
+            whisper_model = str(specs["recommendedWhisperModel"])
+            whisper_compute = str(specs["recommendedWhisperCompute"])
+
+            if same_host and bool(saved.get("roleLocked")) and not force:
+                role = "helper" if str(saved.get("role", "")).lower() == "helper" else "primary"
+                role_locked = True
+                role_reason = "ตามที่ตั้งค่าล็อกไว้"
+            else:
+                self._refresh_cluster_workers(timeout=4)
+                with self.lock:
+                    cluster_snapshot = list(self.cluster_workers)
+                other_primary = any(
+                    w.get("role") == "primary" and w.get("workerId") != worker_id
+                    for w in cluster_snapshot
+                )
+                if other_primary:
+                    role = "helper"
+                    role_reason = "พบเครื่องหลักออนไลน์อยู่แล้ว"
+                elif (
+                    same_host
+                    and str(saved.get("role", "")).lower() in ("primary", "helper")
+                    and not force
+                ):
+                    role = str(saved["role"]).lower()
+                    role_reason = "ใช้บทบาทเดิมของเครื่องนี้"
+                else:
+                    role = "primary"
+                    role_reason = "ยังไม่มีเครื่องหลักออนไลน์"
+                role_locked = False
+
+            updated_cfg = _save_node_config(
+                worker_id,
+                role,
+                extra={
+                    "roleLocked": role_locked,
+                    "vramProfile": vram_profile,
+                    "whisperModel": whisper_model,
+                    "whisperCompute": whisper_compute,
+                    "detectedHostname": specs["hostname"],
+                    "detectedGpu": specs["gpuName"],
+                    "detectedVramGb": specs["vramGb"],
+                    "detectedRamGb": specs["ramGb"],
+                    "detectedCpuCores": specs["cpuCores"],
+                    "autoConfiguredAt": _now_iso(),
+                },
+            )
+            role_th = "เครื่องหลัก" if role == "primary" else "เครื่องช่วย"
+            self._add_activity(
+                f"สแกนสเปคอัตโนมัติ: {specs['gpuName']}{vram_part} → โปรไฟล์ {vram_profile.upper()} ({whisper_model}/{whisper_compute}) • {role_th} ({role_reason})",
+                "success",
+            )
+        else:
+            worker_id = _slugify_node_id(str(saved.get("workerId") or specs["suggestedWorkerId"]))
+            role = "helper" if str(saved.get("role", "")).lower() == "helper" else "primary"
+            vram_profile = str(saved.get("vramProfile") or specs["recommendedVramProfile"])
+            whisper_model = str(saved.get("whisperModel") or specs["recommendedWhisperModel"])
+            whisper_compute = str(saved.get("whisperCompute") or specs["recommendedWhisperCompute"])
+            updated_cfg = dict(saved)
+            updated_cfg["workerId"] = worker_id
+            updated_cfg["role"] = role
+            updated_cfg["vramProfile"] = vram_profile
+            updated_cfg["whisperModel"] = whisper_model
+            updated_cfg["whisperCompute"] = whisper_compute
+            self._add_activity(
+                f"ตรวจพบสเปคเครื่องเดิม: {specs['gpuName']}{vram_part} → ใช้โปรไฟล์ {vram_profile.upper()} ({whisper_model}/{whisper_compute})",
+                "info",
+            )
+
+        with self.lock:
+            was_running = self.desired_running
+            self.machine_specs = specs
+            self.gpu_stats = _query_nvidia_smi()
+            self.node_cfg = updated_cfg
+            self.env_cfg["WORKER_ID"] = updated_cfg["workerId"]
+            self.env_cfg["WORKER_ROLE"] = updated_cfg["role"]
+            self.env_cfg["VRAM_PROFILE"] = updated_cfg["vramProfile"]
+            self.env_cfg["WHISPER_MODEL"] = updated_cfg["whisperModel"]
+            self.env_cfg["WHISPER_COMPUTE_TYPE"] = updated_cfg["whisperCompute"]
+            self.child_env = _build_child_env(self.env_cfg)
+
+        if restart_if_running and was_running:
+            if old_id and old_id != updated_cfg["workerId"]:
+                self._publish_supabase_presence(
+                    online=False, override_worker_id=old_id, override_role=old_role
+                )
+            self.restart_services()
+        return self.get_state()
 
     def _add_activity(self, message: str, level: str = "info") -> None:
         with self.lock:
@@ -222,7 +401,12 @@ class StudioSupervisor:
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
-    def _publish_supabase_presence(self, online: bool) -> bool:
+    def _publish_supabase_presence(
+        self,
+        online: bool,
+        override_worker_id: str | None = None,
+        override_role: str | None = None,
+    ) -> bool:
         sb_url = self.env_cfg.get("SUPABASE_URL", "")
         sb_key = self.env_cfg.get("SUPABASE_SERVICE_ROLE_KEY", "")
         if not sb_url or not sb_key:
@@ -233,16 +417,25 @@ class StudioSupervisor:
             v_active = (self.voices_cache.get("active") or {}) if isinstance(self.voices_cache, dict) else {}
             pub_url = self.tunnel_url if online else None
             gpu_name = h.get("gpu") or self.gpu_stats.get("name") or "NVIDIA GPU"
-            vram_gb = h.get("vram_gb") or round(self.gpu_stats.get("vramTotalMb", 6144) / 1024, 1)
+            raw_vram_mb = self.gpu_stats.get("vramTotalMb")
+            default_vram_gb = round(raw_vram_mb / 1024, 1) if raw_vram_mb is not None else 0.0
+            vram_gb = h.get("vram_gb") if h.get("vram_gb") is not None else default_vram_gb
+            worker_id = override_worker_id or self.node_cfg.get("workerId") or _default_node_id()
+            worker_role = override_role or self.node_cfg.get("role") or "primary"
+            vram_profile = h.get("vram_profile") or self.env_cfg.get("VRAM_PROFILE") or (
+                "12gb" if float(vram_gb or 0) >= 10.0 else "6gb"
+            )
 
             task_label = self._compute_active_task_label(h, self.voices_cache) if online else None
             settings_payload = {
-                "workerId": self.env_cfg.get("WORKER_ID", "home-pc-gtx1060-6gb"),
+                "workerId": worker_id,
+                "role": worker_role,
+                "hostname": socket.gethostname(),
                 "status": "online" if online else "offline",
                 "publicUrl": pub_url,
                 "gpu": gpu_name,
                 "vramGb": vram_gb,
-                "vramProfile": self.env_cfg.get("VRAM_PROFILE", "6gb"),
+                "vramProfile": vram_profile,
                 "busyLane1": bool(h.get("busy_lane1")) if online else False,
                 "busyLane2": bool(h.get("busy_lane2")) if online else False,
                 "currentSongId": h.get("current_song_id") if online else None,
@@ -253,20 +446,38 @@ class StudioSupervisor:
                 "heartbeatAt": _now_iso(),
             }
 
-        row = {
-            "code": REGISTRY_CODE,
-            "name": "BandBox AI Worker Registry",
-            "host_secret_hash": "system_reserved_worker_registry",
-            "settings": settings_payload,
-        }
-        try:
-            res = requests.post(
-                f"{sb_url.rstrip('/')}/rest/v1/rooms?on_conflict=code",
-                headers=self._supabase_headers(upsert=True),
-                json=row,
-                timeout=8,
+        node_code = f"{NODE_REGISTRY_PREFIX}{worker_id}"
+        rows_to_upsert = [
+            {
+                "code": node_code,
+                "name": f"BandBox AI Node ({worker_id})",
+                "host_secret_hash": "system_reserved_worker_registry",
+                "settings": settings_payload,
+            }
+        ]
+        # Only `primary` mirrors to the legacy single-row `__WORKER_REGISTRY__` for backwards compatibility.
+        # `helper` PCs NEVER overwrite or mark offline the legacy primary row!
+        if worker_role == "primary":
+            rows_to_upsert.append(
+                {
+                    "code": REGISTRY_CODE,
+                    "name": "BandBox AI Worker Registry",
+                    "host_secret_hash": "system_reserved_worker_registry",
+                    "settings": settings_payload,
+                }
             )
-            ok = res.status_code in (200, 201, 204)
+
+        try:
+            ok = True
+            for row in rows_to_upsert:
+                res = requests.post(
+                    f"{sb_url.rstrip('/')}/rest/v1/rooms?on_conflict=code",
+                    headers=self._supabase_headers(upsert=True),
+                    json=row,
+                    timeout=8,
+                )
+                if res.status_code not in (200, 201, 204):
+                    ok = False
             with self.lock:
                 self.supabase_synced = ok
                 if ok:
@@ -277,6 +488,105 @@ class StudioSupervisor:
             with self.lock:
                 self.supabase_synced = False
             return False
+
+    def _refresh_cluster_workers(self, timeout: int = 8) -> None:
+        sb_url = self.env_cfg.get("SUPABASE_URL", "")
+        sb_key = self.env_cfg.get("SUPABASE_SERVICE_ROLE_KEY", "")
+        if not sb_url or not sb_key:
+            return
+        try:
+            res = requests.get(
+                f"{sb_url.rstrip('/')}/rest/v1/rooms?code=like.{NODE_REGISTRY_PREFIX}*&select=code,settings",
+                headers=self._supabase_headers(),
+                timeout=timeout,
+            )
+            if res.status_code != 200:
+                return
+            rows = res.json()
+            now_ts = time.time()
+            online_nodes: list[dict[str, Any]] = []
+            for r in rows if isinstance(rows, list) else []:
+                st = r.get("settings")
+                if not isinstance(st, dict):
+                    continue
+                if st.get("status") != "online":
+                    continue
+                hb = st.get("heartbeatAt")
+                try:
+                    hb_dt = datetime.fromisoformat(str(hb).replace("Z", "+00:00"))
+                    age_sec = max(0.0, now_ts - hb_dt.timestamp())
+                except Exception:
+                    age_sec = 9999.0
+                if age_sec > 45.0:
+                    continue
+                wid = str(st.get("workerId") or str(r.get("code", "")).replace(NODE_REGISTRY_PREFIX, ""))
+                role = "helper" if str(st.get("role") or "").lower() == "helper" else "primary"
+                busy = bool(
+                    st.get("busyLane1")
+                    or st.get("busyLane2")
+                    or st.get("trainingVoiceId")
+                    or st.get("convertingSongId")
+                )
+                online_nodes.append(
+                    {
+                        "workerId": wid,
+                        "role": role,
+                        "gpu": st.get("gpu") or "NVIDIA GPU",
+                        "vramGb": st.get("vramGb"),
+                        "vramProfile": st.get("vramProfile"),
+                        "busy": busy,
+                        "currentTaskLabel": st.get("currentTaskLabel"),
+                        "tunnelConnected": bool(st.get("publicUrl")),
+                        "isSelf": wid == self.node_cfg.get("workerId"),
+                    }
+                )
+            online_nodes.sort(key=lambda n: (0 if n["role"] == "primary" else 1, n["workerId"]))
+            with self.lock:
+                self.cluster_workers = online_nodes
+        except Exception:
+            pass
+
+    def set_node_config(self, role: str, worker_id: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            old_id = self.node_cfg["workerId"]
+            old_role = self.node_cfg["role"]
+            target_id = _slugify_node_id(worker_id) if (worker_id and worker_id.strip()) else old_id
+            target_role = "helper" if str(role).strip().lower() == "helper" else "primary"
+            was_running = self.desired_running
+
+        if target_id == old_id and target_role == old_role:
+            return self.get_state()
+
+        # Mark old node ID offline cleanly before switching IDs so no ghost PC remains in cluster list
+        if target_id != old_id and was_running:
+            self._publish_supabase_presence(
+                online=False, override_worker_id=old_id, override_role=old_role
+            )
+
+        preserved = dict(_load_raw_node_config())
+        preserved.update(
+            {
+                k: v
+                for k, v in self.node_cfg.items()
+                if k not in ("workerId", "role")
+            }
+        )
+        preserved["roleLocked"] = True
+        saved = _save_node_config(target_id, target_role, extra=preserved)
+        with self.lock:
+            self.node_cfg = saved
+            self.env_cfg["WORKER_ID"] = saved["workerId"]
+            self.env_cfg["WORKER_ROLE"] = saved["role"]
+            self.child_env = _build_child_env(self.env_cfg)
+
+        role_th = "เครื่องหลัก (Primary)" if saved["role"] == "primary" else "เครื่องช่วยแยกเสียง (Helper)"
+        self._add_activity(f"เปลี่ยนบทบาทเป็น {role_th} • ID: {saved['workerId']}", "info")
+
+        if was_running:
+            self.restart_services()
+        else:
+            self._refresh_cluster_workers()
+        return self.get_state()
 
     def _refresh_queue_counts(self) -> None:
         sb_url = self.env_cfg.get("SUPABASE_URL", "")
@@ -319,7 +629,8 @@ class StudioSupervisor:
                     return str(v.get("stage") or f"กำลังเทรนโมเดลเสียง {v.get('name', train_vid)}...")
             return "กำลังเทรนโมเดลเสียง RVC v2..."
         if h.get("busy_lane1") or h.get("busy_lane2"):
-            return "กำลังแยกเสียง 4 แทร็กบน GTX 1060..."
+            gpu_name = h.get("gpu") or self.gpu_stats.get("name") or "GPU"
+            return f"กำลังแยกเสียง 4 แทร็กบน {gpu_name}..."
         return None
 
     def _stream_pipe(self, proc: subprocess.Popen[str], prefix: str, parse_tunnel: bool = False) -> None:
@@ -360,6 +671,23 @@ class StudioSupervisor:
         found = shutil.which("cloudflared")
         return Path(found) if found else None
 
+    def _build_cloudflared_cmd(self, cf_bin: Path) -> tuple[list[str], str, str | None]:
+        """Builds cloudflared command. Helpers NEVER reuse PC #1's copied Named Tunnel token."""
+        role = str(self.node_cfg.get("role") or "primary").strip().lower()
+        cf_token = self.env_cfg.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
+        cf_public = self.env_cfg.get("CLOUDFLARE_PUBLIC_URL", "").strip()
+        if role == "primary" and cf_token:
+            return (
+                [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", cf_token],
+                "named",
+                cf_public.rstrip("/") if cf_public else None,
+            )
+        return (
+            [str(cf_bin), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8787"],
+            "quick",
+            None,
+        )
+
     def start_services(self) -> dict[str, Any]:
         with self.lock:
             if self.desired_running and self.worker_proc and self.worker_proc.poll() is None:
@@ -370,7 +698,12 @@ class StudioSupervisor:
             self.tunnel_url = None
             self.tunnel_status = "connecting"
 
-        self._add_activity("กำลังเริ่มระบบ AI แยกเสียง (GTX 1060) & Cloudflare Tunnel...", "info")
+        gpu_label = self.gpu_stats.get("name") or "GPU"
+        role_label = "เครื่องหลัก" if self.node_cfg.get("role") == "primary" else "เครื่องช่วย"
+        self._add_activity(
+            f"กำลังเริ่มระบบ AI [{role_label}: {self.node_cfg.get('workerId')}] บน {gpu_label}...",
+            "info",
+        )
         _kill_stale_worker_processes()
         time.sleep(0.6)
 
@@ -403,25 +736,12 @@ class StudioSupervisor:
 
         cf_bin = self._find_cloudflared()
         if cf_bin:
-            cf_token = self.env_cfg.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
-            cf_public = self.env_cfg.get("CLOUDFLARE_PUBLIC_URL", "").strip()
-            if cf_token:
-                cf_cmd = [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", cf_token]
-                with self.lock:
-                    self.tunnel_mode = "named"
-                    if cf_public:
-                        self.tunnel_url = cf_public.rstrip("/")
-                        self.tunnel_status = "online"
-            else:
-                cf_cmd = [
-                    str(cf_bin),
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--url",
-                    "http://127.0.0.1:8787",
-                ]
-                with self.lock:
-                    self.tunnel_mode = "quick"
+            cf_cmd, cf_mode, initial_url = self._build_cloudflared_cmd(cf_bin)
+            with self.lock:
+                self.tunnel_mode = cf_mode
+                if initial_url:
+                    self.tunnel_url = initial_url
+                    self.tunnel_status = "online"
 
             tunnel_proc = subprocess.Popen(
                 cf_cmd,
@@ -508,7 +828,7 @@ class StudioSupervisor:
                 self.status = "busy" if is_busy else "online"
             if prev_status == "starting":
                 self._add_activity(
-                    f"AI Worker พร้อมทำงานบน {health_data.get('gpu', 'GTX 1060')} แล้ว!",
+                    f"AI Worker พร้อมทำงานบน {health_data.get('gpu', 'NVIDIA GPU')} แล้ว!",
                     "success",
                 )
             return True
@@ -529,6 +849,7 @@ class StudioSupervisor:
                 now = time.monotonic()
                 if now - self.last_counts_at > 15:
                     self._refresh_queue_counts()
+                    self._refresh_cluster_workers()
                     self.last_counts_at = now
 
                 if want_run:
@@ -537,12 +858,7 @@ class StudioSupervisor:
                         self._add_activity("Cloudflare Tunnel หลุด กำลังเชื่อมต่อใหม่...", "warn")
                         cf_bin = self._find_cloudflared()
                         if cf_bin:
-                            cf_token = self.env_cfg.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
-                            cf_cmd = (
-                                [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", cf_token]
-                                if cf_token
-                                else [str(cf_bin), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8787"]
-                            )
+                            cf_cmd, cf_mode, initial_url = self._build_cloudflared_cmd(cf_bin)
                             creation_flags = (
                                 getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
                             )
@@ -559,9 +875,13 @@ class StudioSupervisor:
                             )
                             with self.lock:
                                 self.tunnel_proc = new_tp
-                                if not cf_token:
+                                self.tunnel_mode = cf_mode
+                                if cf_mode == "quick":
                                     self.tunnel_url = None
                                     self.tunnel_status = "connecting"
+                                elif initial_url:
+                                    self.tunnel_url = initial_url
+                                    self.tunnel_status = "online"
                             threading.Thread(
                                 target=self._stream_pipe, args=(new_tp, "CF", True), daemon=True
                             ).start()
@@ -606,6 +926,17 @@ class StudioSupervisor:
                 "status": self.status,
                 "desiredRunning": self.desired_running,
                 "lastError": self.last_error,
+                "node": {
+                    "workerId": self.node_cfg.get("workerId"),
+                    "role": self.node_cfg.get("role", "primary"),
+                    "roleLocked": bool(self.node_cfg.get("roleLocked")),
+                    "vramProfile": h.get("vram_profile") or self.node_cfg.get("vramProfile") or self.env_cfg.get("VRAM_PROFILE") or "auto",
+                    "whisperModel": self.node_cfg.get("whisperModel") or self.env_cfg.get("WHISPER_MODEL"),
+                    "whisperCompute": self.node_cfg.get("whisperCompute") or self.env_cfg.get("WHISPER_COMPUTE_TYPE"),
+                    "autoConfiguredAt": self.node_cfg.get("autoConfiguredAt"),
+                },
+                "machineSpecs": dict(getattr(self, "machine_specs", {}) or {}),
+                "clusterWorkers": list(self.cluster_workers),
                 "gpu": self.gpu_stats,
                 "tunnel": {
                     "status": self.tunnel_status,
@@ -697,6 +1028,25 @@ def _make_handler(supervisor: StudioSupervisor, server_ref: list[ThreadingHTTPSe
                 state = supervisor.restart_services()
                 self._send_json({"ok": True, "state": state})
                 return
+            if self.path == "/api/auto-configure":
+                state = supervisor.auto_configure_machine(force=True, restart_if_running=True)
+                self._send_json({"ok": True, "state": state})
+                return
+            if self.path == "/api/node-config":
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    body = {}
+                role = str(body.get("role") or supervisor.node_cfg.get("role", "primary"))
+                wid = body.get("workerId")
+                state = supervisor.set_node_config(
+                    role=role,
+                    worker_id=str(wid) if isinstance(wid, str) and wid.strip() else None,
+                )
+                self._send_json({"ok": True, "state": state})
+                return
             if self.path == "/api/shutdown":
                 supervisor.shutdown_requested = True
                 supervisor.stop_services("ปิดโปรแกรม BandBox AI Studio แล้ว (แจ้ง Offline ไปที่ Vercel)")
@@ -711,16 +1061,88 @@ def _make_handler(supervisor: StudioSupervisor, server_ref: list[ThreadingHTTPSe
     return Handler
 
 
+def _safe_console_print(msg: str) -> None:
+    try:
+        if sys.stdout:
+            print(msg, flush=True)
+    except Exception:
+        pass
+
+
+def _open_studio_ui_window(port: int) -> None:
+    """Opens the BandBox AI Studio control UI in a sleek borderless Edge/Chrome App window."""
+    url = f"http://127.0.0.1:{port}"
+    profile_dir = CACHE_DIR / "studio_app_profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        candidates = (
+            Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        )
+        for browser in candidates:
+            if browser.exists():
+                try:
+                    subprocess.Popen(
+                        [
+                            str(browser),
+                            f"--app={url}",
+                            "--window-size=960,760",
+                            f"--user-data-dir={profile_dir}",
+                            "--no-first-run",
+                            "--disable-extensions",
+                        ],
+                        cwd=str(WORKER_DIR),
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    return
+                except Exception:
+                    pass
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="BandBox AI Studio Desktop Supervisor")
     parser.add_argument("--port", type=int, default=SUPERVISOR_PORT)
     parser.add_argument("--no-autostart", action="store_true")
+    parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+
+    # If another BandBox AI Studio instance is already running on this port, open its UI window and exit cleanly.
+    try:
+        r = requests.get(f"http://127.0.0.1:{args.port}/api/state", timeout=1.2)
+        if r.status_code == 200:
+            _safe_console_print(
+                f"BandBox AI Studio is already running at http://127.0.0.1:{args.port} — opening UI window..."
+            )
+            if not args.no_browser:
+                _open_studio_ui_window(args.port)
+            return
+    except Exception:
+        pass
 
     supervisor = StudioSupervisor()
     server_ref: list[ThreadingHTTPServer] = []
     handler = _make_handler(supervisor, server_ref)
-    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    except OSError:
+        try:
+            r = requests.get(f"http://127.0.0.1:{args.port}/api/state", timeout=1.5)
+            if r.status_code == 200:
+                _safe_console_print(
+                    f"BandBox AI Studio is already running at http://127.0.0.1:{args.port} — opening UI window..."
+                )
+                if not args.no_browser:
+                    _open_studio_ui_window(args.port)
+                return
+        except Exception:
+            pass
+        raise
     server_ref.append(httpd)
 
     def _graceful_exit(_signum: int, _frame: Any) -> None:
@@ -733,6 +1155,13 @@ def main() -> None:
 
     if not args.no_autostart:
         threading.Thread(target=supervisor.start_services, daemon=True).start()
+
+    _safe_console_print(
+        f"BandBox AI Studio running at http://127.0.0.1:{args.port} "
+        "(กำลังเปิดหน้าต่างควบคุม — ปิดแอปจากปุ่ม 'ปิดโปรแกรม' ในหน้าต่าง UI)"
+    )
+    if not args.no_browser:
+        threading.Timer(0.35, _open_studio_ui_window, args=(args.port,)).start()
 
     try:
         httpd.serve_forever()

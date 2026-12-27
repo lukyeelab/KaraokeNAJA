@@ -230,6 +230,70 @@
     }
     .btn-xs { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
 
+    /* Multi-PC Role & Cluster Bar */
+    .node-bar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 13px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .node-bar-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .role-tabs {
+      display: inline-flex;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 11px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .role-btn {
+      padding: 6px 12px;
+      font-size: 12px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+    .role-btn.active-primary {
+      background: rgba(255, 90, 31, 0.22);
+      border-color: rgba(255, 90, 31, 0.5);
+      color: #fdba74;
+    }
+    .role-btn.active-helper {
+      background: rgba(34, 211, 238, 0.18);
+      border-color: rgba(34, 211, 238, 0.45);
+      color: #67e8f9;
+    }
+    .cluster-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .cluster-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 12px;
+      color: #e2e8f0;
+    }
+    .cluster-chip.is-self {
+      border-color: rgba(255, 90, 31, 0.4);
+      background: rgba(255, 90, 31, 0.10);
+    }
+
     .mini-stats {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -346,6 +410,35 @@
       </div>
     </section>
 
+    <!-- Multi-PC Role & Cluster Bar (Supports 1 Primary + Unlimited Helpers: PC #2, #3, #4, #5...) -->
+    <section class="node-bar">
+      <div class="node-bar-top">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="card-label">บทบาทเครื่องนี้:</span>
+          <span id="nodeRolePill" class="pill pill-warn">เครื่องหลัก (Primary)</span>
+          <span id="nodeIdLabel" class="mono" style="font-size:12px;color:#cbd5e1">ID: --</span>
+          <span id="clusterCountPill" class="pill pill-info">เครือข่าย AI: 1 เครื่อง</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="role-tabs" role="group" aria-label="เลือกบทบาทเครื่องคอมนี้">
+            <button id="btnRolePrimary" class="role-btn active-primary" type="button" onclick="setNodeRole('primary')">
+              ★ เครื่องหลัก (Primary)
+            </button>
+            <button id="btnRoleHelper" class="role-btn" type="button" onclick="setNodeRole('helper')">
+              ⚡ เครื่องช่วยแยกเสียง (Helper)
+            </button>
+          </div>
+          <button id="btnAutoConfig" class="btn-xs" type="button" onclick="autoConfigureMachine()" title="สแกนสเปคเครื่อง (GPU/VRAM/RAM/CPU) และตั้งค่าอัตโนมัติใหม่">
+            ↻ เช็กสเปคใหม่
+          </button>
+        </div>
+      </div>
+      <div id="autoSpecLine" style="font-size:12.5px;color:#94a3b8;line-height:1.45">
+        กำลังตรวจสเปคเครื่องอัตโนมัติ...
+      </div>
+      <div id="clusterChips" class="cluster-chips"></div>
+    </section>
+
     <!-- 2x2 Clear Status Cards -->
     <div class="grid">
       <!-- 1. GPU Card -->
@@ -354,7 +447,7 @@
           <span class="card-label">การ์ดจอประมวลผล (GPU)</span>
           <span id="gpuTempPill" class="pill pill-info mono">--°C</span>
         </div>
-        <div id="gpuName" class="card-main">NVIDIA GeForce GTX 1060 6GB</div>
+        <div id="gpuName" class="card-main">NVIDIA GPU</div>
         <div class="bar-track">
           <div id="vramBar" class="bar-fill bar-fill-gpu" style="width: 10%"></div>
         </div>
@@ -471,6 +564,52 @@
       }
     }
 
+    async function autoConfigureMachine() {
+      if (actionBusy) return;
+      actionBusy = true;
+      updateButtons();
+      showToast('กำลังสแกนสเปคเครื่อง (GPU / VRAM / RAM / CPU) และตั้งค่าอัตโนมัติ...');
+      try {
+        const res = await fetch('/api/auto-configure', { method: 'POST' });
+        const data = await res.json();
+        if (data.state) {
+          render(data.state);
+          const sp = data.state.machineSpecs || {};
+          const nd = data.state.node || {};
+          const prof = String(nd.vramProfile || sp.recommendedVramProfile || '6gb').toUpperCase();
+          showToast(`ตั้งค่าตามสเปค ${sp.gpuName || 'เครื่องนี้'} → โปรไฟล์ ${prof} แล้ว ✓`);
+        }
+      } catch {
+        showToast('สแกนสเปคอัตโนมัติไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
+    async function setNodeRole(role) {
+      if (actionBusy || !latestState) return;
+      if ((latestState.node?.role || 'primary') === role) return;
+      actionBusy = true;
+      updateButtons();
+      showToast(role === 'primary' ? 'กำลังตั้งเป็นเครื่องหลัก (Primary)...' : 'กำลังตั้งเป็นเครื่องช่วยแยกเสียง (Helper)...');
+      try {
+        const res = await fetch('/api/node-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role }),
+        });
+        const data = await res.json();
+        if (data.state) render(data.state);
+        showToast(role === 'primary' ? 'ตั้งเป็นเครื่องหลัก (Primary) แล้ว ✓' : 'ตั้งเป็นเครื่องช่วย (Helper) แล้ว — ช่วยแยกเพลงขนานได้ทันที ✓');
+      } catch {
+        showToast('เปลี่ยนบทบาทไม่สำเร็จ');
+      } finally {
+        actionBusy = false;
+        updateButtons();
+      }
+    }
+
     async function toggleService() {
       if (actionBusy || !latestState) return;
       const isOff = latestState.status === 'offline' || !latestState.desiredRunning;
@@ -526,9 +665,11 @@
       const btnToggle = document.getElementById('btnToggle');
       const btnRestart = document.getElementById('btnRestart');
       const btnShutdown = document.getElementById('btnShutdown');
+      const btnAutoConfig = document.getElementById('btnAutoConfig');
       btnToggle.disabled = actionBusy;
       btnRestart.disabled = actionBusy;
       btnShutdown.disabled = actionBusy;
+      if (btnAutoConfig) btnAutoConfig.disabled = actionBusy;
       if (!latestState) return;
 
       const isOff = latestState.status === 'offline' || !latestState.desiredRunning;
@@ -555,7 +696,7 @@
           : 'AI Worker พร้อมใช้งานบนเครื่อง (กำลังเชื่อม Cloudflare Tunnel...)';
       } else if (s.status === 'busy') {
         orb.className = 'status-orb orb-busy';
-        heroTitle.textContent = 'กำลังประมวลผลด้วยการ์ดจอ GTX 1060';
+        heroTitle.textContent = `กำลังประมวลผลด้วย ${(s.gpu && s.gpu.name) || 'GPU'}`;
         heroSub.textContent = s.activeTask.label || 'กำลังแยกเสียง / ประมวลผลโมเดล RVC...';
       } else if (s.status === 'starting') {
         orb.className = 'status-orb orb-starting';
@@ -571,16 +712,68 @@
 
       updateButtons();
 
+      // Node Role & Multi-PC Cluster
+      const node = s.node || {};
+      const role = node.role === 'helper' ? 'helper' : 'primary';
+      const rolePill = document.getElementById('nodeRolePill');
+      rolePill.className = role === 'primary' ? 'pill pill-warn' : 'pill pill-info';
+      rolePill.textContent = role === 'primary' ? 'เครื่องหลัก (Primary • โคลนเสียง+แยกเสียง)' : 'เครื่องช่วย (Helper • ช่วยแยกเสียงขนาน)';
+      document.getElementById('nodeIdLabel').textContent = `ID: ${node.workerId || '--'} (${node.vramProfile || 'auto'})`;
+      document.getElementById('btnRolePrimary').className = role === 'primary' ? 'role-btn active-primary' : 'role-btn';
+      document.getElementById('btnRoleHelper').className = role === 'helper' ? 'role-btn active-helper' : 'role-btn';
+      document.getElementById('btnRolePrimary').disabled = actionBusy;
+      document.getElementById('btnRoleHelper').disabled = actionBusy;
+
+      const sp = s.machineSpecs || {};
+      const autoSpecEl = document.getElementById('autoSpecLine');
+      if (autoSpecEl) {
+        if (sp.gpuName) {
+          const ramTxt = sp.ramGb ? ` • RAM ${sp.ramGb} GB` : '';
+          const cpuTxt = sp.cpuCores ? ` • ${sp.cpuCores} คอร์` : '';
+          const vramTxt = sp.hasNvidiaGpu ? `VRAM ${sp.vramGb} GB` : 'CPU Mode';
+          const profTxt = String(node.vramProfile || sp.recommendedVramProfile || '6gb').toUpperCase();
+          const whTxt = node.whisperModel && node.whisperCompute ? ` (${node.whisperModel}/${node.whisperCompute})` : '';
+          const lockTxt = node.roleLocked ? ' • ล็อกบทบาทเอง' : ' • เลือกบทบาทอัตโนมัติ';
+          autoSpecEl.textContent = `สเปคที่ตรวจพบ: ${sp.gpuName} • ${vramTxt}${ramTxt}${cpuTxt} → ตั้งค่าอัตโนมัติ: ${profTxt}${whTxt}${lockTxt}`;
+        } else {
+          autoSpecEl.textContent = 'ตรวจสเปคเครื่องอัตโนมัติพร้อมใช้งาน';
+        }
+      }
+
+      const cluster = Array.isArray(s.clusterWorkers) ? s.clusterWorkers : [];
+      const onlineClusterCount = Math.max(cluster.length, s.status === 'online' || s.status === 'busy' ? 1 : 0);
+      document.getElementById('clusterCountPill').textContent = `เครือข่าย AI: ออนไลน์ ${onlineClusterCount} เครื่อง`;
+      const chipsEl = document.getElementById('clusterChips');
+      if (cluster.length === 0) {
+        chipsEl.innerHTML = '<span style="font-size:12px;color:#94a3b8">เปิด BandBox AI Studio บนคอมเครื่องที่ 2, 3, 4... แล้วตั้งเป็น "เครื่องช่วย" เพื่อช่วยกันแยกเพลงพร้อมกันได้เลย</span>';
+      } else {
+        chipsEl.innerHTML = cluster.map(w => {
+          const esc = (str) => String(str || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+          const badge = w.role === 'primary' ? '★ หลัก' : '⚡ ช่วย';
+          const dot = w.busy ? 'dot-warn' : 'dot-success';
+          const selfTag = w.isSelf ? ' (เครื่องนี้)' : '';
+          return `<span class="cluster-chip ${w.isSelf ? 'is-self' : ''}"><span class="dot ${dot}"></span><strong>${badge}</strong><span class="mono">${esc(w.workerId)}${selfTag}</span><span style="color:#94a3b8">• ${esc(w.gpu)}</span></span>`;
+        }).join('');
+      }
+
       // GPU
       const gpu = s.gpu || {};
-      const usedGb = ((gpu.vramUsedMb || 0) / 1024).toFixed(1);
-      const totalGb = ((gpu.vramTotalMb || 6144) / 1024).toFixed(1);
-      const vramPct = Math.min(100, Math.round(((gpu.vramUsedMb || 0) / Math.max(1, gpu.vramTotalMb || 6144)) * 100));
-      document.getElementById('gpuName').textContent = gpu.name || 'NVIDIA GeForce GTX 1060 6GB';
-      document.getElementById('vramBar').style.width = `${Math.max(4, vramPct)}%`;
-      document.getElementById('vramText').textContent = `${usedGb} / ${totalGb} GB`;
-      document.getElementById('gpuLoadText').textContent = `${gpu.utilPct || 0}%`;
-      document.getElementById('gpuTempPill').textContent = `${gpu.tempC || '--'}°C`;
+      const hasGpu = gpu.hasGpu !== false && Number(gpu.vramTotalMb || 0) > 0;
+      document.getElementById('gpuName').textContent = gpu.name || 'NVIDIA GPU';
+      if (hasGpu) {
+        const usedGb = ((gpu.vramUsedMb || 0) / 1024).toFixed(1);
+        const totalGb = (Number(gpu.vramTotalMb) / 1024).toFixed(1);
+        const vramPct = Math.min(100, Math.round(((gpu.vramUsedMb || 0) / Math.max(1, Number(gpu.vramTotalMb))) * 100));
+        document.getElementById('vramBar').style.width = `${Math.max(4, vramPct)}%`;
+        document.getElementById('vramText').textContent = `${usedGb} / ${totalGb} GB`;
+        document.getElementById('gpuLoadText').textContent = `${gpu.utilPct || 0}%`;
+        document.getElementById('gpuTempPill').textContent = `${gpu.tempC || '--'}°C`;
+      } else {
+        document.getElementById('vramBar').style.width = '0%';
+        document.getElementById('vramText').textContent = 'CPU Mode (ไม่มีการ์ดจอ NVIDIA)';
+        document.getElementById('gpuLoadText').textContent = 'CPU';
+        document.getElementById('gpuTempPill').textContent = '--°C';
+      }
 
       // Tunnel & Vercel Sync
       const tPill = document.getElementById('tunnelPill');
@@ -632,7 +825,7 @@
         } else {
           taskBarWrap.style.display = 'none';
         }
-        taskMeta.textContent = 'กำลังใช้ GTX 1060 ประมวลผลและอัปโหลดผลลัพธ์ขึ้น Google Drive อัตโนมัติ';
+        taskMeta.textContent = `กำลังใช้ ${(gpu && gpu.name) || 'GPU'} ประมวลผลและอัปโหลดผลลัพธ์ขึ้น Google Drive อัตโนมัติ`;
       } else {
         taskPill.className = 'pill pill-ok';
         taskPill.textContent = 'ว่าง';

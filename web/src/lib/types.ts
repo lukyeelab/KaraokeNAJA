@@ -246,6 +246,22 @@ export interface RoomRecord {
   updatedAt: string;
 }
 
+export type WorkerRole = 'primary' | 'helper';
+
+export interface WorkerNodeSummary {
+  workerId: string;
+  role: WorkerRole;
+  online: boolean;
+  tunnelConnected: boolean;
+  gpu?: string;
+  vramGb?: number;
+  vramProfile?: string;
+  busyLane1: boolean;
+  busyLane2: boolean;
+  currentTaskLabel?: string | null;
+  lastSeenAt?: string | null;
+}
+
 export interface WorkerHealthStatus {
   supabaseConfigured: boolean;
   driveConfigured: boolean;
@@ -254,6 +270,11 @@ export interface WorkerHealthStatus {
     online: boolean;
     explicitlyOffline?: boolean;
     tunnelConnected?: boolean;
+    workerId?: string;
+    role?: WorkerRole;
+    onlineCount?: number;
+    idleCount?: number;
+    workers?: WorkerNodeSummary[];
     gpu?: string;
     vramGb?: number;
     vramProfile?: string;

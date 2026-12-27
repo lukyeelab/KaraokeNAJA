@@ -3,7 +3,7 @@ import { verifyHostToken } from '@/lib/data/room-store';
 import { resolveHomePcWorker } from '@/lib/worker-registry';
 
 export async function POST(req: NextRequest) {
-  const worker = await resolveHomePcWorker();
+  const worker = await resolveHomePcWorker('voice');
   if (!worker.online || !worker.url) {
     return NextResponse.json(
       {

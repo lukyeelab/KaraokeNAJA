@@ -414,6 +414,340 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
         idx = args.index("-sample_fmt")
         self.assertEqual(args[idx + 1], "s16")
 
+    def test_multi_pc_config_role_and_per_node_registry_isolation(self) -> None:
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        from config import _read_node_override, load_config
+        import studio_app
+
+        # 1. Node override file controls workerId & role cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            (cache_dir / "worker_node.json").write_text(
+                json.dumps({"workerId": "pc-helper-3", "role": "helper"}), encoding="utf-8"
+            )
+            ov = _read_node_override(cache_dir)
+            self.assertEqual(ov["workerId"], "pc-helper-3")
+            self.assertEqual(ov["role"], "helper")
+
+        with mock.patch.dict(
+            os.environ, {"WORKER_ROLE": "helper", "WORKER_ID": "PC Helper #4!"}, clear=False
+        ), mock.patch("config._read_node_override", return_value={}):
+            cfg = load_config()
+            self.assertEqual(cfg.worker_role, "helper")
+            self.assertEqual(cfg.worker_id, "pc-helper-4")
+
+        # 2. Helper presence ONLY writes __WORKER_NODE__<id>, NEVER overwrites __WORKER_REGISTRY__
+        posted_codes: list[str] = []
+
+        class _DummyResp:
+            status_code = 201
+
+        def _fake_post(_url, headers=None, json=None, timeout=8):
+            posted_codes.append(json["code"])
+            return _DummyResp()
+
+        sup = studio_app.StudioSupervisor.__new__(studio_app.StudioSupervisor)
+        sup.env_cfg = {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "sb_secret_test",
+            "VRAM_PROFILE": "6gb",
+        }
+        sup.node_cfg = {"workerId": "pc-helper-3", "role": "helper"}
+        sup.lock = studio_app.threading.RLock()
+        sup.health_cache = {"gpu": "RTX 3060", "vram_gb": 12.0, "vram_profile": "12gb"}
+        sup.voices_cache = {}
+        sup.gpu_stats = {"name": "RTX 3060", "vramTotalMb": 12288}
+        sup.tunnel_url = "https://helper3.trycloudflare.com"
+        sup.supabase_synced = False
+        sup.last_presence_at = None
+        sup.logs = studio_app.collections.deque(maxlen=10)
+
+        with mock.patch("studio_app.requests.post", side_effect=_fake_post):
+            ok_helper = sup._publish_supabase_presence(online=True)
+            self.assertTrue(ok_helper)
+            self.assertEqual(posted_codes, ["__WORKER_NODE__pc-helper-3"])
+
+            posted_codes.clear()
+            sup.node_cfg = {"workerId": "pc-primary-1", "role": "primary"}
+            ok_primary = sup._publish_supabase_presence(online=True)
+            self.assertTrue(ok_primary)
+            self.assertEqual(
+                posted_codes,
+                ["__WORKER_NODE__pc-primary-1", "__WORKER_REGISTRY__"],
+            )
+
+    def test_detect_machine_specs_profiles_and_worker_id_generation(self) -> None:
+        from unittest import mock
+
+        from config import build_auto_worker_id, detect_machine_specs
+
+        # (a) 12GB RTX 4070 -> 12gb / medium / float16
+        with mock.patch(
+            "config.query_nvidia_gpu_live",
+            return_value={
+                "hasGpu": True,
+                "name": "NVIDIA GeForce RTX 4070",
+                "utilPct": 5,
+                "vramUsedMb": 512,
+                "vramTotalMb": 12282,
+                "tempC": 42,
+            },
+        ), mock.patch("config.socket.gethostname", return_value="GAMING-PC2"), mock.patch(
+            "config._read_system_ram_gb", return_value=32.0
+        ):
+            sp = detect_machine_specs(allow_torch_fallback=False)
+            self.assertTrue(sp["hasNvidiaGpu"])
+            self.assertEqual(sp["recommendedVramProfile"], "12gb")
+            self.assertEqual(sp["recommendedWhisperModel"], "medium")
+            self.assertEqual(sp["recommendedWhisperCompute"], "float16")
+            self.assertFalse(sp["unloadBetweenStages"])
+            self.assertEqual(sp["suggestedWorkerId"], "pc-gaming-pc2-rtx4070")
+
+        # (b) 11GB GTX 1080 Ti (Pascal sm_61) -> 12gb / medium / int8 (Pascal-safe!)
+        with mock.patch(
+            "config.query_nvidia_gpu_live",
+            return_value={
+                "hasGpu": True,
+                "name": "NVIDIA GeForce GTX 1080 Ti",
+                "utilPct": 0,
+                "vramUsedMb": 100,
+                "vramTotalMb": 11264,
+                "tempC": 38,
+            },
+        ), mock.patch("config.socket.gethostname", return_value="STUDIO-OLD"):
+            sp = detect_machine_specs(allow_torch_fallback=False)
+            self.assertEqual(sp["recommendedVramProfile"], "12gb")
+            self.assertEqual(sp["recommendedWhisperModel"], "medium")
+            self.assertEqual(sp["recommendedWhisperCompute"], "int8")
+            self.assertEqual(
+                build_auto_worker_id("STUDIO-OLD", "NVIDIA GeForce GTX 1080 Ti", True),
+                "pc-studio-old-gtx1080ti",
+            )
+
+        # (c) 6GB GTX 1060 -> 6gb / small / int8
+        with mock.patch(
+            "config.query_nvidia_gpu_live",
+            return_value={
+                "hasGpu": True,
+                "name": "NVIDIA GeForce GTX 1060 6GB",
+                "utilPct": 0,
+                "vramUsedMb": 200,
+                "vramTotalMb": 6144,
+                "tempC": 40,
+            },
+        ), mock.patch("config.socket.gethostname", return_value="HOME-PC1"):
+            sp = detect_machine_specs(allow_torch_fallback=False)
+            self.assertEqual(sp["recommendedVramProfile"], "6gb")
+            self.assertEqual(sp["recommendedWhisperModel"], "small")
+            self.assertEqual(sp["recommendedWhisperCompute"], "int8")
+            self.assertTrue(sp["unloadBetweenStages"])
+
+        # (d) CPU-only (no NVIDIA GPU) -> hasNvidiaGpu=False, vramTotalMb=0, 6gb / small / int8
+        with mock.patch(
+            "config.query_nvidia_gpu_live",
+            return_value={
+                "hasGpu": False,
+                "name": "CPU Only (ไม่พบการ์ดจอ NVIDIA)",
+                "utilPct": 0,
+                "vramUsedMb": 0,
+                "vramTotalMb": 0,
+                "tempC": 0,
+            },
+        ), mock.patch("config.socket.gethostname", return_value="LAPTOP-NO-GPU"):
+            sp = detect_machine_specs(allow_torch_fallback=False)
+            self.assertFalse(sp["hasNvidiaGpu"])
+            self.assertEqual(sp["vramTotalMb"], 0)
+            self.assertEqual(sp["vramGb"], 0.0)
+            self.assertEqual(sp["recommendedVramProfile"], "6gb")
+            self.assertEqual(sp["recommendedWhisperModel"], "small")
+            self.assertEqual(sp["recommendedWhisperCompute"], "int8")
+            self.assertEqual(sp["suggestedWorkerId"], "pc-laptop-no-gpu-cpu")
+
+    def test_load_config_respects_same_host_node_override_and_ignores_stale_other_host(self) -> None:
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        from config import _read_node_override, load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            # Same hostname -> overrides stale .env VRAM_PROFILE=6gb
+            (cache_dir / "worker_node.json").write_text(
+                json.dumps(
+                    {
+                        "workerId": "pc-pc-2-rtx4070",
+                        "role": "helper",
+                        "vramProfile": "12gb",
+                        "whisperModel": "medium",
+                        "whisperCompute": "float16",
+                        "detectedHostname": "PC-2",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch("config.socket.gethostname", return_value="PC-2"):
+                ov = _read_node_override(cache_dir)
+                self.assertEqual(ov["vramProfile"], "12gb")
+                self.assertEqual(ov["whisperModel"], "medium")
+                self.assertEqual(ov["whisperCompute"], "float16")
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "VRAM_PROFILE": "6gb",
+                        "WHISPER_MODEL": "small",
+                        "WHISPER_COMPUTE_TYPE": "int8",
+                    },
+                    clear=False,
+                ), mock.patch("config._read_node_override", return_value=ov):
+                    cfg = load_config()
+                    self.assertEqual(cfg.vram_profile, "12gb")
+                    self.assertEqual(cfg.whisper_model, "medium")
+                    self.assertEqual(cfg.whisper_compute_type, "float16")
+                    self.assertFalse(cfg.unload_between_stages)
+                    self.assertEqual(cfg.worker_role, "helper")
+                    self.assertEqual(cfg.worker_id, "pc-pc-2-rtx4070")
+
+            # Copied worker_node.json from PC-1 on PC-3 -> ignored cleanly!
+            with mock.patch("config.socket.gethostname", return_value="PC-3"):
+                ov_other = _read_node_override(cache_dir)
+                self.assertEqual(ov_other, {})
+
+    def test_studio_auto_configure_copied_folder_and_helper_tunnel_isolation(self) -> None:
+        import json
+        import tempfile
+        from unittest import mock
+
+        import studio_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            node_json = tmp_path / "worker_node.json"
+            # Simulate copied worker_node.json from PC-1 (primary, locked, 6gb)
+            node_json.write_text(
+                json.dumps(
+                    {
+                        "workerId": "pc-1",
+                        "role": "primary",
+                        "roleLocked": True,
+                        "vramProfile": "6gb",
+                        "detectedHostname": "PC-1",
+                        "detectedGpu": "NVIDIA GeForce GTX 1060 6GB",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            sup = studio_app.StudioSupervisor.__new__(studio_app.StudioSupervisor)
+            sup.env_cfg = {
+                "VRAM_PROFILE": "6gb",
+                "WORKER_ID": "pc-1",
+                "CLOUDFLARE_TUNNEL_TOKEN": "tok-pc1-named",
+                "CLOUDFLARE_PUBLIC_URL": "https://pc1.example.com",
+                "SUPABASE_URL": "https://example.supabase.co",
+                "SUPABASE_SERVICE_ROLE_KEY": "sb_secret_test",
+            }
+            sup.node_cfg = {"workerId": "pc-1", "role": "primary"}
+            sup.machine_specs = {}
+            sup.child_env = {}
+            sup.lock = studio_app.threading.RLock()
+            sup.desired_running = False
+            sup.status = "offline"
+            sup.tunnel_status = "offline"
+            sup.tunnel_url = None
+            sup.tunnel_mode = "quick"
+            sup.last_error = None
+            sup.health_cache = {}
+            sup.voices_cache = {}
+            sup.gpu_stats = {}
+            sup.queue_counts = {"pending": 0, "ready": 0}
+            sup.cluster_workers = [
+                {
+                    "workerId": "pc-1",
+                    "role": "primary",
+                    "gpu": "NVIDIA GeForce GTX 1060 6GB",
+                    "busy": False,
+                }
+            ]
+            sup.last_presence_at = None
+            sup.supabase_synced = False
+            sup.drive_configured = True
+            sup.vercel_url = "https://karaokeforlukyee.vercel.app"
+            sup.logs = studio_app.collections.deque(maxlen=20)
+            sup.activity = studio_app.collections.deque(maxlen=20)
+
+            rtx_specs = {
+                "hostname": "PC-2",
+                "cpuCores": 16,
+                "ramGb": 32.0,
+                "hasNvidiaGpu": True,
+                "gpuName": "NVIDIA GeForce RTX 4070",
+                "vramTotalMb": 12282,
+                "vramGb": 12.0,
+                "recommendedVramProfile": "12gb",
+                "recommendedWhisperModel": "medium",
+                "recommendedWhisperCompute": "float16",
+                "recommendedRvcBatch": 8,
+                "unloadBetweenStages": False,
+                "suggestedWorkerId": "pc-pc-2-rtx4070",
+            }
+            rtx_gpu_live = {
+                "hasGpu": True,
+                "name": "NVIDIA GeForce RTX 4070",
+                "utilPct": 0,
+                "vramUsedMb": 400,
+                "vramTotalMb": 12282,
+                "tempC": 39,
+            }
+
+            with mock.patch.object(studio_app, "NODE_CONFIG_PATH", node_json), mock.patch.object(
+                studio_app, "CACHE_DIR", tmp_path
+            ), mock.patch.object(
+                studio_app, "detect_machine_specs", return_value=rtx_specs
+            ), mock.patch.object(
+                studio_app, "_query_nvidia_smi", return_value=rtx_gpu_live
+            ), mock.patch.object(
+                sup, "_refresh_cluster_workers", return_value=None
+            ):
+                state = sup.auto_configure_machine(force=False, restart_if_running=False)
+
+            self.assertEqual(state["node"]["workerId"], "pc-pc-2-rtx4070")
+            self.assertEqual(state["node"]["role"], "helper")
+            self.assertEqual(state["node"]["vramProfile"], "12gb")
+            self.assertEqual(state["node"]["whisperModel"], "medium")
+            self.assertEqual(state["node"]["whisperCompute"], "float16")
+            self.assertEqual(sup.env_cfg["VRAM_PROFILE"], "12gb")
+            self.assertEqual(sup.child_env["VRAM_PROFILE"], "12gb")
+            self.assertEqual(sup.child_env["WHISPER_MODEL"], "medium")
+            self.assertEqual(sup.child_env["WHISPER_COMPUTE_TYPE"], "float16")
+
+            persisted = json.loads(node_json.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["workerId"], "pc-pc-2-rtx4070")
+            self.assertEqual(persisted["role"], "helper")
+            self.assertEqual(persisted["detectedHostname"], "PC-2")
+            self.assertEqual(persisted["vramProfile"], "12gb")
+
+            # Helper MUST ignore copied CLOUDFLARE_TUNNEL_TOKEN and use Quick Tunnel
+            cf_bin = Path("cloudflared.exe")
+            cmd_helper, mode_helper, url_helper = sup._build_cloudflared_cmd(cf_bin)
+            self.assertEqual(mode_helper, "quick")
+            self.assertIsNone(url_helper)
+            self.assertIn("--url", cmd_helper)
+            self.assertNotIn("--token", cmd_helper)
+
+            # Primary uses Named Tunnel token when configured
+            sup.node_cfg["role"] = "primary"
+            cmd_primary, mode_primary, url_primary = sup._build_cloudflared_cmd(cf_bin)
+            self.assertEqual(mode_primary, "named")
+            self.assertEqual(url_primary, "https://pc1.example.com")
+            self.assertIn("--token", cmd_primary)
+            self.assertIn("tok-pc1-named", cmd_primary)
+
 
 if __name__ == "__main__":
     unittest.main()

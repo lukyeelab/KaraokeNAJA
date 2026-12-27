@@ -93,6 +93,7 @@ class ProcessRequest(BaseModel):
     audio_format: Optional[AudioFormat] = None
     replace_existing: bool = False
     lane: Literal[1, 2] = 1
+    reject_if_busy: bool = False
 
 
 class RealignLyricsRequest(BaseModel):
@@ -718,6 +719,7 @@ def health() -> dict:
     return {
         "ok": True,
         "worker_id": config.worker_id,
+        "worker_role": config.worker_role,
         "gpu": gpu_name,
         "vram_gb": vram_gb,
         "vram_profile": config.vram_profile,
@@ -1483,6 +1485,15 @@ async def process_song(req: ProcessRequest) -> dict:
             "alreadyQueued": True,
             "song_id": req.song_id,
         }
+
+    if req.reject_if_busy and (
+        lane1_lock.locked()
+        or state["busy_lane1"]
+        or state["busy_lane2"]
+        or bool(voice_jobs_state["training_voice_id"])
+        or bool(voice_jobs_state["converting_song_id"])
+    ):
+        raise HTTPException(status_code=409, detail="Worker is currently busy")
 
     queued_song_ids.add(req.song_id)
     await asyncio.to_thread(

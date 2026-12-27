@@ -4,6 +4,7 @@ export interface PlaybackClockSnapshot {
   currentTimeSec: number;
   durationSec: number;
   isPlaying: boolean;
+  clockAdvancing: boolean;
   meters: StemMeterSnapshot;
 }
 
@@ -48,6 +49,7 @@ export function createPlaybackClockStore(): PlaybackClockStore {
     currentTimeSec: 0,
     durationSec: 0,
     isPlaying: false,
+    clockAdvancing: false,
     meters: createZeroMeters(),
   };
 
@@ -127,6 +129,7 @@ export function createPlaybackClockStore(): PlaybackClockStore {
       snapshot.currentTimeSec = t;
       snapshot.durationSec = d;
       snapshot.isPlaying = false;
+      snapshot.clockAdvancing = false;
       emitFrame(t, d, false);
       emitSecondIfChanged(t, d, false);
       if (hasNonZeroMeters(snapshot.meters)) {
@@ -147,6 +150,10 @@ export function createPlaybackClockStore(): PlaybackClockStore {
       snapshot.currentTimeSec = t;
       snapshot.durationSec = d;
       snapshot.isPlaying = true;
+      snapshot.clockAdvancing =
+        typeof boundEngine.isClockAdvancing === 'function'
+          ? boundEngine.isClockAdvancing()
+          : true;
 
       emitFrame(t, d, true);
       emitSecondIfChanged(t, d, true);
@@ -183,10 +190,16 @@ export function createPlaybackClockStore(): PlaybackClockStore {
     const t = sanitizeTime(boundEngine.getCurrentTime());
     const d = sanitizeTime(boundEngine.getDurationSec());
     const p = boundEngine.isPlayingNow();
+    const advancing =
+      p &&
+      (typeof boundEngine.isClockAdvancing === 'function'
+        ? boundEngine.isClockAdvancing()
+        : true);
 
     snapshot.currentTimeSec = t;
     snapshot.durationSec = d;
     snapshot.isPlaying = p;
+    snapshot.clockAdvancing = advancing;
 
     emitFrame(t, d, p);
     emitSecondIfChanged(t, d, p);
@@ -204,10 +217,26 @@ export function createPlaybackClockStore(): PlaybackClockStore {
 
   return {
     getSnapshot(): PlaybackClockSnapshot {
+      // Always pull live engine clock while StemMixerEngine is actively playing so
+      // getSnapshot() can NEVER return a stale/frozen timestamp even across handoff races.
+      if (!disposed && boundEngine && boundEngine.isPlayingNow()) {
+        snapshot.currentTimeSec = sanitizeTime(boundEngine.getCurrentTime());
+        snapshot.durationSec = sanitizeTime(boundEngine.getDurationSec());
+        snapshot.isPlaying = true;
+        snapshot.clockAdvancing =
+          typeof boundEngine.isClockAdvancing === 'function'
+            ? boundEngine.isClockAdvancing()
+            : true;
+        if (externalDriven) {
+          externalDriven = false;
+          ensureLoop();
+        }
+      }
       return {
         currentTimeSec: snapshot.currentTimeSec,
         durationSec: snapshot.durationSec,
         isPlaying: snapshot.isPlaying,
+        clockAdvancing: snapshot.clockAdvancing,
         meters: { ...snapshot.meters },
       };
     },
@@ -226,6 +255,14 @@ export function createPlaybackClockStore(): PlaybackClockStore {
 
     setExternalClock(timeSec: number, durationSec: number, isPlaying: boolean): void {
       if (disposed) return;
+      // NEVER allow a late YouTube poll / onStateChange tick to hijack the clock
+      // once StemMixerEngine has already taken over playback!
+      if (boundEngine && boundEngine.isPlayingNow()) {
+        if (externalDriven) {
+          syncFromEngine();
+        }
+        return;
+      }
       externalDriven = true;
       stopLoop();
 
@@ -234,6 +271,7 @@ export function createPlaybackClockStore(): PlaybackClockStore {
       snapshot.currentTimeSec = t;
       snapshot.durationSec = d;
       snapshot.isPlaying = isPlaying;
+      snapshot.clockAdvancing = isPlaying;
 
       emitFrame(t, d, isPlaying);
       emitSecondIfChanged(t, d, isPlaying);

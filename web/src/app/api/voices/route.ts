@@ -21,7 +21,7 @@ async function authorizeHost(req: NextRequest, roomCode: string): Promise<boolea
 }
 
 export async function GET() {
-  const worker = await resolveHomePcWorker();
+  const worker = await resolveHomePcWorker('voice');
   if (!worker.online || !worker.url) {
     return NextResponse.json(
       { ok: false, offline: true, error: OFFLINE_MSG },
@@ -51,7 +51,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const worker = await resolveHomePcWorker();
+  const worker = await resolveHomePcWorker('voice');
   if (!worker.online || !worker.url) {
     return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
   }
@@ -130,7 +130,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const worker = await resolveHomePcWorker();
+  const worker = await resolveHomePcWorker('voice');
   if (!worker.online || !worker.url) {
     return NextResponse.json({ ok: false, offline: true, error: OFFLINE_MSG }, { status: 503 });
   }

@@ -464,6 +464,11 @@ export default function HostStagePage() {
       void handleSkipNextRef.current();
     });
 
+    engine.onAudioInterrupted((interrupted) => {
+      setAudioUnlockNeeded(interrupted);
+      syncEngineSnapshotRef.current();
+    });
+
     let unlocked = false;
     const detachUnlockListeners = () => {
       window.removeEventListener('pointerdown', handleUserGesture);
@@ -487,6 +492,7 @@ export default function HostStagePage() {
 
     return () => {
       detachUnlockListeners();
+      engine.onAudioInterrupted(null);
       store.bindEngine(null);
       store.dispose();
       clockStoreDisposedRef.current = true;
@@ -1079,13 +1085,16 @@ export default function HostStagePage() {
     };
   }, [playing, fetchSubtitlesForSong]);
 
-  // 3) Auto-dispatch currently playing AND upcoming queued (#1..#3) pending stem_ai songs to GPU Worker ahead of time!
+  // 3) Auto-dispatch currently playing AND upcoming queued (#1..#3) pending stem_ai songs to GPU Workers ahead of time!
+  //    Supports N online PCs (2, 3, 4, 5+): dispatches up to idleCount songs in parallel!
   useEffect(() => {
     if (!workerStatus?.homePc.online) return;
+    const maxParallel = Math.max(1, Math.min(3, workerStatus.homePc.idleCount ?? 1));
     const candidates: QueueItem[] = [];
     if (playing) candidates.push(playing);
     candidates.push(...queued.slice(0, 3));
 
+    let dispatched = 0;
     for (const item of candidates) {
       if (item.id.startsWith('opt_')) continue;
       if (item.mode !== 'stem_ai') continue;
@@ -1097,10 +1106,17 @@ export default function HostStagePage() {
       ) {
         autoDispatchedSongIdsRef.current.add(song.id);
         void handleTriggerAiSeparation(song);
-        break; // Dispatch one urgent job at a time so GPU isn't flooded
+        dispatched += 1;
+        if (dispatched >= maxParallel) break;
       }
     }
-  }, [playing, queued, workerStatus?.homePc.online, handleTriggerAiSeparation]);
+  }, [
+    playing,
+    queued,
+    workerStatus?.homePc.online,
+    workerStatus?.homePc.idleCount,
+    handleTriggerAiSeparation,
+  ]);
 
   // 4) Zero-Stutter 4-Stem Loader & Crossfade Mid-Song Handoff
   //    Serialized with Effect 1 unload() + depends strictly on primitive keys (NEVER on `playing` object or `stageLyrics.length`!)
@@ -1156,7 +1172,10 @@ export default function HostStagePage() {
           started = res.started;
         } else {
           stageRef.current?.ytFadeOutAndMute(0);
-          const res = await eng.playSmoothHandoff(() => liveYtPos, 70);
+          const res = await eng.playSmoothHandoff(
+            () => stageRef.current?.ytGetCurrentTime() ?? liveYtPos,
+            70
+          );
           started = res.started;
         }
       } else if (liveYtPos > 0.05) {
@@ -1769,10 +1788,19 @@ export default function HostStagePage() {
     if (engineLoaded && stageMode === 'stem_ai') {
       const eng = engineRef.current;
       if (!eng) return;
-      void (isPlaying ? eng.pause() : eng.play()).then(() => {
-        setAudioUnlockNeeded(false);
-        syncEngineSnapshot();
-      });
+      if (isPlaying) {
+        void eng.pause().then(() => {
+          setAudioUnlockNeeded(false);
+          syncEngineSnapshot();
+        });
+      } else {
+        // Synchronously unlock AudioContext inside user tap/click gesture (iOS/iPadOS Safari)
+        void eng.unlockAudio();
+        void eng.play().then((started) => {
+          setAudioUnlockNeeded(!started);
+          syncEngineSnapshot();
+        });
+      }
     } else if (stageYoutubeId) {
       void engineRef.current?.unlockAudio();
       if (isPlaying) {
@@ -2365,41 +2393,60 @@ export default function HostStagePage() {
 
         {/* Right Compact Action Buttons */}
         <div className="order-2 flex flex-wrap items-center gap-1.5 md:order-3">
-          {workerStatus && (
-            <button
-              type="button"
-              onClick={() => void refreshWorkerStatus()}
-              title={
-                workerStatus.homePc.online
+          {workerStatus && (() => {
+            const onlineCount = workerStatus.homePc.onlineCount ?? (workerStatus.homePc.online ? 1 : 0);
+            const idleCount = workerStatus.homePc.idleCount ?? (workerStatus.homePc.online && !(workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2) ? 1 : 0);
+            const allBusy = workerStatus.homePc.online && idleCount === 0;
+            const clusterTooltip =
+              workerStatus.homePc.online && workerStatus.homePc.workers && workerStatus.homePc.workers.length > 0
+                ? workerStatus.homePc.workers
+                    .map(
+                      (n) =>
+                        `[${n.role === 'primary' ? 'เครื่องหลัก' : 'เครื่องช่วย'}] ${n.workerId} (${n.gpu || 'GPU'}) • ${
+                          n.busyLane1 || n.busyLane2 ? n.currentTaskLabel || 'กำลังทำงาน' : 'พร้อมรับงาน'
+                        }`
+                    )
+                    .join('\n')
+                : workerStatus.homePc.online
                   ? `${workerStatus.homePc.gpu || 'GPU Worker'} • ${
                       workerStatus.homePc.currentTaskLabel || 'พร้อมรับงาน'
                     }${workerStatus.homePc.tunnelConnected ? ' (Cloudflare Tunnel ✓)' : ''}`
-                  : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE • เปิดแอป BandBox AI Studio บนคอมเพื่อเริ่มทำงาน (เพลงที่แยกไว้แล้วยังร้องจาก Drive ได้ปกติ)'
-              }
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
-                workerStatus.homePc.online
-                  ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
-                    ? 'border-amber-400/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
-                    : 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
-                  : 'border-rose-400/35 bg-rose-500/12 text-rose-200 hover:bg-rose-500/20'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
+                  : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE • เปิดแอป BandBox AI Studio บนคอมเพื่อเริ่มทำงาน (เพลงที่แยกไว้แล้วยังร้องจาก Drive ได้ปกติ)';
+
+            return (
+              <button
+                type="button"
+                onClick={() => void refreshWorkerStatus()}
+                title={clusterTooltip}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
                   workerStatus.homePc.online
-                    ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
-                      ? 'animate-pulse bg-amber-400'
-                      : 'bg-emerald-400'
-                    : 'bg-rose-400'
+                    ? allBusy
+                      ? 'border-amber-400/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                      : 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20'
+                    : 'border-rose-400/35 bg-rose-500/12 text-rose-200 hover:bg-rose-500/20'
                 }`}
-              />
-              {workerStatus.homePc.online
-                ? workerStatus.homePc.busyLane1 || workerStatus.homePc.busyLane2
-                  ? 'AI: กำลังทำงาน'
-                  : 'AI: ONLINE'
-                : 'AI: OFFLINE'}
-            </button>
-          )}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    workerStatus.homePc.online
+                      ? allBusy
+                        ? 'animate-pulse bg-amber-400'
+                        : 'bg-emerald-400'
+                      : 'bg-rose-400'
+                  }`}
+                />
+                {workerStatus.homePc.online
+                  ? onlineCount > 1
+                    ? allBusy
+                      ? `AI: ${onlineCount} เครื่อง (กำลังทำ)`
+                      : `AI: ${onlineCount} เครื่อง`
+                    : allBusy
+                      ? 'AI: กำลังทำงาน'
+                      : 'AI: ONLINE'
+                  : 'AI: OFFLINE'}
+              </button>
+            );
+          })()}
           <button
             type="button"
             onClick={() => setVoiceOpen(true)}

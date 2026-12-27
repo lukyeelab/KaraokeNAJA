@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/data/supabase-client';
-import { resolveHomePcWorker } from '@/lib/worker-registry';
+import {
+  rankIdleDispatchWorkers,
+  resolveAllHomePcWorkers,
+} from '@/lib/worker-registry';
 
 interface DispatchBody {
   song_id: string;
@@ -21,22 +24,42 @@ export async function POST(req: NextRequest) {
     headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
   }
 
-  // Tier 2: Try Home PC (GTX 1060 6GB via local LAN or auto-discovered Cloudflare Tunnel) FIRST
-  const homePc = await resolveHomePcWorker();
-  if (homePc.online && homePc.url) {
+  // Tier 2: Load-balance across ALL N online Home PCs (1, 2, 3, 4, 5+):
+  // Try idle workers first (strongest GPU first, helpers before primary) with `reject_if_busy: true`.
+  // If all PCs are busy, fall cleanly to the central Supabase queue so whichever finishes first claims it!
+  const cluster = await resolveAllHomePcWorkers();
+  const onlineNodes = cluster.nodes.filter((n) => n.online);
+  const idleCandidates = rankIdleDispatchWorkers(onlineNodes);
+
+  for (const node of idleCandidates) {
+    if (!node.url) continue;
     try {
-      const res = await fetch(`${homePc.url}/process`, {
+      const res = await fetch(`${node.url}/process`, {
         method: 'POST',
         headers,
-        body: JSON.stringify(body),
+        body: JSON.stringify({ ...body, reject_if_busy: true }),
         signal: AbortSignal.timeout(10000),
       });
       if (res.ok) {
         const workerData = await res.json().catch(() => ({}));
-        return NextResponse.json({ ok: true, tier: 'home_pc', lane, worker: workerData });
+        return NextResponse.json({
+          ok: true,
+          tier: 'home_pc',
+          lane,
+          workerId: node.workerId,
+          role: node.role,
+          gpu: node.gpu,
+          onlineCount: onlineNodes.length,
+          worker: workerData,
+          note:
+            onlineNodes.length > 1
+              ? `ส่งเข้าเครื่อง ${node.workerId} (${node.gpu || 'GPU'}) แล้ว • ออนไลน์ช่วยกัน ${onlineNodes.length} เครื่อง`
+              : undefined,
+        });
       }
+      // 409 means this node just became busy — loop continues to try next idle PC!
     } catch {
-      // Fall through to Tier 3 / Supabase queue
+      // Node unreachable — try next idle PC or fall through to Supabase queue
     }
   }
 
@@ -101,10 +124,14 @@ export async function POST(req: NextRequest) {
             ok: true,
             tier: 'supabase_queue',
             lane: 1,
-            workerOffline: !homePc.online,
-            note: homePc.online
-              ? 'ส่งเข้าคิวกลาง Supabase แล้ว — คอมที่บ้าน (GTX 1060) จะดึงไปแยก 4 แทร็กให้อัตโนมัติใน ~4 วินาที (~40 วิเสร็จ)'
-              : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE — บันทึกเพลงลงคิวแล้ว จะแยกเสียงทันทีที่เปิดแอป BandBox AI Studio บนคอมครับ',
+            workerOffline: onlineNodes.length === 0,
+            onlineCount: onlineNodes.length,
+            note:
+              onlineNodes.length > 1
+                ? `ส่งเข้าคิวกลาง Supabase แล้ว — เครื่องที่ว่างก่อนจากทั้งหมด ${onlineNodes.length} เครื่องจะดึงไปแยกอัตโนมัติใน ~4 วินาที`
+                : onlineNodes.length === 1
+                  ? 'ส่งเข้าคิวกลาง Supabase แล้ว — คอมที่บ้านจะดึงไปแยก 4 แทร็กให้อัตโนมัติใน ~4 วินาที (~40 วิเสร็จ)'
+                  : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE — บันทึกเพลงลงคิวแล้ว จะแยกเสียงทันทีที่เปิดแอป BandBox AI Studio บนคอมครับ',
           },
           { status: 202 }
         );

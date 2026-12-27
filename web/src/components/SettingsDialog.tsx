@@ -170,10 +170,10 @@ export const SettingsDialog = memo(function SettingsDialog({
 
             {/* Tier 2 */}
             <div className="rounded-xl border border-white/10 bg-white/5 p-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-white">
                   <HardDrive className="h-4 w-4 text-[#ff7a2f]" />
-                  Tier 2: คอมที่บ้าน (NVIDIA 6GB/12GB + Cloudflare Tunnel)
+                  Tier 2: คอมที่บ้าน (Multi-PC AI Cluster + Cloudflare Tunnel)
                 </span>
                 <span
                   className={`rounded-full px-2 py-0.5 font-mono-tech text-[10px] ${
@@ -183,15 +183,63 @@ export const SettingsDialog = memo(function SettingsDialog({
                   }`}
                 >
                   {workerStatus?.homePc.online
-                    ? `ONLINE (${workerStatus.homePc.gpu || 'GPU'})`
+                    ? (workerStatus.homePc.onlineCount ?? 1) > 1
+                      ? `ONLINE • ${workerStatus.homePc.onlineCount} เครื่อง (${workerStatus.homePc.idleCount ?? 0} ว่าง)`
+                      : `ONLINE (${workerStatus.homePc.gpu || 'GPU'})`
                     : workerStatus?.homePc.configured
                       ? 'OFFLINE (ปิดคอมอยู่)'
                       : 'NOT SET'}
                 </span>
               </div>
               <p className="mt-1 text-[11px] text-slate-400">
-                รันโมเดล Demucs, Whisper, MMS_FA, RVC, UVR5 จาก worker/.cache บนคอมที่บ้านโดยตรง • รองรับทั้ง Lane 1 (ด่วน) และ Lane 2 (แอบแยกเพลงที่ถูกลบเก็บเข้า Google Drive 5TB ตอนว่าง)
+                รันโมเดล Demucs, Whisper, MMS_FA, RVC, UVR5 จาก worker/.cache บนคอมที่บ้านโดยตรง • รองรับเปิดช่วยกันได้หลายเครื่อง (1 เครื่องหลัก + กี่เครื่องช่วยก็ได้) แบ่งงานแยกเสียงขนานอัตโนมัติ
               </p>
+              {workerStatus?.homePc.workers && workerStatus.homePc.workers.length > 0 && (
+                <div className="mt-2.5 space-y-1.5 border-t border-white/8 pt-2">
+                  {workerStatus.homePc.workers.map((node) => {
+                    const isBusy = Boolean(node.busyLane1 || node.busyLane2);
+                    return (
+                      <div
+                        key={node.workerId}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/30 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              isBusy ? 'animate-pulse bg-amber-400' : 'bg-emerald-400'
+                            }`}
+                          />
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 font-bold ${
+                              node.role === 'primary'
+                                ? 'bg-[#ff5a1f]/20 text-[#ff8c52]'
+                                : 'bg-cyan-500/20 text-cyan-200'
+                            }`}
+                          >
+                            {node.role === 'primary' ? 'เครื่องหลัก' : 'เครื่องช่วย'}
+                          </span>
+                          <span className="truncate font-mono-tech font-semibold text-white">
+                            {node.workerId}
+                          </span>
+                          <span className="truncate text-slate-400">
+                            • {node.gpu || 'GPU'}
+                            {typeof node.vramGb === 'number' && node.vramGb > 0
+                              ? ` (${node.vramGb}GB)`
+                              : ''}
+                          </span>
+                        </div>
+                        <span
+                          className={`truncate font-medium ${
+                            isBusy ? 'text-amber-300' : 'text-emerald-300'
+                          }`}
+                        >
+                          {isBusy ? node.currentTaskLabel || 'กำลังทำงาน...' : 'พร้อมรับงาน'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Tier 3 */}

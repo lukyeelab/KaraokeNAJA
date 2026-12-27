@@ -61,7 +61,7 @@ export async function DELETE(req: NextRequest) {
 
     // 3. Best-effort cleanup of local worker cache files when Home PC is online
     let deletedLocal: string[] = [];
-    const worker = await resolveHomePcWorker();
+    const worker = await resolveHomePcWorker('voice');
     if (worker.online && worker.url) {
       try {
         const headers: Record<string, string> = {};

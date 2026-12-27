@@ -20,6 +20,10 @@ import {
   type BalancedTextLine,
 } from '@/lib/lyric-line-wrap';
 import type { PlaybackClockStore } from '@/lib/audio/playback-clock-store';
+import {
+  createYoutubeDriftSyncState,
+  evaluateYoutubeDriftSync,
+} from '@/lib/audio/youtube-sync';
 import { detectDeviceAudioProfile } from '@/lib/ai/tablet-capability';
 import type { LyricsAlignmentMode, QueueItem, QueueMode, SyncedLine } from '@/lib/types';
 import {
@@ -514,7 +518,8 @@ export const StagePlayer = memo(
     const durationSecRef = useRef(durationSec);
     const masterVolumeRef = useRef(masterVolume);
     const prevNonZeroVolRef = useRef(90);
-    const lastDriftSeekAtRef = useRef(0);
+    const driftSyncStateRef = useRef(createYoutubeDriftSyncState());
+    const lastAppliedRateRef = useRef(1);
     const handoffGraceUntilRef = useRef(0);
     const ytFadeTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const isMobileOrTabletRef = useRef(false);
@@ -829,7 +834,10 @@ export const StagePlayer = memo(
       ytSeek: (sec: number) => {
         if (ytPlayerRef.current && ytReadyRef.current) {
           try {
-            lastDriftSeekAtRef.current = Date.now();
+            const now = Date.now();
+            const nextState = createYoutubeDriftSyncState(now);
+            nextState.lastSeekAtMs = now;
+            driftSyncStateRef.current = nextState;
             ytPlayerRef.current.seekTo(Math.max(0, sec), true);
           } catch {
             // ignore
@@ -1014,7 +1022,13 @@ export const StagePlayer = memo(
             disableYouTubeCaptions(ev.target);
             if (stemAudioMasterRef.current) {
               if (isPlayingPropRef.current) {
-                ev.target.seekTo(clockStore.getSnapshot().currentTimeSec, true);
+                const snap = clockStore.getSnapshot();
+                const now = Date.now();
+                driftSyncStateRef.current = createYoutubeDriftSyncState(now);
+                if (snap.clockAdvancing && snap.currentTimeSec > 1.5) {
+                  driftSyncStateRef.current.lastSeekAtMs = now;
+                  ev.target.seekTo(snap.currentTimeSec, true);
+                }
                 ev.target.playVideo();
               } else {
                 ev.target.pauseVideo();
@@ -1057,10 +1071,12 @@ export const StagePlayer = memo(
               onEndedRef.current?.();
             }
             if (ytPlayerRef.current) {
+              const playingNow =
+                ev.data === 1 || (ev.data === 3 && lastReportedPlayingRef.current === true);
               pushExternalYoutubeClock(
                 ytPlayerRef.current.getCurrentTime?.() ?? 0,
                 ytPlayerRef.current.getDuration?.() ?? 0,
-                ev.data === 1
+                playingNow
               );
             }
           },
@@ -1086,10 +1102,12 @@ export const StagePlayer = memo(
     };
   }, [youtubeId, clockStore, pushExternalYoutubeClock]);
 
-  // Reset cached external duration/playState on video switch
+  // Reset cached external duration/playState & drift sync tracker on video switch
   useEffect(() => {
     lastReportedDurRef.current = 0;
     lastReportedPlayingRef.current = null;
+    lastAppliedRateRef.current = 1;
+    driftSyncStateRef.current = createYoutubeDriftSyncState(Date.now());
   }, [youtubeId]);
 
   // Trigger YouTube playback immediately when a new autoPlayRequestId arrives on an already-ready player
@@ -1126,7 +1144,8 @@ export const StagePlayer = memo(
         const cur = player.getCurrentTime?.() ?? 0;
         const dur = player.getDuration?.() ?? 0;
         const st = player.getPlayerState?.();
-        pushExternalYoutubeClock(cur, dur, st === 1);
+        const playingNow = st === 1 || (st === 3 && lastReportedPlayingRef.current === true);
+        pushExternalYoutubeClock(cur, dur, playingNow);
       } catch {
         // ignore transient iframe readiness errors
       }
@@ -1145,53 +1164,77 @@ export const StagePlayer = memo(
       if (isMobileOrTabletRef.current || !inHandoffGrace) {
         player.mute();
       }
-      try {
-        player.setPlaybackRate(tempoRate);
-      } catch {
-        // ignore unsupported rate
+      if (lastAppliedRateRef.current !== tempoRate) {
+        lastAppliedRateRef.current = tempoRate;
+        try {
+          player.setPlaybackRate(tempoRate);
+        } catch {
+          // ignore unsupported rate
+        }
       }
       if (isPlaying) {
+        clockStore.syncFromEngine();
         player.mute();
-        player.playVideo();
+        const now = Date.now();
+        driftSyncStateRef.current = createYoutubeDriftSyncState(now);
+        const snap = clockStore.getSnapshot();
+        const st = player.getPlayerState?.();
         const ytTime = player.getCurrentTime?.() ?? 0;
-        const target = clockStore.getSnapshot().currentTimeSec;
-        const driftLimit = inHandoffGrace ? 1.1 : 0.55;
-        if (Math.abs(ytTime - target) > driftLimit) {
-          lastDriftSeekAtRef.current = Date.now();
-          player.seekTo(target, true);
+        player.playVideo();
+        // Only perform an immediate catch-up seek if Web Audio clock is genuinely advancing
+        // and drift is substantial (>2.0s) — never snap backwards to 0 while YouTube starts!
+        if (
+          snap.clockAdvancing &&
+          Math.abs(ytTime - snap.currentTimeSec) > 2.0 &&
+          (st === 1 || snap.currentTimeSec > 2.0)
+        ) {
+          driftSyncStateRef.current.lastSeekAtMs = now;
+          player.seekTo(snap.currentTimeSec, true);
         }
       } else {
         player.pauseVideo();
       }
     } else {
       player.unMute();
-      try {
-        player.setPlaybackRate(tempoRate);
-      } catch {
-        // ignore
+      if (lastAppliedRateRef.current !== tempoRate) {
+        lastAppliedRateRef.current = tempoRate;
+        try {
+          player.setPlaybackRate(tempoRate);
+        } catch {
+          // ignore
+        }
       }
     }
   }, [youtubeId, hasAudioLoaded, mode, isPlaying, tempoRate, clockStore]);
 
-  // Gentle 1Hz video drift correction while 4-stem Web Audio is master clock
+  // Safe, loop-proof 1Hz video drift correction while 4-stem Web Audio is master clock
   useEffect(() => {
     if (!youtubeId || !hasAudioLoaded || mode !== 'stem_ai' || !isPlaying) return;
 
     const timer = setInterval(() => {
       const player = ytPlayerRef.current;
       if (!player || !ytReadyRef.current) return;
-      if (Date.now() - lastDriftSeekAtRef.current < 1800) return;
       try {
         player.mute();
-        const st = player.getPlayerState?.();
-        if (st !== 1 && st !== 3) {
-          player.playVideo();
-        }
+        const nowMs = Date.now();
+        const st = player.getPlayerState?.() ?? -1;
         const ytTime = player.getCurrentTime?.() ?? 0;
-        const target = clockStore.getSnapshot().currentTimeSec;
-        if (Math.abs(ytTime - target) > 0.55) {
-          lastDriftSeekAtRef.current = Date.now();
-          player.seekTo(target, true);
+        const snap = clockStore.getSnapshot();
+        const decision = evaluateYoutubeDriftSync({
+          nowMs,
+          ytTime,
+          ytPlayerState: st,
+          targetSec: snap.currentTimeSec,
+          durationSec: snap.durationSec || durationSecRef.current,
+          clockAdvancing: snap.clockAdvancing,
+          isMobileOrTablet: isMobileOrTabletRef.current,
+          inHandoffGrace: nowMs < handoffGraceUntilRef.current,
+          state: driftSyncStateRef.current,
+        });
+        if (decision.action === 'play') {
+          player.playVideo();
+        } else if (decision.action === 'seek') {
+          player.seekTo(decision.seekToSec, true);
         }
       } catch {
         // ignore transient iframe errors

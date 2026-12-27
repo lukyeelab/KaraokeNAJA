@@ -27,6 +27,16 @@ import {
 } from '../data/room-store';
 import { getVoiceCoverKey, getVoiceCoverLabel } from '../types';
 import { createPlaybackClockStore } from '../audio/playback-clock-store';
+import {
+  createYoutubeDriftSyncState,
+  evaluateYoutubeDriftSync,
+} from '../audio/youtube-sync';
+import type { StemMixerEngine } from '../audio/stem-mixer-engine';
+import {
+  rankIdleDispatchWorkers,
+  selectBestWorkerNode,
+  type ResolvedWorkerNode,
+} from '../worker-registry';
 
 describe('karaoke-detect', () => {
   it('extracts YouTube video IDs from watch, short, embed, and music URLs', () => {
@@ -603,5 +613,194 @@ describe('auto-play first song when room is idle', () => {
     q = await getRoomQueue('AUTO01', 'host');
     expect(q.queued).toHaveLength(0);
     expect(getDevJobsForTests().some((j) => j.songId === readyQueued.song.id)).toBe(false);
+  });
+});
+
+describe('multi-PC N-worker cluster routing (1 primary + unlimited helpers)', () => {
+  const makeNode = (overrides: Partial<ResolvedWorkerNode>): ResolvedWorkerNode => ({
+    workerId: 'pc-1',
+    role: 'helper',
+    online: true,
+    explicitlyOffline: false,
+    tunnelConnected: true,
+    url: 'https://pc-1.trycloudflare.com',
+    publicUrl: 'https://pc-1.trycloudflare.com',
+    gpu: 'GTX 1060 6GB',
+    vramGb: 6,
+    vramProfile: '6gb',
+    busyLane1: false,
+    busyLane2: false,
+    trainingVoiceId: null,
+    convertingSongId: null,
+    currentTaskLabel: null,
+    lastSeenAt: '2026-12-27T12:00:00Z',
+    heartbeatMs: 1_700_000_000_000,
+    ...overrides,
+  });
+
+  it('pins voice operations to primary while load-balancing stem dispatch across 5 PCs by VRAM & idle status', () => {
+    const cluster: ResolvedWorkerNode[] = [
+      makeNode({ workerId: 'pc-main', role: 'primary', gpu: 'RTX 3060 12GB', vramGb: 12, busyLane1: false }),
+      makeNode({ workerId: 'pc-2', role: 'helper', gpu: 'GTX 1060 6GB', vramGb: 6, busyLane1: false }),
+      makeNode({ workerId: 'pc-3', role: 'helper', gpu: 'RTX 4070 12GB', vramGb: 12, busyLane1: false }),
+      makeNode({ workerId: 'pc-4', role: 'helper', gpu: 'RTX 4090 24GB', vramGb: 24, busyLane1: true }),
+      makeNode({ workerId: 'pc-5', role: 'helper', gpu: 'RTX 3080 10GB', vramGb: 10, online: false, url: null }),
+    ];
+
+    // Voice cloning/listing MUST stay pinned to primary
+    expect(selectBestWorkerNode(cluster, 'voice')?.workerId).toBe('pc-main');
+
+    // Stem dispatch picks idle strongest GPU, breaking 12GB tie in favor of helper (pc-3) to keep primary free for RVC
+    const ranked = rankIdleDispatchWorkers(cluster);
+    expect(ranked.map((n) => n.workerId)).toEqual(['pc-3', 'pc-main', 'pc-2']);
+    expect(selectBestWorkerNode(cluster, 'dispatch')?.workerId).toBe('pc-3');
+
+    // When ALL online PCs are busy, dispatch returns null so Supabase central queue balances them
+    const allBusy = cluster.map((n) => ({ ...n, busyLane1: true }));
+    expect(selectBestWorkerNode(allBusy, 'dispatch')).toBeNull();
+    // Voice operations still locate the online primary even while busy
+    expect(selectBestWorkerNode(allBusy, 'voice')?.workerId).toBe('pc-main');
+  });
+});
+
+describe('MV playback sync & 2-3s intro loop prevention (Tablet & PC)', () => {
+  it('prevents late YouTube setExternalClock ticks from hijacking or freezing PlaybackClockStore during stem handoff', () => {
+    let mockTime = 0.5;
+    let mockAdvancing = true;
+    const mockEngine = {
+      isPlayingNow: () => true,
+      isClockAdvancing: () => mockAdvancing,
+      getCurrentTime: () => mockTime,
+      getDurationSec: () => 240,
+      getMeterLevels: () => ({ vocals: 10, ai_vocals: 0, guitar: 10, drums: 10, others: 10 }),
+    } as unknown as StemMixerEngine;
+
+    const store = createPlaybackClockStore();
+    store.bindEngine(mockEngine);
+    expect(store.getSnapshot().currentTimeSec).toBe(0.5);
+    expect(store.getSnapshot().clockAdvancing).toBe(true);
+
+    // Simulate a late 120ms YouTube poller / onStateChange callback arriving right after syncFromEngine()
+    store.setExternalClock(0.1, 240, true);
+
+    // Engine clock advances -> getSnapshot() MUST keep advancing (NEVER frozen at 0.1s!)
+    mockTime = 2.5;
+    expect(store.getSnapshot().currentTimeSec).toBe(2.5);
+    expect(store.getSnapshot().clockAdvancing).toBe(true);
+
+    mockTime = 4.5;
+    expect(store.getSnapshot().currentTimeSec).toBe(4.5);
+
+    // If AudioContext gets suspended/interrupted on tablet, clockAdvancing reports false
+    mockAdvancing = false;
+    expect(store.getSnapshot().clockAdvancing).toBe(false);
+
+    store.dispose();
+  });
+
+  it('never seeks YouTube back to 0:00 when AudioContext is suspended, YouTube is buffering, or keyframes snap back', () => {
+    const t0 = 10_000;
+    const state = createYoutubeDriftSyncState(t0);
+
+    // 1. Suspended/interrupted AudioContext (clockAdvancing=false, target frozen at 0) while YT plays to 2.5s -> MUST NOT seek!
+    expect(
+      evaluateYoutubeDriftSync({
+        nowMs: t0 + 5000,
+        ytTime: 2.5,
+        ytPlayerState: 1,
+        targetSec: 0,
+        durationSec: 240,
+        clockAdvancing: false,
+        isMobileOrTablet: true,
+        inHandoffGrace: false,
+        state,
+      })
+    ).toEqual({ action: 'noop' });
+
+    // 2. Stalled target clock (clockAdvancing=true, but targetSec hasn't moved for >1.5s) -> MUST NOT seek!
+    const stalledState = createYoutubeDriftSyncState(t0);
+    evaluateYoutubeDriftSync({
+      nowMs: t0 + 1000,
+      ytTime: 1.0,
+      ytPlayerState: 1,
+      targetSec: 0.2,
+      durationSec: 240,
+      clockAdvancing: true,
+      isMobileOrTablet: false,
+      inHandoffGrace: false,
+      state: stalledState,
+    });
+    expect(
+      evaluateYoutubeDriftSync({
+        nowMs: t0 + 3000,
+        ytTime: 2.8,
+        ytPlayerState: 1,
+        targetSec: 0.2, // stuck!
+        durationSec: 240,
+        clockAdvancing: true,
+        isMobileOrTablet: false,
+        inHandoffGrace: false,
+        state: stalledState,
+      })
+    ).toEqual({ action: 'noop' });
+
+    // 3. YouTube buffering (state=3) or unstarted (-1) -> MUST NOT seek!
+    const activeState = createYoutubeDriftSyncState(t0);
+    expect(
+      evaluateYoutubeDriftSync({
+        nowMs: t0 + 6000,
+        ytTime: 0.0,
+        ytPlayerState: 3,
+        targetSec: 6.0,
+        durationSec: 240,
+        clockAdvancing: true,
+        isMobileOrTablet: true,
+        inHandoffGrace: false,
+        state: activeState,
+      })
+    ).toEqual({ action: 'noop' });
+
+    // 4. Small HLS drift (1.1s on tablet, 0.9s on desktop) -> NO seek (avoids keyframe jitter!)
+    expect(
+      evaluateYoutubeDriftSync({
+        nowMs: t0 + 7000,
+        ytTime: 5.9,
+        ytPlayerState: 1,
+        targetSec: 7.0,
+        durationSec: 240,
+        clockAdvancing: true,
+        isMobileOrTablet: true,
+        inHandoffGrace: false,
+        state: activeState,
+      })
+    ).toEqual({ action: 'noop' });
+
+    // 5. Real large drift (ytTime=10, targetSec=15, clock advancing, past startup) -> seeks forward with +0.25s lead
+    const seekDecision = evaluateYoutubeDriftSync({
+      nowMs: t0 + 15000,
+      ytTime: 10.0,
+      ytPlayerState: 1,
+      targetSec: 15.0,
+      durationSec: 240,
+      clockAdvancing: true,
+      isMobileOrTablet: true,
+      inHandoffGrace: false,
+      state: activeState,
+    });
+    expect(seekDecision).toEqual({ action: 'seek', seekToSec: 15.25 });
+
+    // 6. Keyframe snap-back loop breaker: if YouTube still reports ~10.3s after cooldown, back off instead of looping!
+    const loopBreakerDecision = evaluateYoutubeDriftSync({
+      nowMs: t0 + 21000, // >5s tablet cooldown
+      ytTime: 10.3,
+      ytPlayerState: 1,
+      targetSec: 15.8,
+      durationSec: 240,
+      clockAdvancing: true,
+      isMobileOrTablet: true,
+      inHandoffGrace: false,
+      state: activeState,
+    });
+    expect(loopBreakerDecision).toEqual({ action: 'noop' });
   });
 });
