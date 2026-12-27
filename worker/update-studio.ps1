@@ -206,9 +206,8 @@ if (Test-Path $VenvPython) {
         }
     } catch {}
     if ($gpuName) {
-        $cudaCheck = & $VenvPython -c "import torch; print(f'{int(torch.cuda.is_available())}|{torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"\"}')" 2>$null
-        $cudaLine = if ($cudaCheck) { ($cudaCheck | Select-Object -First 1).ToString().Trim() } else { '0|' }
-        if (-not $cudaLine.StartsWith('1|')) {
+        & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
+        if ($LASTEXITCODE -ne 0) {
             Write-Host "  [FIX] NVIDIA GPU ($gpuName) detected but PyTorch is CPU-only -> restoring CUDA PyTorch (--no-cache-dir)..." -ForegroundColor Cyan
             if ($gpuName -match 'RTX\s*50') {
                 & $VenvPython -m pip install --no-cache-dir --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128

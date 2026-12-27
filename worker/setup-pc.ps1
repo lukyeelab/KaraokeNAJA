@@ -175,15 +175,12 @@ try {
     }
 } catch {}
 
-$torchStatus = & $VenvPython -c "import importlib.util; has_t = importlib.util.find_spec('torch') is not None and importlib.util.find_spec('torchaudio') is not None; cuda_ok = False; exec('import torch\ncuda_ok = bool(torch.cuda.is_available())') if has_t else None; print(f'{int(has_t)}|{int(cuda_ok)}')" 2>$null
-$hasTorch = $false
+& $VenvPython -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('torch') and importlib.util.find_spec('torchaudio') else 1)" 2>$null
+$hasTorch = ($LASTEXITCODE -eq 0)
 $hasCudaTorch = $false
-if ($LASTEXITCODE -eq 0 -and $torchStatus) {
-    $tp = ($torchStatus | Select-Object -First 1).ToString().Trim().Split('|')
-    if ($tp.Length -eq 2) {
-        $hasTorch = ($tp[0] -eq '1')
-        $hasCudaTorch = ($tp[1] -eq '1')
-    }
+if ($hasTorch) {
+    & $VenvPython -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" 2>$null
+    $hasCudaTorch = ($LASTEXITCODE -eq 0)
 }
 
 $needTorchInstall = (-not $hasTorch) -or ($gpuName -and (-not $hasCudaTorch))
