@@ -96,9 +96,29 @@ $rvcPackages = @(
     'audio-separator',
     'av'
 )
-& $VenvPython -m pip install --no-cache-dir --upgrade @rvcPackages
+& $VenvPython -m pip install --no-cache-dir @rvcPackages
 if ($LASTEXITCODE -ne 0) {
     Write-Host '  [WARN] Some optional packages returned warnings; verifying core RVC imports...' -ForegroundColor DarkYellow
+}
+
+# Protect CUDA PyTorch: some RVC packages (torchcrepe/audio-separator) can pull CPU-only torch from PyPI!
+$gpuName = ''
+try {
+    $smi = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
+    if ($LASTEXITCODE -eq 0 -and $smi) {
+        $gpuName = ($smi | Select-Object -First 1).ToString().Trim()
+    }
+} catch {}
+if ($gpuName) {
+    $cudaOk = & $VenvPython -c "import torch; print(int(torch.cuda.is_available()))" 2>$null
+    if ($LASTEXITCODE -ne 0 -or (($cudaOk | Select-Object -First 1).ToString().Trim() -ne '1')) {
+        Write-Host "  [FIX] Restoring CUDA PyTorch for $gpuName (--no-cache-dir)..." -ForegroundColor Cyan
+        if ($gpuName -match 'RTX\s*50') {
+            & $VenvPython -m pip install --no-cache-dir --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+        } else {
+            & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+        }
+    }
 }
 
 & $VenvPython -c "import faiss, librosa, transformers, scipy; print('CORE_RVC_IMPORTS_OK')"

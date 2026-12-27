@@ -885,6 +885,59 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
                 self.assertTrue(info2["checked"])
                 self.assertFalse(info2["hasUpdate"])
 
+    def test_try_claim_specific_job_prevents_two_workers_duplicating_same_song(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        import main as worker_main
+
+        fake_db = {
+            "song-123": {"song_id": "song-123", "status": "pending", "worker_id": None}
+        }
+
+        class _FakeResp:
+            def __init__(self, data, status_code=200):
+                self._data = data
+                self.status_code = status_code
+
+            def json(self):
+                return self._data
+
+        def _fake_patch(url, headers=None, json=None, timeout=12):
+            row = fake_db.get("song-123")
+            if row and row["status"] in ("pending", "failed"):
+                row["status"] = json["status"]
+                row["worker_id"] = json["worker_id"]
+                return _FakeResp([dict(row)], 200)
+            return _FakeResp([], 200)
+
+        def _fake_get(url, headers=None, timeout=10):
+            row = fake_db.get("song-123")
+            return _FakeResp([dict(row)] if row else [], 200)
+
+        cfg_pc1 = replace(
+            worker_main.config,
+            worker_id="pc-rtx3060",
+            supabase_url="https://example.supabase.co",
+            supabase_service_key="sb_secret_test",
+        )
+        cfg_pc2 = replace(cfg_pc1, worker_id="pc-gtx1060")
+
+        with mock.patch.object(worker_main.requests, "patch", side_effect=_fake_patch), mock.patch.object(
+            worker_main.requests, "get", side_effect=_fake_get
+        ):
+            # Worker 1 (RTX 3060) wins atomic exclusive claim on `pending`
+            with mock.patch.object(worker_main, "config", cfg_pc1):
+                ok1, owner1 = worker_main._try_claim_specific_job("song-123", 1, "flac", False)
+                self.assertTrue(ok1)
+                self.assertIsNone(owner1)
+
+            # Worker 2 (GTX 1060) tries to claim the exact same song -> MUST be rejected with owner="pc-rtx3060"!
+            with mock.patch.object(worker_main, "config", cfg_pc2):
+                ok2, owner2 = worker_main._try_claim_specific_job("song-123", 1, "flac", False)
+                self.assertFalse(ok2)
+                self.assertEqual(owner2, "pc-rtx3060")
+
 
 if __name__ == "__main__":
     unittest.main()

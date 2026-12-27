@@ -24,6 +24,31 @@ export async function POST(req: NextRequest) {
     headers.Authorization = `Bearer ${process.env.WORKER_AUTH_TOKEN}`;
   }
 
+  // Prevent duplicate dispatches when another PC has ALREADY claimed this song in background_jobs
+  const sbPre = getSupabaseServerClient();
+  if (sbPre && body.song_id && !body.replace_existing) {
+    try {
+      const { data: existingJob } = await sbPre
+        .from('background_jobs')
+        .select('status, worker_id')
+        .eq('song_id', body.song_id)
+        .maybeSingle();
+      if (existingJob?.status === 'claimed') {
+        return NextResponse.json({
+          ok: true,
+          tier: 'already_claimed',
+          lane,
+          workerId: existingJob.worker_id ?? undefined,
+          note: existingJob.worker_id
+            ? `เครื่อง ${existingJob.worker_id} กำลังแยกเสียงเพลงนี้อยู่แล้ว`
+            : 'กำลังแยกเสียงเพลงนี้อยู่บนเครื่อง AI แล้ว',
+        });
+      }
+    } catch {
+      // Non-fatal pre-check; worker `/process` also performs atomic claim
+    }
+  }
+
   // Tier 2: Load-balance across ALL N online Home PCs (1, 2, 3, 4, 5+):
   // Try idle workers first (strongest GPU first, helpers before primary) with `reject_if_busy: true`.
   // If all PCs are busy, fall cleanly to the central Supabase queue so whichever finishes first claims it!
@@ -41,7 +66,20 @@ export async function POST(req: NextRequest) {
         signal: AbortSignal.timeout(10000),
       });
       if (res.ok) {
-        const workerData = await res.json().catch(() => ({}));
+        const workerData = (await res.json().catch(() => ({}))) as {
+          alreadyClaimedBy?: string;
+        };
+        if (workerData?.alreadyClaimedBy) {
+          return NextResponse.json({
+            ok: true,
+            tier: 'already_claimed',
+            lane,
+            workerId: workerData.alreadyClaimedBy,
+            onlineCount: onlineNodes.length,
+            worker: workerData,
+            note: `เครื่อง ${workerData.alreadyClaimedBy} กำลังแยกเสียงเพลงนี้อยู่แล้ว`,
+          });
+        }
         return NextResponse.json({
           ok: true,
           tier: 'home_pc',

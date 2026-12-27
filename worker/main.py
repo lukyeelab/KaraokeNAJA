@@ -214,6 +214,102 @@ def _update_supabase_job(song_id: str, status: str, last_error: str | None = Non
     requests.patch(url, headers=_supabase_headers(), json=payload, timeout=15)
 
 
+def _try_claim_specific_job(
+    song_id: str,
+    lane: int = 1,
+    audio_format: str = "flac",
+    replace_existing: bool = False,
+) -> tuple[bool, Optional[str]]:
+    """Atomically claims `background_jobs` for `song_id` before direct HTTP `/process` runs.
+
+    Prevents 2+ PCs in a multi-PC cluster from duplicating the exact same song when one PC
+    receives HTTP `/process` and another PC's 4-second `claim_next_job` poller runs concurrently!
+    """
+    if not config.supabase_url or not config.supabase_service_key:
+        return True, None
+
+    rep_headers = {**_supabase_headers(), "Prefer": "return=representation"}
+    allowed = "pending,failed,done" if replace_existing else "pending,failed"
+    patch_url = (
+        f"{config.supabase_url}/rest/v1/background_jobs"
+        f"?song_id=eq.{song_id}&status=in.({allowed})"
+    )
+    patch_body = {
+        "status": "claimed",
+        "worker_id": config.worker_id,
+        "lane": lane,
+        "audio_format": audio_format,
+        "replace_existing": bool(replace_existing),
+        "last_error": None,
+    }
+    try:
+        res = requests.patch(patch_url, headers=rep_headers, json=patch_body, timeout=12)
+        if res.status_code == 200:
+            rows = res.json()
+            if isinstance(rows, list) and len(rows) > 0:
+                return True, None
+
+        # Row was not in allowed statuses (either already claimed, already done, or doesn't exist yet)
+        check_url = (
+            f"{config.supabase_url}/rest/v1/background_jobs"
+            f"?song_id=eq.{song_id}&select=status,worker_id"
+        )
+        chk = requests.get(check_url, headers=_supabase_headers(), timeout=10)
+        if chk.status_code == 200:
+            existing_rows = chk.json()
+            if isinstance(existing_rows, list) and existing_rows:
+                row = existing_rows[0]
+                st = str(row.get("status") or "")
+                owner = str(row.get("worker_id") or "")
+                if st == "claimed":
+                    if owner == config.worker_id:
+                        return True, None
+                    return False, owner or "other-pc"
+                if st == "done" and not replace_existing:
+                    return False, "done"
+
+            # No row existed in background_jobs at all -> insert an exclusive claimed lock row
+            ins_headers = {
+                **_supabase_headers(),
+                "Prefer": "resolution=ignore-duplicates,return=representation",
+            }
+            ins_res = requests.post(
+                f"{config.supabase_url}/rest/v1/background_jobs",
+                headers=ins_headers,
+                json={
+                    "song_id": song_id,
+                    "lane": lane,
+                    "priority": 10 if lane == 1 else 100,
+                    "audio_format": audio_format,
+                    "replace_existing": bool(replace_existing),
+                    "status": "claimed",
+                    "worker_id": config.worker_id,
+                    "last_error": None,
+                },
+                timeout=12,
+            )
+            if ins_res.status_code in (200, 201):
+                ins_rows = ins_res.json()
+                if isinstance(ins_rows, list) and len(ins_rows) > 0:
+                    return True, None
+            # Lost concurrent insert race -> re-read owner
+            chk2 = requests.get(check_url, headers=_supabase_headers(), timeout=10)
+            if chk2.status_code == 200:
+                rows2 = chk2.json()
+                if isinstance(rows2, list) and rows2:
+                    owner2 = str(rows2[0].get("worker_id") or "")
+                    if owner2 == config.worker_id:
+                        return True, None
+                    return False, owner2 or "other-pc"
+    except Exception as exc:
+        print(
+            f"[WARN] Exclusive claim check failed for {song_id} (proceeding safely): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return True, None
+
+
 def _claim_supabase_job() -> Optional[dict]:
     if not config.supabase_url or not config.supabase_service_key:
         return None
@@ -1589,6 +1685,19 @@ async def process_song(req: ProcessRequest) -> dict:
         or bool(voice_jobs_state["converting_song_id"])
     ):
         raise HTTPException(status_code=409, detail="Worker is currently busy")
+
+    fmt: AudioFormat = req.audio_format or config.default_audio_format
+    claimed, owner = await asyncio.to_thread(
+        _try_claim_specific_job, req.song_id, req.lane, fmt, req.replace_existing
+    )
+    if not claimed:
+        return {
+            "ok": True,
+            "accepted": False,
+            "alreadyQueued": True,
+            "alreadyClaimedBy": owner,
+            "song_id": req.song_id,
+        }
 
     queued_song_ids.add(req.song_id)
     await asyncio.to_thread(

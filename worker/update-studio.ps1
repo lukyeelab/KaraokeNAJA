@@ -186,8 +186,8 @@ if ($remoteShortSha) {
     )
 }
 
-# [4/5] Check if new requirements were introduced & purge Drive C: pip cache
-Write-Host '[4/5] Checking Python dependencies & cleaning Drive C: pip cache...' -ForegroundColor Yellow
+# [4/5] Check if new requirements were introduced, verify CUDA PyTorch, & purge Drive C: pip cache
+Write-Host '[4/5] Checking Python dependencies, GPU CUDA PyTorch, & cleaning Drive C: pip cache...' -ForegroundColor Yellow
 if (Test-Path $VenvPython) {
     & $VenvPython -c "import importlib.util, sys; mods=('fastapi','uvicorn','requests','dotenv','torch','torchaudio','demucs','soundfile','scipy','faster_whisper','yt_dlp','uroman'); sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in mods) else 1)" 2>$null
     if ($LASTEXITCODE -ne 0) {
@@ -195,6 +195,31 @@ if (Test-Path $VenvPython) {
         & $VenvPython -m pip install --no-cache-dir -r (Join-Path $WorkerDir 'requirements.txt') --quiet
     } else {
         Write-Host '  All Python dependencies are up to date.' -ForegroundColor Green
+    }
+
+    # Auto-heal CPU-only PyTorch on NVIDIA GPUs (e.g., if an RVC package overwrote CUDA torch from PyPI)
+    $gpuName = ''
+    try {
+        $smi = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
+        if ($LASTEXITCODE -eq 0 -and $smi) {
+            $gpuName = ($smi | Select-Object -First 1).ToString().Trim()
+        }
+    } catch {}
+    if ($gpuName) {
+        $cudaCheck = & $VenvPython -c "import torch; print(f'{int(torch.cuda.is_available())}|{torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"\"}')" 2>$null
+        $cudaLine = if ($cudaCheck) { ($cudaCheck | Select-Object -First 1).ToString().Trim() } else { '0|' }
+        if (-not $cudaLine.StartsWith('1|')) {
+            Write-Host "  [FIX] NVIDIA GPU ($gpuName) detected but PyTorch is CPU-only -> restoring CUDA PyTorch (--no-cache-dir)..." -ForegroundColor Cyan
+            if ($gpuName -match 'RTX\s*50') {
+                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+            } else {
+                & $VenvPython -m pip install --no-cache-dir --force-reinstall torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+            }
+            $recheck = & $VenvPython -c "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')" 2>$null
+            Write-Host "  PyTorch active device after restore: $recheck" -ForegroundColor Green
+        } else {
+            Write-Host "  CUDA PyTorch verified on $gpuName." -ForegroundColor Green
+        }
     }
 }
 
