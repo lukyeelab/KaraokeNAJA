@@ -189,22 +189,95 @@ def update_voice_meta(config: WorkerConfig, voice_id: str, **patch: Any) -> dict
         return write_voice_meta(config, voice_id, cur)
 
 
+def _is_applio_2026_layout(applio_dir: Path) -> bool:
+    return (applio_dir / "backend" / "infer" / "infer.py").exists()
+
+
+def _find_rmvpe_path(applio_dir: Path) -> Path | None:
+    for p in (
+        applio_dir / "models" / "predictors" / "rmvpe.pt",
+        applio_dir / "rvc" / "models" / "predictors" / "rmvpe.pt",
+        applio_dir / "assets" / "rmvpe" / "rmvpe.pt",
+    ):
+        if p.exists() and p.stat().st_size > 0:
+            return p
+    return None
+
+
+def _find_contentvec_dir(applio_dir: Path) -> Path | None:
+    for d in (
+        applio_dir / "models" / "embedders" / "contentvec",
+        applio_dir / "rvc" / "models" / "embedders" / "contentvec",
+    ):
+        if d.exists() and ((d / "model.safetensors").exists() or (d / "pytorch_model.bin").exists()):
+            return d
+    return None
+
+
+def _ensure_applio_prerequisites(config: WorkerConfig) -> None:
+    """Self-heals missing Applio base models (`rmvpe.pt` / `contentvec`) on both Applio 2026 and legacy layouts."""
+    core_py = config.applio_dir / "core.py"
+    if not core_py.exists():
+        return
+    if _find_rmvpe_path(config.applio_dir) is not None and _find_contentvec_dir(config.applio_dir) is not None:
+        return
+
+    if _is_applio_2026_layout(config.applio_dir):
+        cmd = [
+            sys.executable,
+            str(core_py),
+            "prerequisites",
+            "--pretraineds-hifigan",
+            "--models",
+            "--no-exe",
+        ]
+    else:
+        cmd = [
+            sys.executable,
+            str(core_py),
+            "prerequisites",
+            "--models",
+            "True",
+            "--exe",
+            "False",
+        ]
+
+    print(f"[RVC] Downloading missing Applio base models (rmvpe/contentvec): {' '.join(cmd)}", flush=True)
+    res = subprocess.run(
+        cmd,
+        cwd=str(config.applio_dir),
+        env=_applio_env(config),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=600,
+    )
+    if res.returncode != 0:
+        print(
+            f"[WARN] Applio prerequisites returned rc={res.returncode}: {(res.stderr or res.stdout or '')[-300:]}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def is_rvc_available(config: WorkerConfig) -> dict[str, Any]:
     core_py = config.applio_dir / "core.py"
+    is_new_layout = _is_applio_2026_layout(config.applio_dir)
+    required_mods = (
+        ("faiss", "librosa", "transformers", "scipy", "soxr", "click")
+        if is_new_layout
+        else ("faiss", "librosa", "transformers", "scipy")
+    )
     missing: list[str] = []
-    for mod in ("faiss", "librosa", "transformers", "scipy"):
+    for mod in required_mods:
         try:
             __import__(mod)
         except Exception:
             missing.append(mod)
 
-    rmvpe_ready = any(
-        p.exists()
-        for p in (
-            config.applio_dir / "rvc" / "models" / "predictors" / "rmvpe.pt",
-            config.applio_dir / "assets" / "rmvpe" / "rmvpe.pt",
-        )
-    )
+    rmvpe_ready = _find_rmvpe_path(config.applio_dir) is not None
     try:
         import audio_separator  # noqa: F401
 
@@ -215,6 +288,7 @@ def is_rvc_available(config: WorkerConfig) -> dict[str, Any]:
     return {
         "ready": core_py.exists() and len(missing) == 0,
         "applioInstalled": core_py.exists(),
+        "applioLayout": "backend_2026" if is_new_layout else "rvc_legacy",
         "rmvpeReady": rmvpe_ready,
         "uvrCleanupReady": uvr_cleanup_ready,
         "missingPackages": missing,
@@ -441,30 +515,33 @@ def prepare_training_dataset(
 def _ensure_contentvec_safetensors(config: WorkerConfig) -> None:
     """Converts Applio's local contentvec pytorch_model.bin -> model.safetensors once so
     transformers 4.57+ loads ContentVec safely on PyTorch 2.5.1+cu124 without CVE-2025-32434 errors."""
-    cdir = config.applio_dir / "rvc" / "models" / "embedders" / "contentvec"
-    bin_path = cdir / "pytorch_model.bin"
-    st_path = cdir / "model.safetensors"
-    if not bin_path.exists() or st_path.exists():
-        return
-    import torch
-    from safetensors.torch import save_file
+    for cdir in (
+        config.applio_dir / "models" / "embedders" / "contentvec",
+        config.applio_dir / "rvc" / "models" / "embedders" / "contentvec",
+    ):
+        bin_path = cdir / "pytorch_model.bin"
+        st_path = cdir / "model.safetensors"
+        if not bin_path.exists() or st_path.exists():
+            continue
+        import torch
+        from safetensors.torch import save_file
 
-    try:
-        sd = torch.load(bin_path, map_location="cpu", weights_only=True)
-    except Exception:
-        sd = torch.load(bin_path, map_location="cpu", weights_only=False)
-    if not isinstance(sd, dict):
-        return
-    tensors = {
-        str(k): v.detach().cpu().contiguous().clone()
-        for k, v in sd.items()
-        if isinstance(v, torch.Tensor)
-    }
-    if not tensors:
-        return
-    tmp_path = cdir / "model.safetensors.tmp"
-    save_file(tensors, str(tmp_path))
-    tmp_path.replace(st_path)
+        try:
+            sd = torch.load(bin_path, map_location="cpu", weights_only=True)
+        except Exception:
+            sd = torch.load(bin_path, map_location="cpu", weights_only=False)
+        if not isinstance(sd, dict):
+            continue
+        tensors = {
+            str(k): v.detach().cpu().contiguous().clone()
+            for k, v in sd.items()
+            if isinstance(v, torch.Tensor)
+        }
+        if not tensors:
+            continue
+        tmp_path = cdir / "model.safetensors.tmp"
+        save_file(tensors, str(tmp_path))
+        tmp_path.replace(st_path)
 
 
 def _gpu_arg() -> str:
@@ -560,6 +637,7 @@ def train_voice_model_sync(
     if not core_py.exists():
         raise RuntimeError("ยังไม่ได้ติดตั้ง Applio RVC engine ที่ worker/applio")
 
+    _ensure_applio_prerequisites(config)
     _ensure_contentvec_safetensors(config)
     bs = batch_size or (8 if config.vram_profile == "12gb" else 4)
     gpu_arg = _gpu_arg()
@@ -920,6 +998,7 @@ def convert_song_vocals_sync(
 
     fast_infer_py = Path(__file__).resolve().parent / "rvc_infer_fast.py"
     vocal_splitter_py = Path(__file__).resolve().parent / "vocal_splitter.py"
+    _ensure_applio_prerequisites(config)
     _ensure_contentvec_safetensors(config)
     orig_dur = probe_duration_sec(vocals_input_path)
     work_dir = config.temp_dir / f"rvc_{vid}_{uuid.uuid4().hex[:8]}"
@@ -1071,7 +1150,7 @@ def convert_song_vocals_sync(
             str(config.vram_profile),
         ]
 
-        _report("กำลังโหลดโมเดลเสียงบนการ์ดจอ GTX 1060...")
+        _report("กำลังโหลดโมเดลเสียงบนการ์ดจอ GPU...")
         proc = subprocess.Popen(
             cmd,
             cwd=str(config.applio_dir),
@@ -1096,7 +1175,7 @@ def convert_song_vocals_sync(
                     _report(stripped.split("INFER_STAGE:", 1)[1].strip())
                 elif stripped.startswith("INFER_CHUNK:"):
                     part = stripped.split("INFER_CHUNK:", 1)[1].strip()
-                    _report(f"กำลังแปลงเสียงด้วย GTX 1060 (ช่วง {part})...")
+                    _report(f"กำลังแปลงเสียงด้วย RVC GPU (ช่วง {part})...")
                 elif stripped.startswith(("INFER_METRIC:", "INFER_DONE:")):
                     print(f"[RVC] {stripped}", flush=True)
         except BaseException:

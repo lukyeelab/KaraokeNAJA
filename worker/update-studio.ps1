@@ -220,6 +220,30 @@ if (Test-Path $VenvPython) {
             Write-Host "  CUDA PyTorch verified on $gpuName." -ForegroundColor Green
         }
     }
+
+    # Self-heal Applio 2026 (backend/ layout) lightweight deps & prerequisites (rmvpe.pt / contentvec) if missing
+    $applioDir = Join-Path $WorkerDir 'applio'
+    if (Test-Path (Join-Path $applioDir 'backend\infer\infer.py')) {
+        & $VenvPython -c "import importlib.util, sys; mods=('click','soxr','stftpitchshift','psutil'); sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in mods) else 1)" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host '  Installing Applio 2026 helper packages (click, soxr, stftpitchshift, psutil)...' -ForegroundColor Cyan
+            & $VenvPython -m pip install --no-cache-dir click soxr stftpitchshift psutil --quiet
+        }
+        $rmvpeNew = Join-Path $applioDir 'models\predictors\rmvpe.pt'
+        $cvecNew = Join-Path $applioDir 'models\embedders\contentvec'
+        $hasCvec = (Test-Path (Join-Path $cvecNew 'model.safetensors')) -or (Test-Path (Join-Path $cvecNew 'pytorch_model.bin'))
+        if ((-not (Test-Path $rmvpeNew)) -or (-not $hasCvec)) {
+            Write-Host '  Downloading missing Applio 2026 base models (rmvpe.pt, contentvec)...' -ForegroundColor Cyan
+            Push-Location $applioDir
+            try {
+                & $VenvPython core.py prerequisites --pretraineds-hifigan --models --no-exe
+            } catch {
+                Write-Host "  [WARN] Applio prerequisites warning: $($_.Exception.Message)" -ForegroundColor DarkYellow
+            } finally {
+                Pop-Location
+            }
+        }
+    }
 }
 
 $freedBytes = 0

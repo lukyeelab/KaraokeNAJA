@@ -141,6 +141,10 @@ if (-not $extraIndexUrl -and $gpuName) {
 }
 
 $rvcPackages = @(
+    'click',
+    'soxr',
+    'stftpitchshift',
+    'psutil',
     'faiss-cpu',
     'librosa',
     'transformers',
@@ -209,7 +213,11 @@ Write-Host '  Core RVC Python packages ready.' -ForegroundColor Green
 Write-Host '[3/4] Checking Applio base models (rmvpe.pt, contentvec, pretraineds)...' -ForegroundColor Yellow
 Push-Location $ApplioDir
 try {
-    & $VenvPython core.py prerequisites --models True --exe False
+    if (Test-Path (Join-Path $ApplioDir 'backend\infer\infer.py')) {
+        & $VenvPython core.py prerequisites --pretraineds-hifigan --models --no-exe
+    } else {
+        & $VenvPython core.py prerequisites --models True --exe False
+    }
 } catch {
     Write-Host "  [WARN] Prerequisites step returned warning: $($_.Exception.Message)" -ForegroundColor DarkYellow
 } finally {

@@ -1311,6 +1311,72 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
             self.assertTrue(torch_ckpt.exists())
             self.assertTrue(env_file.exists())
 
+    def test_applio_2026_and_legacy_layout_detection_and_prerequisites(self) -> None:
+        from dataclasses import replace
+        from unittest import mock
+
+        import rvc_engine
+        import rvc_infer_fast
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Applio 2026 layout (`backend/` + `models/`)
+            a26 = root / "applio2026"
+            (a26 / "backend" / "infer").mkdir(parents=True, exist_ok=True)
+            (a26 / "backend" / "infer" / "infer.py").write_text("# 2026", encoding="utf-8")
+            (a26 / "core.py").write_text("# core", encoding="utf-8")
+            self.assertTrue(rvc_engine._is_applio_2026_layout(a26))
+            self.assertIsNone(rvc_engine._find_rmvpe_path(a26))
+
+            cfg26 = replace(load_config(), applio_dir=a26, voices_dir=root / "voices")
+            # Missing rmvpe/contentvec -> calls new click CLI flags `--pretraineds-hifigan --models --no-exe`
+            with mock.patch.object(rvc_engine.subprocess, "run") as mock_run:
+                mock_run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+                rvc_engine._ensure_applio_prerequisites(cfg26)
+                mock_run.assert_called_once()
+                cmd = mock_run.call_args[0][0]
+                self.assertIn("prerequisites", cmd)
+                self.assertIn("--models", cmd)
+                self.assertIn("--no-exe", cmd)
+                self.assertNotIn("False", cmd)
+
+            # Once rmvpe.pt & contentvec exist under `models/`, skips prerequisites cleanly
+            (a26 / "models" / "predictors").mkdir(parents=True, exist_ok=True)
+            (a26 / "models" / "predictors" / "rmvpe.pt").write_bytes(b"r" * 16)
+            (a26 / "models" / "embedders" / "contentvec").mkdir(parents=True, exist_ok=True)
+            (a26 / "models" / "embedders" / "contentvec" / "model.safetensors").write_bytes(b"c" * 16)
+            self.assertIsNotNone(rvc_engine._find_rmvpe_path(a26))
+            with mock.patch.object(rvc_engine.subprocess, "run") as mock_run2:
+                rvc_engine._ensure_applio_prerequisites(cfg26)
+                mock_run2.assert_not_called()
+
+            # 2. Legacy Applio layout (`rvc/` + `rvc/models/`)
+            aleg = root / "applio_legacy"
+            (aleg / "rvc" / "infer").mkdir(parents=True, exist_ok=True)
+            (aleg / "core.py").write_text("# core", encoding="utf-8")
+            self.assertFalse(rvc_engine._is_applio_2026_layout(aleg))
+
+            # 3. rvc_infer_fast routes imports to `backend.*` on 2026 and `rvc.*` on legacy
+            fake_b_cfg = mock.MagicMock(inference_config="B_CFG")
+            fake_b_inf = mock.MagicMock(VoiceConverter="B_VC")
+            fake_r_cfg = mock.MagicMock(inference_config="R_CFG")
+            fake_r_inf = mock.MagicMock(VoiceConverter="R_VC")
+            fake_modules = {
+                "backend": mock.MagicMock(),
+                "backend.configs": mock.MagicMock(),
+                "backend.configs.config": fake_b_cfg,
+                "backend.infer": mock.MagicMock(),
+                "backend.infer.infer": fake_b_inf,
+                "rvc": mock.MagicMock(),
+                "rvc.configs": mock.MagicMock(),
+                "rvc.configs.config": fake_r_cfg,
+                "rvc.infer": mock.MagicMock(),
+                "rvc.infer.infer": fake_r_inf,
+            }
+            with mock.patch.dict(sys.modules, fake_modules):
+                self.assertEqual(rvc_infer_fast._import_applio_converter(a26), ("B_CFG", "B_VC"))
+                self.assertEqual(rvc_infer_fast._import_applio_converter(aleg), ("R_CFG", "R_VC"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,20 @@ import time
 from pathlib import Path
 
 
+def _import_applio_converter(applio_dir: Path):
+    """Supports both Applio 2026 (`backend/`) and legacy Applio (`rvc/`) directory layouts."""
+    if (applio_dir / "backend" / "infer" / "infer.py").exists():
+        from backend.configs.config import inference_config
+        from backend.infer.infer import VoiceConverter
+
+        return inference_config, VoiceConverter
+
+    from rvc.configs.config import inference_config
+    from rvc.infer.infer import VoiceConverter
+
+    return inference_config, VoiceConverter
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fast 6GB-safe RVC v2 voice conversion wrapper")
     parser.add_argument("--applio-dir", required=True)
@@ -39,8 +53,8 @@ def main() -> None:
 
     import soundfile as sf
     import torch
-    from rvc.configs.config import inference_config
-    from rvc.infer.infer import VoiceConverter
+
+    inference_config, VoiceConverter = _import_applio_converter(applio_dir)
 
     t_start = time.monotonic()
     info = sf.info(args.input_path)
@@ -77,29 +91,33 @@ def main() -> None:
         def _attach_hooks(self):
             if self.vc is None or getattr(self.vc, "_bandbox_hooked", False):
                 return
-            orig_f0 = self.vc.get_f0
-            orig_vc = self.vc.voice_conversion
+            orig_f0 = getattr(self.vc, "get_f0", None)
+            orig_vc = getattr(self.vc, "voice_conversion", None)
 
-            def wrapped_f0(*f_args, **f_kwargs):
-                t0 = time.monotonic()
-                print("INFER_STAGE: กำลังวิเคราะห์ทำนองเพลง (RMVPE)...", flush=True)
-                res = orig_f0(*f_args, **f_kwargs)
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                print(f"INFER_METRIC: f0_sec={time.monotonic() - t0:.2f}", flush=True)
-                return res
+            if callable(orig_f0):
+                def wrapped_f0(*f_args, **f_kwargs):
+                    t0 = time.monotonic()
+                    print("INFER_STAGE: กำลังวิเคราะห์ทำนองเพลง (RMVPE)...", flush=True)
+                    res = orig_f0(*f_args, **f_kwargs)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    print(f"INFER_METRIC: f0_sec={time.monotonic() - t0:.2f}", flush=True)
+                    return res
 
-            def wrapped_vc(*v_args, **v_kwargs):
-                chunk_state["i"] += 1
-                total_label = max(est_chunks, chunk_state["i"])
-                print(f"INFER_CHUNK: {chunk_state['i']}/{total_label}", flush=True)
-                out = orig_vc(*v_args, **v_kwargs)
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                return out
+                self.vc.get_f0 = wrapped_f0
 
-            self.vc.get_f0 = wrapped_f0
-            self.vc.voice_conversion = wrapped_vc
+            if callable(orig_vc):
+                def wrapped_vc(*v_args, **v_kwargs):
+                    chunk_state["i"] += 1
+                    total_label = max(est_chunks, chunk_state["i"])
+                    print(f"INFER_CHUNK: {chunk_state['i']}/{total_label}", flush=True)
+                    out = orig_vc(*v_args, **v_kwargs)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    return out
+
+                self.vc.voice_conversion = wrapped_vc
+
             self.vc._bandbox_hooked = True
 
         def get_vc(self, *g_args, **g_kwargs):
