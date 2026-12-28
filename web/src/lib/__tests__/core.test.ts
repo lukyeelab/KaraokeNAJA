@@ -18,6 +18,7 @@ import {
   addSongToQueue,
   checkGuestPriorityJumpQuota,
   createRoom,
+  enqueueBackgroundJobSafe,
   getDevJobsForTests,
   getRoomQueue,
   hasCompleteDriveStems,
@@ -948,5 +949,97 @@ describe('hasCompleteDriveStems (Drive-backed deduplication after local purge)',
       },
     };
     expect(hasCompleteDriveStems(fiveStemDrive, 'flac')).toBe(true);
+  });
+});
+
+describe('multi-PC exclusive background_jobs lock (prevents 2 GPUs duplicating the same song)', () => {
+  beforeEach(() => {
+    resetDevStateForTests();
+  });
+
+  it('never resets an active claimed job to pending/lane 2 when removed to wishlist or re-added', async () => {
+    const { room } = await createRoom('LOCK01', 'Lock Test');
+    const added = await addSongToQueue(room.code, {
+      sourceInput: 'https://www.youtube.com/watch?v=Uq5jlgfJhoI',
+      title: 'ฝนตกไหม - Three Man Down',
+    });
+    expect(added.enqueuedLane).toBe(1);
+
+    // Simulate PC #1 (RTX 3060) claiming the song
+    const jobs = getDevJobsForTests();
+    const job = jobs.find((j) => j.songId === added.song.id)!;
+    job.status = 'claimed';
+    job.workerId = 'pc-desktop-9denksa-rtx3060';
+
+    // 1. User removes song to wishlist while RTX 3060 is still processing it -> MUST NOT overwrite to pending/lane 2!
+    await mutateQueueItem(room.code, 'remove', added.queueItem.id);
+    const afterRemove = getDevJobsForTests().find((j) => j.songId === added.song.id)!;
+    expect(afterRemove.status).toBe('claimed');
+    expect(afterRemove.workerId).toBe('pc-desktop-9denksa-rtx3060');
+    expect(afterRemove.lane).toBe(1);
+
+    // 2. Another guest re-adds the same song while RTX 3060 is still processing -> MUST NOT reset to pending!
+    const reAdded = await addSongToQueue(room.code, {
+      sourceInput: 'https://www.youtube.com/watch?v=Uq5jlgfJhoI',
+      title: 'ฝนตกไหม - Three Man Down',
+    });
+    expect(reAdded.enqueuedLane).toBeNull();
+    const afterReAdd = getDevJobsForTests().find((j) => j.songId === added.song.id)!;
+    expect(afterReAdd.status).toBe('claimed');
+    expect(afterReAdd.workerId).toBe('pc-desktop-9denksa-rtx3060');
+  });
+
+  it('enqueueBackgroundJobSafe refuses to overwrite claimed jobs and handles mid-flight claim races', async () => {
+    let row: { id: string; status: string; worker_id: string | null } | null = {
+      id: 'job-1',
+      status: 'claimed',
+      worker_id: 'pc-desktop-9denksa-rtx3060',
+    };
+    let updateCalls = 0;
+
+    const makeMockSb = (raceClaimBeforeUpdate: boolean) => ({
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: row, error: null }),
+          }),
+        }),
+        update: (patch: { status: string }) => ({
+          eq: () => ({
+            in: (_col: string, allowed: string[]) => ({
+              select: async () => {
+                updateCalls++;
+                if (raceClaimBeforeUpdate) {
+                  // Simulate PC #2 claiming the row 1ms before our UPDATE runs
+                  row = { id: 'job-1', status: 'claimed', worker_id: 'home-pc-gtx1060-6gb' };
+                }
+                if (row && allowed.includes(row.status)) {
+                  row = { ...row, status: patch.status };
+                  return { data: [{ id: row.id }], error: null };
+                }
+                return { data: [], error: null };
+              },
+            }),
+          }),
+        }),
+      }),
+    });
+
+    // Case A: Already claimed -> must return alreadyClaimedBy and issue ZERO updates
+    const resA = await enqueueBackgroundJobSafe(
+      makeMockSb(false) as unknown as Parameters<typeof enqueueBackgroundJobSafe>[0],
+      { songId: 's1', lane: 2, priority: 500, audioFormat: 'flac', replaceExisting: false }
+    );
+    expect(resA).toEqual({ enqueued: false, alreadyClaimedBy: 'pc-desktop-9denksa-rtx3060' });
+    expect(updateCalls).toBe(0);
+
+    // Case B: Initially pending, but claimed 1ms before conditional UPDATE -> 0 rows updated, reports new owner!
+    row = { id: 'job-1', status: 'pending', worker_id: null };
+    const resB = await enqueueBackgroundJobSafe(
+      makeMockSb(true) as unknown as Parameters<typeof enqueueBackgroundJobSafe>[0],
+      { songId: 's1', lane: 1, priority: 10, audioFormat: 'flac', replaceExisting: false }
+    );
+    expect(resB).toEqual({ enqueued: false, alreadyClaimedBy: 'home-pc-gtx1060-6gb' });
+    expect(row?.status).toBe('claimed');
   });
 });

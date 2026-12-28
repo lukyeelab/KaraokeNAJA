@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { hasCompleteDriveStems } from '@/lib/data/room-store';
+import { enqueueBackgroundJobSafe, hasCompleteDriveStems } from '@/lib/data/room-store';
 import { getSupabaseServerClient } from '@/lib/data/supabase-client';
 import type { DriveFilesMap } from '@/lib/types';
 import {
@@ -156,23 +156,37 @@ export async function POST(req: NextRequest) {
   }
 
   // Fallback: enqueue/reset in Supabase `background_jobs` so Home PC worker claims within ~4s
-  // (works from Vercel even without Cloudflare Tunnel or port forwarding!)
+  // (works from Vercel even without Cloudflare Tunnel or port forwarding, while NEVER overwriting an active `claimed` job!)
   const sb = getSupabaseServerClient();
   if (sb && body.song_id) {
     try {
-      const { error: jobErr } = await sb.from('background_jobs').upsert(
-        {
-          song_id: body.song_id,
+      const jobRes = await enqueueBackgroundJobSafe(sb, {
+        songId: body.song_id,
+        lane: 1,
+        priority: 10,
+        audioFormat: body.audio_format ?? 'flac',
+        replaceExisting: Boolean(body.replace_existing),
+      });
+      if (jobRes.alreadyClaimedBy) {
+        return NextResponse.json({
+          ok: true,
+          tier: 'already_claimed',
           lane: 1,
-          priority: 10,
-          audio_format: body.audio_format ?? 'flac',
-          replace_existing: Boolean(body.replace_existing),
-          status: 'pending',
-          last_error: null,
-        },
-        { onConflict: 'song_id' }
-      );
-      if (!jobErr) {
+          workerId: jobRes.alreadyClaimedBy,
+          onlineCount: onlineNodes.length,
+          note: `เครื่อง ${jobRes.alreadyClaimedBy} กำลังแยกเสียงเพลงนี้อยู่แล้ว`,
+        });
+      }
+      if (jobRes.alreadyDone) {
+        return NextResponse.json({
+          ok: true,
+          tier: 'already_on_drive',
+          lane: 1,
+          onlineCount: onlineNodes.length,
+          note: 'เพลงนี้แยกเสียงเสร็จเรียบร้อยแล้ว',
+        });
+      }
+      if (jobRes.enqueued) {
         let songQuery = sb
           .from('songs_cache')
           .update({ status: 'pending', error_message: null })

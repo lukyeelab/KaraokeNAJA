@@ -51,6 +51,134 @@ export function resetDevStateForTests(): void {
   };
 }
 
+export interface SafeEnqueueJobParams {
+  songId: string;
+  lane: 1 | 2;
+  priority: number;
+  audioFormat: AudioFormat;
+  replaceExisting: boolean;
+}
+
+export interface SafeEnqueueJobResult {
+  enqueued: boolean;
+  alreadyClaimedBy?: string | null;
+  alreadyDone?: boolean;
+  error?: string | null;
+}
+
+/**
+ * Atomically enqueues or updates a `background_jobs` row WITHOUT EVER overwriting an
+ * actively `'claimed'` job back to `'pending'`. Prevents 2+ GPU PCs from duplicating the
+ * exact same song when a song is removed to wishlist, re-added, or dispatched concurrently.
+ */
+export async function enqueueBackgroundJobSafe(
+  sb: NonNullable<ReturnType<typeof getSupabaseServerClient>>,
+  params: SafeEnqueueJobParams
+): Promise<SafeEnqueueJobResult> {
+  const { songId, lane, priority, audioFormat, replaceExisting } = params;
+  const { data: existing, error: selErr } = await sb
+    .from('background_jobs')
+    .select('id, status, worker_id')
+    .eq('song_id', songId)
+    .maybeSingle();
+
+  if (selErr) {
+    return { enqueued: false, error: selErr.message };
+  }
+
+  if (existing?.status === 'claimed') {
+    return {
+      enqueued: false,
+      alreadyClaimedBy: (existing.worker_id as string | null) || 'worker',
+    };
+  }
+  if (existing?.status === 'done' && !replaceExisting) {
+    return { enqueued: false, alreadyDone: true };
+  }
+
+  if (existing) {
+    const allowedStatuses = replaceExisting ? ['pending', 'failed', 'done'] : ['pending', 'failed'];
+    const { data: updatedRows, error: updErr } = await sb
+      .from('background_jobs')
+      .update({
+        lane,
+        priority,
+        audio_format: audioFormat,
+        replace_existing: replaceExisting,
+        status: 'pending',
+        last_error: null,
+      })
+      .eq('song_id', songId)
+      .in('status', allowedStatuses)
+      .select('id');
+
+    if (updErr) {
+      return { enqueued: false, error: updErr.message };
+    }
+    if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+      return { enqueued: true };
+    }
+
+    // 0 rows updated -> another worker claimed or completed it concurrently; re-read owner
+    const { data: latest } = await sb
+      .from('background_jobs')
+      .select('status, worker_id')
+      .eq('song_id', songId)
+      .maybeSingle();
+    if (latest?.status === 'claimed') {
+      return {
+        enqueued: false,
+        alreadyClaimedBy: (latest.worker_id as string | null) || 'worker',
+      };
+    }
+    if (latest?.status === 'done' && !replaceExisting) {
+      return { enqueued: false, alreadyDone: true };
+    }
+    return { enqueued: false };
+  }
+
+  // Row did not exist -> insert with ignoreDuplicates (ON CONFLICT DO NOTHING) so a concurrent claim is never overwritten
+  const { data: insertedRows, error: insErr } = await sb
+    .from('background_jobs')
+    .upsert(
+      {
+        song_id: songId,
+        lane,
+        priority,
+        audio_format: audioFormat,
+        replace_existing: replaceExisting,
+        status: 'pending',
+        last_error: null,
+      },
+      { onConflict: 'song_id', ignoreDuplicates: true }
+    )
+    .select('id');
+
+  if (insErr) {
+    return { enqueued: false, error: insErr.message };
+  }
+  if (Array.isArray(insertedRows) && insertedRows.length > 0) {
+    return { enqueued: true };
+  }
+
+  // Lost concurrent insert race -> inspect who owns it now
+  const { data: afterRace } = await sb
+    .from('background_jobs')
+    .select('status, worker_id')
+    .eq('song_id', songId)
+    .maybeSingle();
+  if (afterRace?.status === 'claimed') {
+    return {
+      enqueued: false,
+      alreadyClaimedBy: (afterRace.worker_id as string | null) || 'worker',
+    };
+  }
+  if (afterRace?.status === 'done' && !replaceExisting) {
+    return { enqueued: false, alreadyDone: true };
+  }
+  return { enqueued: true };
+}
+
 function hashSecret(secret: string): string {
   return crypto.createHash('sha256').update(secret).digest('hex');
 }
@@ -656,18 +784,17 @@ export async function addSongToQueue(
         : queuedOnly.length + 1;
     let enqueuedLane: 1 | 2 | null = null;
     if (needsProcessing) {
-      enqueuedLane = rankInQueue <= 5 ? 1 : 2;
-      await sb.from('background_jobs').upsert(
-        {
-          song_id: song.id,
-          lane: enqueuedLane,
-          priority: rankInQueue,
-          audio_format: desiredFormat,
-          replace_existing: replaceExisting,
-          status: 'pending',
-        },
-        { onConflict: 'song_id' }
-      );
+      const targetLane: 1 | 2 = rankInQueue <= 5 ? 1 : 2;
+      const jobRes = await enqueueBackgroundJobSafe(sb, {
+        songId: song.id,
+        lane: targetLane,
+        priority: rankInQueue,
+        audioFormat: desiredFormat,
+        replaceExisting,
+      });
+      if (jobRes.enqueued) {
+        enqueuedLane = targetLane;
+      }
     }
 
     return {
@@ -808,21 +935,28 @@ export async function addSongToQueue(
       : queuedOnly.length + 1;
   let enqueuedLane: 1 | 2 | null = null;
   if (needsProcessing) {
-    enqueuedLane = rank <= 5 ? 1 : 2;
-    state.jobs.set(song.id, {
-      id: crypto.randomUUID(),
-      songId: song.id,
-      lane: enqueuedLane,
-      priority: rank,
-      audioFormat: desiredFormat,
-      replaceExisting,
-      status: 'pending',
-      workerId: null,
-      attempts: 0,
-      lastError: null,
-      createdAt: now,
-      updatedAt: now,
-    });
+    const existingJob = state.jobs.get(song.id);
+    if (existingJob?.status === 'claimed') {
+      enqueuedLane = null;
+    } else if (existingJob?.status === 'done' && !replaceExisting) {
+      enqueuedLane = null;
+    } else {
+      enqueuedLane = rank <= 5 ? 1 : 2;
+      state.jobs.set(song.id, {
+        id: existingJob?.id || crypto.randomUUID(),
+        songId: song.id,
+        lane: enqueuedLane,
+        priority: rank,
+        audioFormat: desiredFormat,
+        replaceExisting,
+        status: 'pending',
+        workerId: null,
+        attempts: existingJob?.attempts || 0,
+        lastError: null,
+        createdAt: existingJob?.createdAt || now,
+        updatedAt: now,
+      });
+    }
   }
 
   return {
@@ -1066,20 +1200,16 @@ export async function mutateQueueItem(
       }
       const songObj = Array.isArray(target.song) ? target.song[0] : target.song;
       const songStatus = String((songObj as { status?: string } | null)?.status || '');
-      if (target.mode === 'stem_ai' && songStatus !== 'ready') {
-        await sb
-          .from('background_jobs')
-          .upsert(
-            {
-              song_id: target.song_id,
-              lane: 2,
-              priority: 500,
-              audio_format: room.settings.audioFormat,
-              replace_existing: room.settings.replaceExistingFormat,
-              status: 'pending',
-            },
-            { onConflict: 'song_id' }
-          );
+      const isAlreadyProcessing =
+        songStatus === 'processing_lane1' || songStatus === 'processing_lane2';
+      if (target.mode === 'stem_ai' && songStatus !== 'ready' && !isAlreadyProcessing) {
+        await enqueueBackgroundJobSafe(sb, {
+          songId: target.song_id,
+          lane: 2,
+          priority: 500,
+          audioFormat: room.settings.audioFormat,
+          replaceExisting: room.settings.replaceExistingFormat,
+        });
       }
       return { ok: true };
     }
@@ -1087,21 +1217,20 @@ export async function mutateQueueItem(
     if (action === 'reprocess_format') {
       const fmt = options?.audioFormat ?? room.settings.audioFormat;
       const replace = options?.replaceExisting ?? true;
+      const jobRes = await enqueueBackgroundJobSafe(sb, {
+        songId: target.song_id,
+        lane: 1,
+        priority: 1,
+        audioFormat: fmt,
+        replaceExisting: replace,
+      });
+      if (jobRes.alreadyClaimedBy) {
+        return { ok: true, promotedToLane1SongId: null };
+      }
       await sb
         .from('songs_cache')
         .update({ audio_format: fmt, status: 'pending' })
         .eq('id', target.song_id);
-      await sb.from('background_jobs').upsert(
-        {
-          song_id: target.song_id,
-          lane: 1,
-          priority: 1,
-          audio_format: fmt,
-          replace_existing: replace,
-          status: 'pending',
-        },
-        { onConflict: 'song_id' }
-      );
       return { ok: true, promotedToLane1SongId: target.song_id };
     }
 
@@ -1199,13 +1328,22 @@ export async function mutateQueueItem(
     ) {
       throw new Error('คุณสามารถลบได้เฉพาะเพลงที่คุณขอเองเท่านั้น');
     }
-    // Soft-delete into Lane 2 background wishlist (never sent to Modal Cloud GPU!)
+    // Soft-delete into Lane 2 background wishlist (never sent to Modal Cloud GPU and NEVER resets an active claimed job!)
     target.status = 'removed_to_wishlist';
     const song = state.songs.get(target.songId);
-    if (song && target.mode === 'stem_ai' && song.status !== 'ready') {
+    const existingJob = state.jobs.get(target.songId);
+    const isProcessing =
+      song?.status === 'processing_lane1' || song?.status === 'processing_lane2';
+    if (
+      song &&
+      target.mode === 'stem_ai' &&
+      song.status !== 'ready' &&
+      !isProcessing &&
+      existingJob?.status !== 'claimed'
+    ) {
       const now = new Date().toISOString();
       state.jobs.set(song.id, {
-        id: state.jobs.get(song.id)?.id || crypto.randomUUID(),
+        id: existingJob?.id || crypto.randomUUID(),
         songId: song.id,
         lane: 2,
         priority: 500,
@@ -1213,9 +1351,9 @@ export async function mutateQueueItem(
         replaceExisting: room.settings.replaceExistingFormat,
         status: 'pending',
         workerId: null,
-        attempts: 0,
+        attempts: existingJob?.attempts || 0,
         lastError: null,
-        createdAt: now,
+        createdAt: existingJob?.createdAt || now,
         updatedAt: now,
       });
     }
@@ -1223,6 +1361,10 @@ export async function mutateQueueItem(
   }
 
   if (action === 'reprocess_format') {
+    const existingJob = state.jobs.get(target.songId);
+    if (existingJob?.status === 'claimed') {
+      return { ok: true, promotedToLane1SongId: null };
+    }
     const fmt = options?.audioFormat ?? room.settings.audioFormat;
     const replace = options?.replaceExisting ?? true;
     const song = state.songs.get(target.songId);
@@ -1233,7 +1375,7 @@ export async function mutateQueueItem(
       song.updatedAt = now;
     }
     state.jobs.set(target.songId, {
-      id: state.jobs.get(target.songId)?.id || crypto.randomUUID(),
+      id: existingJob?.id || crypto.randomUUID(),
       songId: target.songId,
       lane: 1,
       priority: 1,
@@ -1241,9 +1383,9 @@ export async function mutateQueueItem(
       replaceExisting: replace,
       status: 'pending',
       workerId: null,
-      attempts: 0,
+      attempts: existingJob?.attempts || 0,
       lastError: null,
-      createdAt: now,
+      createdAt: existingJob?.createdAt || now,
       updatedAt: now,
     });
     return { ok: true, promotedToLane1SongId: target.songId };
