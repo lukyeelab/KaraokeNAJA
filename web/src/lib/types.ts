@@ -236,6 +236,89 @@ export interface BackgroundJobRecord {
   updatedAt: string;
 }
 
+export type LyricsFontId =
+  | 'plex_looped'
+  | 'noto_looped'
+  | 'sarabun'
+  | 'mali'
+  | 'kanit'
+  | 'plex_sans';
+
+export interface LyricsFontOption {
+  id: LyricsFontId;
+  label: string;
+  tag: string;
+  cssFamily: string;
+  sample: string;
+}
+
+export const LYRICS_FONT_OPTIONS: LyricsFontOption[] = [
+  {
+    id: 'plex_looped',
+    label: 'IBM Plex Thai Looped',
+    tag: 'มีหัวโมเดิร์น • ค่าเริ่มต้น',
+    cssFamily: 'var(--font-lyric-plex-looped), var(--font-sans), sans-serif',
+    sample: 'ตอนที่เราคบกันฉันรอตั้งนาน',
+  },
+  {
+    id: 'noto_looped',
+    label: 'Noto Sans Thai Looped',
+    tag: 'มีหัวโมเดิร์น • ชัดอ่านง่าย',
+    cssFamily: 'var(--font-lyric-noto-looped), var(--font-sans), sans-serif',
+    sample: 'ตอนที่เราคบกันฉันรอตั้งนาน',
+  },
+  {
+    id: 'sarabun',
+    label: 'Sarabun (สารบรรณ)',
+    tag: 'มีหัวคลาสสิก • สบายตา',
+    cssFamily: 'var(--font-lyric-sarabun), var(--font-sans), sans-serif',
+    sample: 'ตอนที่เราคบกันฉันรอตั้งนาน',
+  },
+  {
+    id: 'mali',
+    label: 'Mali (มะลิ)',
+    tag: 'มีหัวมน • สนุกเป็นกันเอง',
+    cssFamily: 'var(--font-lyric-mali), var(--font-sans), sans-serif',
+    sample: 'ตอนที่เราคบกันฉันรอตั้งนาน',
+  },
+  {
+    id: 'kanit',
+    label: 'Kanit (คณิต)',
+    tag: 'ไม่มีหัวโมเดิร์น • หนาเด่น',
+    cssFamily: 'var(--font-lyric-kanit), var(--font-sans), sans-serif',
+    sample: 'ตอนที่เราคบกันฉันรอตั้งนาน',
+  },
+  {
+    id: 'plex_sans',
+    label: 'IBM Plex Thai (เดิม)',
+    tag: 'ไม่มีหัวคลีน',
+    cssFamily: 'var(--font-sans), sans-serif',
+    sample: 'ตอนที่เราคบกันฉันรอตั้งนาน',
+  },
+];
+
+export const LYRICS_FONT_META: Record<LyricsFontId, LyricsFontOption> = Object.fromEntries(
+  LYRICS_FONT_OPTIONS.map((opt) => [opt.id, opt])
+) as Record<LyricsFontId, LyricsFontOption>;
+
+export function resolveLyricsFontFamily(
+  fontId?: LyricsFontId | string | null,
+  customFont?: string | null
+): string {
+  const key = (fontId && fontId in LYRICS_FONT_META ? fontId : 'plex_looped') as LyricsFontId;
+  const base = LYRICS_FONT_META[key].cssFamily;
+  const cleaned = String(customFont || '')
+    .replace(/["';{}<>\\]/g, '')
+    .trim()
+    .slice(0, 64);
+  return cleaned ? `"${cleaned}", ${base}` : base;
+}
+
+export function clampLyricsFontScale(scale?: number | null): number {
+  if (typeof scale !== 'number' || !Number.isFinite(scale)) return 1.0;
+  return Math.round(Math.max(0.75, Math.min(1.65, scale)) * 100) / 100;
+}
+
 export interface RoomSettings {
   audioFormat: AudioFormat;
   replaceExistingFormat: boolean;
@@ -244,6 +327,9 @@ export interface RoomSettings {
   maxGuestQueuePerUser: number;
   defaultSyncOffsetMs: number;
   indexedDbQuotaMb: number;
+  lyricsFont: LyricsFontId;
+  lyricsCustomFont: string;
+  lyricsFontScale: number;
 }
 
 export interface RoomRecord {
@@ -308,6 +394,9 @@ export const DEFAULT_ROOM_SETTINGS: RoomSettings = {
   maxGuestQueuePerUser: 10,
   defaultSyncOffsetMs: 0,
   indexedDbQuotaMb: 5120,
+  lyricsFont: 'plex_looped',
+  lyricsCustomFont: '',
+  lyricsFontScale: 1.0,
 };
 
 export const STEM_NAMES: StemName[] = ['vocals', 'guitar', 'drums', 'others'];

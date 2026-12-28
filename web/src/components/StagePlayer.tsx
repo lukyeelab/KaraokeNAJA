@@ -25,7 +25,15 @@ import {
   evaluateYoutubeDriftSync,
 } from '@/lib/audio/youtube-sync';
 import { detectDeviceAudioProfile } from '@/lib/ai/tablet-capability';
-import type { LyricsAlignmentMode, QueueItem, QueueMode, SyncedLine } from '@/lib/types';
+import {
+  clampLyricsFontScale,
+  resolveLyricsFontFamily,
+  type LyricsAlignmentMode,
+  type LyricsFontId,
+  type QueueItem,
+  type QueueMode,
+  type SyncedLine,
+} from '@/lib/types';
 import {
   FullscreenMixerDrawer,
   FullscreenSearchOverlay,
@@ -65,6 +73,10 @@ interface StagePlayerProps {
   canRealignLyrics?: boolean;
   syncSavedToCloud?: boolean;
   currentLyricsText?: string;
+  lyricsFont?: LyricsFontId;
+  lyricsCustomFont?: string;
+  lyricsFontScale?: number;
+  onLyricsFontScaleChange?: (scale: number) => void;
   mvIntroEndSec?: number;
   statusBanner?: string | null;
   onPlayPause: () => void;
@@ -224,6 +236,9 @@ interface KaraokeLyricsOverlayProps {
   mvIntroEndSec: number;
   isFullscreen: boolean;
   lyricsBottomClass: string;
+  lyricsFont?: LyricsFontId;
+  lyricsCustomFont?: string;
+  lyricsFontScale?: number;
   onSkipMvIntro?: () => void;
 }
 
@@ -240,9 +255,20 @@ const KaraokeLyricsOverlay = memo(function KaraokeLyricsOverlay({
   mvIntroEndSec,
   isFullscreen,
   lyricsBottomClass,
+  lyricsFont = 'plex_looped',
+  lyricsCustomFont = '',
+  lyricsFontScale = 1.0,
   onSkipMvIntro,
 }: KaraokeLyricsOverlayProps) {
-  const maxLyricUnits = isFullscreen ? 38 : 30;
+  const safeScale = clampLyricsFontScale(lyricsFontScale);
+  const lyricFontFamily = useMemo(
+    () => resolveLyricsFontFamily(lyricsFont, lyricsCustomFont),
+    [lyricsFont, lyricsCustomFont]
+  );
+  const maxLyricUnits = Math.max(
+    18,
+    Math.round((isFullscreen ? 36 : 28) / Math.max(1, safeScale))
+  );
   const overlayRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const lastTimeRef = useRef(clockStore.getSnapshot().currentTimeSec);
 
@@ -359,15 +385,17 @@ const KaraokeLyricsOverlay = memo(function KaraokeLyricsOverlay({
           )}
         </div>
       ) : view.kind === 'line' && activeLine ? (
-        <div className="max-w-[92%] space-y-1.5 rounded-xl bg-black/75 px-5 py-2.5">
+        <div className="max-w-[94%] space-y-1.5 rounded-xl bg-black/75 px-5 py-2.5">
           <p
             lang={activeLineIsThai ? 'th' : 'en'}
-            style={LYRIC_TEXT_SHADOW}
-            className={`font-display font-bold leading-snug tracking-normal ${
-              isFullscreen
-                ? 'text-[clamp(1.85rem,3.6vw,3.5rem)]'
-                : 'text-[clamp(1.2rem,2.3vw,2.05rem)]'
-            }`}
+            style={{
+              ...LYRIC_TEXT_SHADOW,
+              fontFamily: lyricFontFamily,
+              fontSize: isFullscreen
+                ? `calc(clamp(2.25rem, 4.35vw, 4.25rem) * ${safeScale})`
+                : `calc(clamp(1.5rem, 2.85vw, 2.55rem) * ${safeScale})`,
+            }}
+            className="font-bold leading-snug tracking-normal"
           >
             {balancedTextLines.map((row, rowIdx) => (
               <span key={`line-${rowIdx}`} className="block">
@@ -394,17 +422,21 @@ const KaraokeLyricsOverlay = memo(function KaraokeLyricsOverlay({
           {nextLine && (
             <p
               lang={hasThaiScript(nextLine.text) ? 'th' : 'en'}
-              style={LYRIC_TEXT_SHADOW}
-              className={`font-medium text-slate-200/90 ${
-                isFullscreen ? 'text-lg sm:text-2xl' : 'text-xs sm:text-base'
-              }`}
+              style={{
+                ...LYRIC_TEXT_SHADOW,
+                fontFamily: lyricFontFamily,
+                fontSize: isFullscreen
+                  ? `calc(clamp(1.35rem, 2.25vw, 2.05rem) * ${safeScale})`
+                  : `calc(clamp(0.95rem, 1.55vw, 1.35rem) * ${safeScale})`,
+              }}
+              className="font-medium leading-snug text-slate-200/90"
             >
               {nextLine.text}
             </p>
           )}
         </div>
       ) : nextLine ? (
-        <div className="max-w-3xl rounded-xl border border-white/12 bg-black/75 px-5 py-2.5">
+        <div className="max-w-4xl rounded-xl border border-white/12 bg-black/75 px-5 py-2.5">
           {view.kind === 'countdown' ? (
             <div className="mb-1 flex items-center justify-center gap-2">
               <span className="text-xs font-bold text-[#ff8c3a]">เตรียมร้อง...</span>
@@ -437,10 +469,16 @@ const KaraokeLyricsOverlay = memo(function KaraokeLyricsOverlay({
             </p>
           )}
           <p
-            style={LYRIC_TEXT_SHADOW}
-            className={`mt-0.5 font-semibold ${
+            style={{
+              ...LYRIC_TEXT_SHADOW,
+              fontFamily: lyricFontFamily,
+              fontSize: isFullscreen
+                ? `calc(clamp(1.7rem, 2.8vw, 2.5rem) * ${safeScale})`
+                : `calc(clamp(1.15rem, 1.9vw, 1.6rem) * ${safeScale})`,
+            }}
+            className={`mt-0.5 font-semibold leading-snug ${
               view.kind === 'countdown' ? 'text-white' : 'text-slate-200/90'
-            } ${isFullscreen ? 'text-2xl sm:text-3xl' : 'text-base sm:text-lg'}`}
+            }`}
           >
             {nextLine.text}
           </p>
@@ -472,6 +510,10 @@ export const StagePlayer = memo(
       canRealignLyrics = false,
       syncSavedToCloud = false,
       currentLyricsText = '',
+      lyricsFont = 'plex_looped',
+      lyricsCustomFont = '',
+      lyricsFontScale = 1.0,
+      onLyricsFontScaleChange,
       mvIntroEndSec = 0,
       statusBanner,
       onPlayPause,
@@ -1411,6 +1453,9 @@ export const StagePlayer = memo(
             mvIntroEndSec={mvIntroEndSec}
             isFullscreen={isFullscreen}
             lyricsBottomClass={lyricsBottomClass}
+            lyricsFont={lyricsFont}
+            lyricsCustomFont={lyricsCustomFont}
+            lyricsFontScale={lyricsFontScale}
             onSkipMvIntro={onSkipMvIntro}
           />
         )}
@@ -1526,6 +1571,8 @@ export const StagePlayer = memo(
           canRealignLyrics={canRealignLyrics}
           syncSavedToCloud={syncSavedToCloud}
           currentLyricsText={currentLyricsText}
+          lyricsFontScale={lyricsFontScale}
+          onLyricsFontScaleChange={onLyricsFontScaleChange}
           onPlayPause={onPlayPause}
           onSeek={onSeek}
           onSkipNext={onSkipNext}

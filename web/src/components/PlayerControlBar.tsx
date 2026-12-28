@@ -22,7 +22,11 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { PlaybackClockStore } from '@/lib/audio/playback-clock-store';
-import type { LyricsAlignmentMode, QueueMode } from '@/lib/types';
+import {
+  clampLyricsFontScale,
+  type LyricsAlignmentMode,
+  type QueueMode,
+} from '@/lib/types';
 
 export interface PlayerControlBarProps {
   title: string;
@@ -44,6 +48,8 @@ export interface PlayerControlBarProps {
   canRealignLyrics?: boolean;
   syncSavedToCloud?: boolean;
   currentLyricsText?: string;
+  lyricsFontScale?: number;
+  onLyricsFontScaleChange?: (scale: number) => void;
   embeddedInFullscreen?: boolean;
   hiddenInFullscreen?: boolean;
   searchOpen?: boolean;
@@ -238,6 +244,8 @@ export const PlayerControlBar = memo(function PlayerControlBar({
   canRealignLyrics = false,
   syncSavedToCloud = false,
   currentLyricsText = '',
+  lyricsFontScale = 1.0,
+  onLyricsFontScaleChange,
   embeddedInFullscreen = false,
   hiddenInFullscreen = false,
   searchOpen = false,
@@ -589,6 +597,45 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                       +5s
                     </button>
                   </div>
+
+                  {/* Quick Per-Room Subtitle Font Size Control (A- / 100% / A+) */}
+                  {onLyricsFontScaleChange && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/35 px-3 py-2">
+                      <span className="text-xs font-semibold text-slate-200">ขนาดซับห้องนี้</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onLyricsFontScaleChange(
+                              clampLyricsFontScale(lyricsFontScale - 0.1)
+                            )
+                          }
+                          className="rounded-lg bg-white/8 px-2.5 py-1 font-mono-tech text-xs font-bold text-slate-200 hover:bg-white/15"
+                        >
+                          A-
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onLyricsFontScaleChange(1.0)}
+                          title="รีเซ็ตขนาดซับเป็น 100%"
+                          className="min-w-[52px] rounded-lg px-2 py-1 text-center font-mono-tech text-xs font-bold text-[#ff8c3a] hover:bg-white/10"
+                        >
+                          {Math.round(clampLyricsFontScale(lyricsFontScale) * 100)}%
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onLyricsFontScaleChange(
+                              clampLyricsFontScale(lyricsFontScale + 0.1)
+                            )
+                          }
+                          className="rounded-lg bg-white/8 px-2.5 py-1 font-mono-tech text-xs font-bold text-slate-200 hover:bg-white/15"
+                        >
+                          A+
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Quick 1-Tap, AI Hybrid Concert & Pure Whisper Actions */}
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

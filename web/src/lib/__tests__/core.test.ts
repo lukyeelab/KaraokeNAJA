@@ -28,10 +28,13 @@ import {
   resetDevStateForTests,
 } from '../data/room-store';
 import {
+  DEFAULT_ROOM_SETTINGS,
   MIXER_CHANNELS,
   STEM_NAMES,
+  clampLyricsFontScale,
   getVoiceCoverKey,
   getVoiceCoverLabel,
+  resolveLyricsFontFamily,
 } from '../types';
 import { createPlaybackClockStore } from '../audio/playback-clock-store';
 import {
@@ -1041,5 +1044,29 @@ describe('multi-PC exclusive background_jobs lock (prevents 2 GPUs duplicating t
     );
     expect(resB).toEqual({ enqueued: false, alreadyClaimedBy: 'home-pc-gtx1060-6gb' });
     expect(row?.status).toBe('claimed');
+  });
+});
+
+describe('per-room karaoke lyrics font & size settings', () => {
+  it('defaults to modern looped Thai font at 100% scale and sanitizes custom font names', () => {
+    expect(DEFAULT_ROOM_SETTINGS.lyricsFont).toBe('plex_looped');
+    expect(DEFAULT_ROOM_SETTINGS.lyricsCustomFont).toBe('');
+    expect(DEFAULT_ROOM_SETTINGS.lyricsFontScale).toBe(1.0);
+
+    const defFamily = resolveLyricsFontFamily(DEFAULT_ROOM_SETTINGS.lyricsFont, '');
+    expect(defFamily).toContain('--font-lyric-plex-looped');
+
+    const notoFamily = resolveLyricsFontFamily('noto_looped');
+    expect(notoFamily).toContain('--font-lyric-noto-looped');
+
+    const customFamily = resolveLyricsFontFamily('sarabun', 'TH Sarabun New"; }');
+    expect(customFamily.startsWith('"TH Sarabun New",')).toBe(true);
+    expect(customFamily).not.toContain(';');
+    expect(customFamily).not.toContain('}');
+
+    expect(clampLyricsFontScale(0.2)).toBe(0.75);
+    expect(clampLyricsFontScale(2.5)).toBe(1.65);
+    expect(clampLyricsFontScale(1.25)).toBe(1.25);
+    expect(clampLyricsFontScale(undefined)).toBe(1.0);
   });
 });

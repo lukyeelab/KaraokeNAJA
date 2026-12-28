@@ -35,6 +35,7 @@ import { canonicalizeSource } from '@/lib/karaoke-detect';
 import {
   DEFAULT_ROOM_SETTINGS,
   STEM_NAMES,
+  clampLyricsFontScale,
   getVoiceCoverKey,
   type AudioFormat,
   type LyricsAlignmentMode,
@@ -103,6 +104,9 @@ function fingerprintQueuePayload(data: QueueApiPayload): string {
         rs?.replaceExistingFormat ? '1' : '0',
         rs?.allowGuestReorder ? '1' : '0',
         rs?.indexedDbQuotaMb,
+        rs?.lyricsFont || 'plex_looped',
+        rs?.lyricsCustomFont || '',
+        rs?.lyricsFontScale ?? 1.0,
       ].join('|')
     : 'null';
   const playingSig = fingerprintQueueItem(data.playing);
@@ -2420,6 +2424,12 @@ export default function HostStagePage() {
     },
     [handleUpdateSettings]
   );
+  const handleLyricsFontScaleChange = useCallback(
+    (scale: number) => {
+      void handleUpdateSettings({ lyricsFontScale: clampLyricsFontScale(scale) });
+    },
+    [handleUpdateSettings]
+  );
   const handleClearCacheSync = useCallback(() => {
     void karaokeCache.clearAll().then(async () => {
       await refreshCacheStats();
@@ -2712,6 +2722,10 @@ export default function HostStagePage() {
               canRealignLyrics={canRealignLyrics}
               syncSavedToCloud={syncSavedToCloud}
               currentLyricsText={currentLyricsText}
+              lyricsFont={settings.lyricsFont}
+              lyricsCustomFont={settings.lyricsCustomFont}
+              lyricsFontScale={settings.lyricsFontScale}
+              onLyricsFontScaleChange={handleLyricsFontScaleChange}
               mvIntroEndSec={mvIntroEndSec}
               statusBanner={statusBanner}
               miniMode={searchViewOpen}
@@ -2849,6 +2863,8 @@ export default function HostStagePage() {
           canRealignLyrics={canRealignLyrics}
           syncSavedToCloud={syncSavedToCloud}
           currentLyricsText={currentLyricsText}
+          lyricsFontScale={settings.lyricsFontScale}
+          onLyricsFontScaleChange={handleLyricsFontScaleChange}
           onPlayPause={handlePlayPause}
           onSeek={handleSeek}
           onSkipNext={handleSkipNextSync}

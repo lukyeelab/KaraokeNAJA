@@ -1,9 +1,12 @@
 'use client';
 
-import { memo, useEffect, useId, useRef } from 'react';
-import { Cloud, Cpu, Database, HardDrive, Settings, Trash2, X } from 'lucide-react';
+import { memo, useEffect, useId, useRef, type CSSProperties } from 'react';
+import { Cloud, Cpu, Database, HardDrive, RotateCcw, Settings, Trash2, Type, X } from 'lucide-react';
 import {
   AUDIO_FORMAT_META,
+  LYRICS_FONT_OPTIONS,
+  clampLyricsFontScale,
+  resolveLyricsFontFamily,
   type AudioFormat,
   type RoomSettings,
   type WorkerHealthStatus,
@@ -64,6 +67,17 @@ export const SettingsDialog = memo(function SettingsDialog({
   const formats: AudioFormat[] = ['flac', 'opus', 'wav'];
   const usedMb = cacheStats.totalBytes / (1024 * 1024);
   const pct = Math.min(100, Math.round((usedMb / Math.max(1, settings.indexedDbQuotaMb)) * 100));
+  const activeLyricsScale = clampLyricsFontScale(settings.lyricsFontScale);
+  const previewFontFamily = resolveLyricsFontFamily(
+    settings.lyricsFont,
+    settings.lyricsCustomFont
+  );
+  const scaleSliderStyle = {
+    '--control-value': String(Math.round(activeLyricsScale * 100)),
+    '--attr-min': '75',
+    '--attr-max': '165',
+    '--slider-fill-color': '#ff7a2f',
+  } as CSSProperties;
 
   return (
     <dialog
@@ -75,7 +89,7 @@ export const SettingsDialog = memo(function SettingsDialog({
       <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
         <h1 id={titleId} className="inline-flex items-center gap-2 font-display text-lg font-bold text-white">
           <Settings className="h-5 w-5 text-[#ff7a2f]" />
-          ตั้งค่าระบบ (Audio Format / AI 3-Tier / Cache)
+          ตั้งค่าห้อง (ฟอนต์ซับ / เสียง / AI / แคช)
         </h1>
         <button
           type="button"
@@ -88,10 +102,181 @@ export const SettingsDialog = memo(function SettingsDialog({
       </div>
 
       <div className="max-h-[78vh] space-y-5 overflow-y-auto p-5 text-sm">
-        {/* 1. Audio Format Selector (FLAC default + Replace Existing) */}
+        {/* 1. Per-Room Karaoke Subtitle Font & Size */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="inline-flex items-center gap-1.5 font-display text-xs font-bold uppercase tracking-wider text-[#ff8c3a]">
+              <Type className="h-3.5 w-3.5" />
+              1. ฟอนต์และขนาดเนื้อเพลงคาราโอเกะ (ประจำห้องนี้)
+            </h2>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({
+                  lyricsFont: 'plex_looped',
+                  lyricsCustomFont: '',
+                  lyricsFontScale: 1.0,
+                })
+              }
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] font-medium text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <RotateCcw className="h-3 w-3" />
+              รีเซ็ตค่าเริ่มต้น
+            </button>
+          </div>
+
+          {/* Live Karaoke Subtitle Preview */}
+          <div className="overflow-hidden rounded-xl border border-white/12 bg-gradient-to-b from-[#0b0e16] to-[#131722] px-4 py-3.5 text-center">
+            <p
+              style={{
+                fontFamily: previewFontFamily,
+                fontSize: `${(1.35 * activeLyricsScale).toFixed(3)}rem`,
+                textShadow: '0 2px 8px rgba(0,0,0,0.9)',
+              }}
+              className="font-bold leading-snug"
+            >
+              <span className="relative inline-block">
+                <span className="text-white/95">ตอนที่เราคบกันฉันรอตั้งนานเป็นชาติเลย</span>
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 text-[#ff8c3a]"
+                  style={{ clipPath: 'inset(0 52% 0 0)' }}
+                >
+                  ตอนที่เราคบกันฉันรอตั้งนานเป็นชาติเลย
+                </span>
+              </span>
+            </p>
+            <p
+              style={{
+                fontFamily: previewFontFamily,
+                fontSize: `${(0.88 * activeLyricsScale).toFixed(3)}rem`,
+              }}
+              className="mt-1 font-medium text-slate-300/90"
+            >
+              แฟนคนนั้น ที่เธอภูมิใจ
+            </p>
+          </div>
+
+          {/* Built-in Thai Fonts Grid */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {LYRICS_FONT_OPTIONS.map((opt) => {
+              const active = (settings.lyricsFont || 'plex_looped') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateSettings({ lyricsFont: opt.id })}
+                  className={`rounded-xl border px-3 py-2.5 text-left transition ${
+                    active
+                      ? 'border-[#ff5a1f] bg-[#ff5a1f]/15 text-white'
+                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white">{opt.label}</span>
+                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-300">
+                      {opt.tag}
+                    </span>
+                  </div>
+                  <div
+                    style={{ fontFamily: opt.cssFamily }}
+                    className="mt-1 truncate text-base font-bold text-amber-100/95"
+                  >
+                    {opt.sample}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Custom Local Font Name (Optional) */}
+          <div className="rounded-xl border border-white/10 bg-black/30 p-3">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label
+                htmlFor="settings-custom-lyric-font"
+                className="text-xs font-semibold text-slate-200"
+              >
+                ระบุชื่อฟอนต์เองจากเครื่องนี้ (ไม่บังคับ)
+              </label>
+              {settings.lyricsCustomFont && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ lyricsCustomFont: '' })}
+                  className="text-[11px] text-amber-300 hover:underline"
+                >
+                  ล้างชื่อฟอนต์เอง
+                </button>
+              )}
+            </div>
+            <input
+              id="settings-custom-lyric-font"
+              type="text"
+              value={settings.lyricsCustomFont || ''}
+              onChange={(e) => onUpdateSettings({ lyricsCustomFont: e.target.value })}
+              placeholder="เช่น TH Sarabun New, Angsana New, Cordia New, Prompt..."
+              className="w-full rounded-lg border border-white/12 bg-[#0d1018] px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-[#ff5a1f]/60 focus:outline-none"
+            />
+          </div>
+
+          {/* Per-Room Font Size Scale */}
+          <div className="rounded-xl border border-white/10 bg-black/30 p-3">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label
+                htmlFor="settings-lyric-size-slider"
+                className="text-xs font-semibold text-slate-200"
+              >
+                ขนาดซับเนื้อร้องของห้องนี้
+              </label>
+              <span className="font-mono-tech text-xs font-bold text-[#ff8c3a]">
+                {Math.round(activeLyricsScale * 100)}%
+              </span>
+            </div>
+            <input
+              id="settings-lyric-size-slider"
+              type="range"
+              min={75}
+              max={165}
+              step={5}
+              value={Math.round(activeLyricsScale * 100)}
+              onChange={(e) =>
+                onUpdateSettings({
+                  lyricsFontScale: clampLyricsFontScale(Number(e.target.value) / 100),
+                })
+              }
+              className="studio-slider"
+              style={scaleSliderStyle}
+            />
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {[
+                { label: 'เล็ก 85%', val: 0.85 },
+                { label: 'มาตรฐาน 100%', val: 1.0 },
+                { label: 'คาราโอเกะใหญ่ 120%', val: 1.2 },
+                { label: 'จอทีวีใหญ่ 140%', val: 1.4 },
+              ].map((preset) => {
+                const isSelected = Math.abs(activeLyricsScale - preset.val) < 0.02;
+                return (
+                  <button
+                    key={preset.val}
+                    type="button"
+                    onClick={() => onUpdateSettings({ lyricsFontScale: preset.val })}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                      isSelected
+                        ? 'bg-[#ff5a1f] text-white'
+                        : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* 2. Audio Format Selector (FLAC default + Replace Existing) */}
         <section className="space-y-2.5">
           <h2 className="font-display text-xs font-bold uppercase tracking-wider text-amber-300">
-            1. รูปแบบไฟล์เสียงที่เก็บบน Google Drive 5TB
+            2. รูปแบบไฟล์เสียงที่เก็บบน Google Drive 5TB
           </h2>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             {formats.map((fmt) => {
@@ -127,11 +312,11 @@ export const SettingsDialog = memo(function SettingsDialog({
           </label>
         </section>
 
-        {/* 2. 3-Tier AI Routing Status */}
+        {/* 3. 3-Tier AI Routing Status */}
         <section className="space-y-2.5">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-xs font-bold uppercase tracking-wider text-cyan-300">
-              2. สถานะระบบประมวลผล AI 3 ชั้น (Auto-Fallback)
+              3. สถานะระบบประมวลผล AI 3 ชั้น (Auto-Fallback)
             </h2>
             <button
               type="button"
@@ -288,11 +473,11 @@ export const SettingsDialog = memo(function SettingsDialog({
           </div>
         </section>
 
-        {/* 3. IndexedDB Cache on Host Tablet */}
+        {/* 4. IndexedDB Cache on Host Tablet */}
         <section className="space-y-2.5">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-xs font-bold uppercase tracking-wider text-emerald-300">
-              3. แคชในเครื่อง Tablet (IndexedDB — โหลดซ้ำ 0.1 วิ)
+              4. แคชในเครื่อง Tablet (IndexedDB — โหลดซ้ำ 0.1 วิ)
             </h2>
             <button
               type="button"
