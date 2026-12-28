@@ -250,6 +250,40 @@ export class KaraokeIndexedDbCache {
     }
   }
 
+  async updateStems(
+    canonicalKey: string,
+    patch: Partial<Record<StemName | 'backing_vocals', Blob>>
+  ): Promise<void> {
+    try {
+      const db = await openDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([STORE_NAME, META_STORE_NAME], 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const metaStore = tx.objectStore(META_STORE_NAME);
+        const req = store.get(canonicalKey);
+        req.onsuccess = () => {
+          const entry = req.result as CachedSongEntry | undefined;
+          if (entry && entry.stems) {
+            entry.stems = { ...entry.stems, ...patch };
+            entry.totalBytes =
+              entry.stems.vocals.size +
+              entry.stems.guitar.size +
+              entry.stems.drums.size +
+              entry.stems.others.size +
+              (entry.stems.backing_vocals?.size ?? 0);
+            entry.lastAccessedAt = Date.now();
+            store.put(entry);
+            metaStore.put(toMetaRecord(entry));
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // ignore IndexedDB update failures
+    }
+  }
+
   async delete(canonicalKey: string): Promise<void> {
     try {
       const db = await openDb();

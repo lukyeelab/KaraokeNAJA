@@ -1544,6 +1544,96 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
         self.assertEqual(parsed, [(2.5, 5.25), (12.346, 18.901)])
         self.assertEqual(worker_main._parse_banter_spans(None), [])
 
+    def test_convert_song_vocals_keeps_ai_vocals_pure_lead_and_emits_backing_track(self) -> None:
+        import json
+        import tempfile
+        from dataclasses import replace
+        from unittest import mock
+
+        from config import load_config
+        import rvc_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            applio_dir = root / "applio"
+            applio_dir.mkdir(parents=True, exist_ok=True)
+            (applio_dir / "core.py").write_text("# core", encoding="utf-8")
+
+            voices_dir = root / "voices"
+            vdir = voices_dir / "voice_test"
+            vdir.mkdir(parents=True, exist_ok=True)
+            (vdir / "model.pth").write_bytes(b"PTH")
+
+            cfg = replace(load_config(), applio_dir=applio_dir, voices_dir=voices_dir, temp_dir=root / "tmp")
+            vocals_in = root / "vocals.flac"
+            vocals_in.write_bytes(b"FAKE_IN")
+            out_path = root / "vocals_voice_v1.flac"
+            emit_lead = root / "upgrade" / "vocals.flac"
+            emit_backing = root / "upgrade" / "backing_vocals.flac"
+
+            def _fake_subproc_run(cmd, *args, **kwargs):
+                # vocal_splitter.py invocation -> create lead/backing files + print SPLIT_RESULT
+                if any("vocal_splitter.py" in str(c) for c in cmd):
+                    lo = Path(cmd[cmd.index("--lead-out") + 1])
+                    bo = Path(cmd[cmd.index("--backing-out") + 1])
+                    lo.parent.mkdir(parents=True, exist_ok=True)
+                    lo.write_bytes(b"LEAD_WAV")
+                    bo.write_bytes(b"BACKING_WAV")
+                    res_json = json.dumps({"ok": True, "backing_rms": 0.045, "fallback_used": False})
+                    return mock.Mock(returncode=0, stdout=f"SPLIT_RESULT: {res_json}\n", stderr="")
+                # FFmpeg commands -> touch output path (last arg)
+                dst = Path(cmd[-1])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(b"AUDIO_OUT")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            class _FakePopen:
+                def __init__(self, cmd, *args, **kwargs):
+                    out_wav = Path(cmd[cmd.index("--output-path") + 1])
+                    out_wav.parent.mkdir(parents=True, exist_ok=True)
+                    out_wav.write_bytes(b"RVC_RAW")
+                    self.stdout = iter(["INFER_DONE: sec=1.0\n"])
+
+                def wait(self):
+                    return 0
+
+            captured_mix_kwargs: dict = {}
+
+            def _fake_match_loudness(**kwargs):
+                captured_mix_kwargs.update(kwargs)
+                Path(kwargs["out_wav"]).write_bytes(b"FINAL_MIX")
+                return {"ok": True}
+
+            with mock.patch.object(rvc_engine, "_ensure_applio_prerequisites"), mock.patch.object(
+                rvc_engine, "_ensure_contentvec_safetensors"
+            ), mock.patch.object(
+                rvc_engine, "probe_duration_sec", return_value=10.0
+            ), mock.patch.object(
+                rvc_engine.subprocess, "run", side_effect=_fake_subproc_run
+            ), mock.patch.object(
+                rvc_engine.subprocess, "Popen", side_effect=_FakePopen
+            ), mock.patch.object(
+                rvc_engine, "match_vocal_loudness_and_mix", side_effect=_fake_match_loudness
+            ):
+                rvc_engine.convert_song_vocals_sync(
+                    config=cfg,
+                    vocals_input_path=vocals_in,
+                    output_path=out_path,
+                    voice_id="voice_test",
+                    audio_format="flac",
+                    separate_backing_vocals=True,
+                    mix_backing_into_output=False,
+                    emit_lead_out=emit_lead,
+                    emit_backing_out=emit_backing,
+                )
+
+            # AI VOCALS must NOT have original backing vocals mixed inside it!
+            self.assertIsNone(captured_mix_kwargs.get("backing_wav"))
+            # Split Lead & Backing tracks must both be emitted for 5-stem promotion!
+            self.assertTrue(emit_lead.exists())
+            self.assertTrue(emit_backing.exists())
+            self.assertTrue(out_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

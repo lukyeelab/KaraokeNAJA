@@ -976,6 +976,9 @@ def convert_song_vocals_sync(
     backing_vocals_gain: float = 0.92,
     lead_split_cache_dir: Path | None = None,
     banter_spans: list[tuple[float, float]] | None = None,
+    mix_backing_into_output: bool = True,
+    emit_lead_out: Path | None = None,
+    emit_backing_out: Path | None = None,
 ) -> Path:
     """Converts a full separated vocals stem into the target RVC v2 voice model.
 
@@ -1053,7 +1056,19 @@ def convert_song_vocals_sync(
             cached_back = lead_split_cache_dir / "backing_vocals.flac" if lead_split_cache_dir else None
             if cached_lead and cached_back and cached_lead.exists() and cached_back.exists():
                 rvc_source_path = cached_lead
-                backing_wav_path = cached_back
+                has_real_backing = True
+                try:
+                    import numpy as np
+                    import soundfile as sf
+
+                    b_data, _ = sf.read(str(cached_back), dtype="float32")
+                    if b_data.ndim > 1:
+                        b_data = b_data.mean(axis=1)
+                    b_rms = float(np.sqrt(np.mean(b_data**2) + 1e-12)) if len(b_data) > 0 else 0.0
+                    has_real_backing = b_rms >= 0.0025
+                except Exception:
+                    has_real_backing = cached_back.stat().st_size > 1000
+                backing_wav_path = cached_back if has_real_backing else None
             else:
                 _report("กำลังแยกเสียงร้องหลักออกจากเสียงคอรัส (UVR Karaoke)...")
                 split_lead = cached_lead if cached_lead else (work_dir / "lead_vocals.wav")
@@ -1084,11 +1099,22 @@ def convert_song_vocals_sync(
                     timeout=300,
                 )
                 if split_res.returncode == 0 and split_lead.exists() and split_back.exists():
+                    split_info: dict[str, Any] = {}
                     for ln in (split_res.stdout or "").splitlines():
                         if ln.startswith("SPLIT_RESULT:"):
                             print(f"[RVC] {ln}", flush=True)
-                    rvc_source_path = split_lead
-                    backing_wav_path = split_back
+                            try:
+                                split_info = json.loads(ln.split("SPLIT_RESULT:", 1)[1].strip())
+                            except Exception:
+                                split_info = {}
+                    fallback_used = bool(split_info.get("fallback_used", False))
+                    backing_rms = float(split_info.get("backing_rms") or 0.0)
+                    has_real_backing = (not fallback_used) and (
+                        backing_rms >= 0.0025 or ("backing_rms" not in split_info)
+                    )
+                    if not fallback_used:
+                        rvc_source_path = split_lead
+                    backing_wav_path = split_back if has_real_backing else None
                 else:
                     print(
                         f"[WARN] UVR Lead/Backing split skipped (using full vocals): "
@@ -1096,6 +1122,37 @@ def convert_song_vocals_sync(
                         file=sys.stderr,
                         flush=True,
                     )
+
+            # Optionally export split Lead + Backing stems so legacy 4-stem songs auto-upgrade to 5-stem!
+            if backing_wav_path is not None and emit_lead_out is not None and emit_backing_out is not None:
+                ff_args_emit = FORMAT_SPEC[audio_format]["ffmpeg_args"]
+                for src_p, dst_p in ((rvc_source_path, emit_lead_out), (backing_wav_path, emit_backing_out)):
+                    dst_p.parent.mkdir(parents=True, exist_ok=True)
+                    emit_res = subprocess.run(
+                        [
+                            ffmpeg,
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            str(src_p),
+                            "-ar",
+                            "44100",
+                            "-ac",
+                            "2",
+                            *ff_args_emit,
+                            str(dst_p),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if emit_res.returncode != 0:
+                        try:
+                            dst_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
         # Convert RVC input (Lead Vocals if split, else full vocals) to clean 44.1kHz mono WAV
         res_in = subprocess.run(
@@ -1237,12 +1294,12 @@ def convert_song_vocals_sync(
         if res_fx.returncode != 0 or not rvc_processed_wav.exists():
             raise RuntimeError(f"FFmpeg lead FX failed: {res_fx.stderr.strip()[:300]}")
 
-        # Match loudness & phrase dynamics to original singer + remix original stereo backing chorus
+        # Match loudness & phrase dynamics to original singer (keep AI VOCALS 100% pure lead when backing is its own 5th track)
         loud_metrics = match_vocal_loudness_and_mix(
             ref_lead_wav=in_wav,
             rvc_lead_wav=rvc_processed_wav,
             out_wav=final_mixed_wav,
-            backing_wav=backing_wav_path,
+            backing_wav=backing_wav_path if mix_backing_into_output else None,
             full_orig_wav=orig_full_wav,
             match_loudness=match_loudness,
             backing_gain=backing_vocals_gain,

@@ -2143,170 +2143,225 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
         converted_path: Path,
         mime_type: str,
         voice_name: str,
+        promoted_lead_path: Path | None = None,
+        promoted_backing_path: Path | None = None,
+        upgrade_cleanup_dir: Path | None = None,
     ) -> None:
-        """Uploads converted vocals FLAC + mixed 320k MP3 to Google Drive without blocking playback."""
-        if not (config.gas_webapp_url and config.gas_shared_secret):
-            return
-        file_id = ""
-        local_only = False
-        full_cover_drive: dict = {}
-
+        """Uploads converted vocals FLAC + optional upgraded lead/backing stems + mixed 320k MP3 to Google Drive."""
         try:
+            if not (config.gas_webapp_url and config.gas_shared_secret):
+                return
+            file_id = ""
+            local_only = False
+            full_cover_drive: dict = {}
+            uploaded_promoted: dict[str, dict] = {}
             folder_label = (
                 f"{req.title} - {req.artist}".strip(" -") if req.artist else req.title
             )
-            session_url = await asyncio.to_thread(
-                init_resumable_session,
-                config,
-                req.canonical_key,
-                f"vocals_voice_{cover_id}",
-                converted_path,
-                mime_type,
-                folder_label,
-            )
-            up_meta = await asyncio.to_thread(
-                upload_file_in_chunks, converted_path, session_url, mime_type
-            )
-            file_id = str(up_meta.get("fileId") or "")
-        except Exception as drive_exc:
-            local_only = True
-            print(
-                f"[WARN] Voice cover Drive upload failed (serving from local cache): {drive_exc}",
-                file=sys.stderr,
-                flush=True,
-            )
 
-        mix_tmp_dir = config.temp_dir / f"cover_mix_{uuid.uuid4().hex[:8]}"
-        try:
-            ext = FORMAT_SPEC[req.audio_format]["ext"]
-            latest_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id) or pre_df
-            inst_map: dict[str, Path] = {}
-            for s in ("guitar", "drums", "others"):
-                lp = _local_stem_path(req.canonical_key, req.audio_format, s)
-                if lp.exists():
-                    inst_map[s] = lp
-                    continue
-                sfid = _get_drive_stem_file_id(latest_df, req.audio_format, s)
-                if sfid:
-                    mix_tmp_dir.mkdir(parents=True, exist_ok=True)
-                    tp = mix_tmp_dir / f"{s}.{ext}"
-                    await asyncio.to_thread(
-                        download_song_stem_from_drive, config, sfid, tp
-                    )
-                    inst_map[s] = tp
-
-            backing_mix_path: Path | None = None
-            if already_lead_split:
-                bp_local = _local_stem_path(req.canonical_key, req.audio_format, "backing_vocals")
-                if bp_local.exists():
-                    backing_mix_path = bp_local
-                else:
-                    bfid = _get_drive_stem_file_id(latest_df, req.audio_format, "backing_vocals")
-                    if bfid:
-                        mix_tmp_dir.mkdir(parents=True, exist_ok=True)
-                        tp_b = mix_tmp_dir / f"backing_vocals.{ext}"
-                        try:
-                            await asyncio.to_thread(
-                                download_song_stem_from_drive, config, bfid, tp_b
-                            )
-                            backing_mix_path = tp_b
-                        except Exception:
-                            backing_mix_path = None
-
-            if len(inst_map) == 3:
-                mix_tmp_dir.mkdir(parents=True, exist_ok=True)
-                safe_key = _safe_key(req.canonical_key)
-                mp3_file = mix_tmp_dir / f"{safe_key}_{cover_id}_cover.mp3"
-                await asyncio.to_thread(
-                    mix_full_cover_sync,
-                    converted_path,
-                    inst_map["guitar"],
-                    inst_map["drums"],
-                    inst_map["others"],
-                    mp3_file,
-                    "mp3",
-                    backing_mix_path,
-                )
-                version_tag = f"v{version_num}, pitch {int(req.pitch_shift):+d}"
-                full_cover_drive = await asyncio.to_thread(
-                    upload_voice_cover_to_drive,
+            try:
+                session_url = await asyncio.to_thread(
+                    init_resumable_session,
                     config,
-                    vid,
-                    voice_name,
-                    mp3_file,
-                    req.title or req.canonical_key,
-                    req.artist or "",
-                    version_tag,
+                    req.canonical_key,
+                    f"vocals_voice_{cover_id}",
+                    converted_path,
+                    mime_type,
+                    folder_label,
                 )
-        except Exception as cover_exc:
-            print(
-                f"[WARN] Full MP3 cover upload to _VoiceCovers skipped: {cover_exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-        finally:
-            shutil.rmtree(mix_tmp_dir, ignore_errors=True)
+                up_meta = await asyncio.to_thread(
+                    upload_file_in_chunks, converted_path, session_url, mime_type
+                )
+                file_id = str(up_meta.get("fileId") or "")
+            except Exception as drive_exc:
+                local_only = True
+                print(
+                    f"[WARN] Voice cover Drive upload failed (serving from local cache): {drive_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
-        uploaded_cleanly = bool(file_id) and not local_only
-        supabase_updated = False
-        try:
-            existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
-            voice_covers = dict(existing_df.get("voiceCovers") or {})
-            # Do not resurrect this cover if the user deleted it while Drive upload was running
-            if cover_id not in voice_covers:
-                return
-            cur_entry = dict(voice_covers.get(cover_id) or {})
-            cur_entry.update(
-                {
-                    "coverId": cover_id,
-                    "version": version_num,
-                    "voiceId": vid,
-                    "voiceName": voice_name,
-                    "pitchShift": int(req.pitch_shift),
-                    "indexRate": float(req.index_rate),
-                    "addStudioReverb": bool(req.add_studio_reverb),
-                    "separateBackingVocals": bool(req.separate_backing_vocals),
-                    "matchLoudness": bool(req.match_loudness),
-                    "banterMutedCount": len(banter_spans),
-                    "createdAt": cur_entry.get("createdAt") or created_at_iso,
-                    "fileId": file_id or cur_entry.get("fileId", ""),
-                    "name": converted_path.name,
-                    "bytes": converted_path.stat().st_size,
-                    "mimeType": mime_type,
-                    "localCached": bool(config.keep_local_stem_cache or not uploaded_cleanly),
-                    "localOnly": local_only,
-                    "audioFormat": req.audio_format,
-                }
-            )
-            if full_cover_drive:
+            # Upload promoted clean Lead `vocals` + 5th `backing_vocals` track for legacy 4-stem songs!
+            if (
+                promoted_lead_path is not None
+                and promoted_backing_path is not None
+                and promoted_lead_path.exists()
+                and promoted_backing_path.exists()
+            ):
+                try:
+                    uploaded_promoted = await asyncio.to_thread(
+                        upload_stems_to_drive,
+                        config,
+                        req.canonical_key,
+                        {
+                            "vocals": promoted_lead_path,
+                            "backing_vocals": promoted_backing_path,
+                        },
+                        req.audio_format,
+                        folder_label,
+                    )
+                    print(
+                        f"[5-stem-upgrade] Uploaded clean lead vocals + backing_vocals to Drive for {req.canonical_key}",
+                        flush=True,
+                    )
+                except Exception as prom_exc:
+                    print(
+                        f"[WARN] Promoted backing_vocals Drive upload failed: {prom_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            mix_tmp_dir = config.temp_dir / f"cover_mix_{uuid.uuid4().hex[:8]}"
+            try:
+                ext = FORMAT_SPEC[req.audio_format]["ext"]
+                latest_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id) or pre_df
+                inst_map: dict[str, Path] = {}
+                for s in ("guitar", "drums", "others"):
+                    lp = _local_stem_path(req.canonical_key, req.audio_format, s)
+                    if lp.exists():
+                        inst_map[s] = lp
+                        continue
+                    sfid = _get_drive_stem_file_id(latest_df, req.audio_format, s)
+                    if sfid:
+                        mix_tmp_dir.mkdir(parents=True, exist_ok=True)
+                        tp = mix_tmp_dir / f"{s}.{ext}"
+                        await asyncio.to_thread(
+                            download_song_stem_from_drive, config, sfid, tp
+                        )
+                        inst_map[s] = tp
+
+                backing_mix_path: Path | None = None
+                if promoted_backing_path is not None and promoted_backing_path.exists():
+                    backing_mix_path = promoted_backing_path
+                elif already_lead_split or uploaded_promoted.get("backing_vocals"):
+                    bp_local = _local_stem_path(req.canonical_key, req.audio_format, "backing_vocals")
+                    if bp_local.exists():
+                        backing_mix_path = bp_local
+                    else:
+                        bfid = _get_drive_stem_file_id(latest_df, req.audio_format, "backing_vocals")
+                        if bfid:
+                            mix_tmp_dir.mkdir(parents=True, exist_ok=True)
+                            tp_b = mix_tmp_dir / f"backing_vocals.{ext}"
+                            try:
+                                await asyncio.to_thread(
+                                    download_song_stem_from_drive, config, bfid, tp_b
+                                )
+                                backing_mix_path = tp_b
+                            except Exception:
+                                backing_mix_path = None
+
+                if len(inst_map) == 3:
+                    mix_tmp_dir.mkdir(parents=True, exist_ok=True)
+                    safe_key = _safe_key(req.canonical_key)
+                    mp3_file = mix_tmp_dir / f"{safe_key}_{cover_id}_cover.mp3"
+                    await asyncio.to_thread(
+                        mix_full_cover_sync,
+                        converted_path,
+                        inst_map["guitar"],
+                        inst_map["drums"],
+                        inst_map["others"],
+                        mp3_file,
+                        "mp3",
+                        backing_mix_path,
+                    )
+                    version_tag = f"v{version_num}, pitch {int(req.pitch_shift):+d}"
+                    full_cover_drive = await asyncio.to_thread(
+                        upload_voice_cover_to_drive,
+                        config,
+                        vid,
+                        voice_name,
+                        mp3_file,
+                        req.title or req.canonical_key,
+                        req.artist or "",
+                        version_tag,
+                    )
+            except Exception as cover_exc:
+                print(
+                    f"[WARN] Full MP3 cover upload to _VoiceCovers skipped: {cover_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            finally:
+                shutil.rmtree(mix_tmp_dir, ignore_errors=True)
+
+            uploaded_cleanly = bool(file_id) and not local_only
+            supabase_updated = False
+            try:
+                existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
+                voice_covers = dict(existing_df.get("voiceCovers") or {})
+                # Do not resurrect this cover if the user deleted it while Drive upload was running
+                if cover_id not in voice_covers:
+                    return
+                cur_entry = dict(voice_covers.get(cover_id) or {})
                 cur_entry.update(
                     {
-                        "fullCoverFileId": full_cover_drive.get("fileId", ""),
-                        "fullCoverUrl": full_cover_drive.get("fileUrl", ""),
-                        "fullCoverName": full_cover_drive.get("name", ""),
-                        "fullCoverFolderUrl": full_cover_drive.get("folderUrl", ""),
+                        "coverId": cover_id,
+                        "version": version_num,
+                        "voiceId": vid,
+                        "voiceName": voice_name,
+                        "pitchShift": int(req.pitch_shift),
+                        "indexRate": float(req.index_rate),
+                        "addStudioReverb": bool(req.add_studio_reverb),
+                        "separateBackingVocals": bool(req.separate_backing_vocals),
+                        "matchLoudness": bool(req.match_loudness),
+                        "banterMutedCount": len(banter_spans),
+                        "createdAt": cur_entry.get("createdAt") or created_at_iso,
+                        "fileId": file_id or cur_entry.get("fileId", ""),
+                        "name": converted_path.name,
+                        "bytes": converted_path.stat().st_size,
+                        "mimeType": mime_type,
+                        "localCached": bool(config.keep_local_stem_cache or not uploaded_cleanly),
+                        "localOnly": local_only,
+                        "audioFormat": req.audio_format,
                     }
                 )
-            voice_covers[cover_id] = cur_entry
-            await asyncio.to_thread(
-                _update_supabase_song,
-                req.song_id,
-                {"drive_files": {**existing_df, "voiceCovers": voice_covers}},
-            )
-            supabase_updated = True
-        except Exception as supa_exc:
-            print(f"[WARN] Supabase update after background Drive upload failed: {supa_exc}", file=sys.stderr, flush=True)
+                if full_cover_drive:
+                    cur_entry.update(
+                        {
+                            "fullCoverFileId": full_cover_drive.get("fileId", ""),
+                            "fullCoverUrl": full_cover_drive.get("fileUrl", ""),
+                            "fullCoverName": full_cover_drive.get("name", ""),
+                            "fullCoverFolderUrl": full_cover_drive.get("folderUrl", ""),
+                        }
+                    )
+                voice_covers[cover_id] = cur_entry
+                next_df: dict = {**existing_df, "voiceCovers": voice_covers}
+                if uploaded_promoted:
+                    fmts = dict(existing_df.get("formats") or {})
+                    cur_fmt_map = dict(fmts.get(req.audio_format) or {})
+                    for s_key, s_meta in uploaded_promoted.items():
+                        next_df[s_key] = s_meta
+                        cur_fmt_map[s_key] = s_meta
+                    fmts[req.audio_format] = cur_fmt_map
+                    next_df["formats"] = fmts
+                    next_df["leadSplitDone"] = True
+                await asyncio.to_thread(
+                    _update_supabase_song,
+                    req.song_id,
+                    {"drive_files": next_df},
+                )
+                supabase_updated = True
+            except Exception as supa_exc:
+                print(f"[WARN] Supabase update after background Drive upload failed: {supa_exc}", file=sys.stderr, flush=True)
 
-        # After confirmed Drive upload + Supabase fileId save, wait 15s grace period for any in-flight Host playback
-        # then delete local converted voice track to keep PC disk space clean.
-        if uploaded_cleanly and supabase_updated and not config.keep_local_stem_cache:
-            await asyncio.sleep(15.0)
-            try:
-                if converted_path.exists():
-                    converted_path.unlink()
-                _prune_empty_dirs(converted_path.parent, config.stems_cache_dir)
-            except OSError:
-                pass
+            # After confirmed Drive upload + Supabase fileId save, wait 15s grace period for any in-flight Host playback
+            # then delete local converted voice track (and promoted local lead/backing copies) to keep PC disk clean.
+            if uploaded_cleanly and supabase_updated and not config.keep_local_stem_cache:
+                await asyncio.sleep(15.0)
+                try:
+                    if converted_path.exists():
+                        converted_path.unlink()
+                    if uploaded_promoted:
+                        for s_key in ("vocals", "backing_vocals"):
+                            lp = _local_stem_path(req.canonical_key, req.audio_format, s_key)
+                            if lp.exists():
+                                lp.unlink()
+                    _prune_empty_dirs(converted_path.parent, config.stems_cache_dir)
+                except OSError:
+                    pass
+        finally:
+            if upgrade_cleanup_dir is not None:
+                shutil.rmtree(upgrade_cleanup_dir, ignore_errors=True)
 
     # Set active conversion state synchronously BEFORE returning 202 so immediate GET /voices
     # polling on Vercel never races with the background task startup!
@@ -2320,6 +2375,10 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
         converted_ok = False
         mime_type = FORMAT_SPEC[req.audio_format]["mime"]
         voice_name = str(voice_meta.get("name") or vid)
+        ext = FORMAT_SPEC[req.audio_format]["ext"]
+        upgrade_dir: Path | None = None
+        promoted_lead: Path | None = None
+        promoted_backing: Path | None = None
 
         def _on_progress(stage_msg: str) -> None:
             voice_jobs_state["converting_stage"] = f"[v{version_num}] {stage_msg}"
@@ -2333,6 +2392,15 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                         convert_tmp_dir = config.temp_dir / f"rvc_src_{uuid.uuid4().hex[:8]}"
                         convert_tmp_dir.mkdir(parents=True, exist_ok=True)
                     lead_split_dir = convert_tmp_dir / "lead_split"
+
+                emit_lead_path: Path | None = None
+                emit_backing_path: Path | None = None
+                if effective_separate_backing:
+                    upgrade_dir = config.temp_dir / f"rvc_upgrade_{uuid.uuid4().hex[:8]}"
+                    upgrade_dir.mkdir(parents=True, exist_ok=True)
+                    emit_lead_path = upgrade_dir / f"vocals.{ext}"
+                    emit_backing_path = upgrade_dir / f"backing_vocals.{ext}"
+
                 await asyncio.to_thread(
                     convert_song_vocals_sync,
                     config,
@@ -2351,7 +2419,36 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     0.92,
                     lead_split_dir,
                     banter_spans or None,
+                    False,
+                    emit_lead_path,
+                    emit_backing_path,
                 )
+
+                # If UVR split an older 4-stem song into Lead + Backing, promote them immediately so Host gets Track 5 BACKING!
+                promoted_meta: dict[str, dict] = {}
+                if (
+                    emit_lead_path is not None
+                    and emit_backing_path is not None
+                    and emit_lead_path.exists()
+                    and emit_backing_path.exists()
+                ):
+                    promoted_lead = emit_lead_path
+                    promoted_backing = emit_backing_path
+                    saved_local = await asyncio.to_thread(
+                        _persist_local_stems,
+                        req.canonical_key,
+                        req.audio_format,
+                        {"vocals": emit_lead_path, "backing_vocals": emit_backing_path},
+                    )
+                    if "backing_vocals" in saved_local:
+                        bp = saved_local["backing_vocals"]
+                        promoted_meta["backing_vocals"] = {
+                            "fileId": "",
+                            "name": bp.name,
+                            "bytes": bp.stat().st_size,
+                            "mimeType": mime_type,
+                            "localOnly": True,
+                        }
 
                 # Unlock Host playback immediately using local cache (Drive upload runs async below)
                 existing_df = await asyncio.to_thread(_get_existing_drive_files, req.song_id)
@@ -2376,10 +2473,19 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
                     "localOnly": False,
                     "audioFormat": req.audio_format,
                 }
+                immediate_df: dict = {**existing_df, "voiceCovers": voice_covers}
+                if promoted_meta:
+                    fmts = dict(existing_df.get("formats") or {})
+                    cur_fmt_map = dict(fmts.get(req.audio_format) or {})
+                    immediate_df["backing_vocals"] = promoted_meta["backing_vocals"]
+                    cur_fmt_map["backing_vocals"] = promoted_meta["backing_vocals"]
+                    fmts[req.audio_format] = cur_fmt_map
+                    immediate_df["formats"] = fmts
+                    immediate_df["leadSplitDone"] = True
                 await asyncio.to_thread(
                     _update_supabase_song,
                     req.song_id,
-                    {"drive_files": {**existing_df, "voiceCovers": voice_covers}},
+                    {"drive_files": immediate_df},
                 )
                 converted_ok = True
             except Exception as exc:
@@ -2388,12 +2494,23 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
             finally:
                 if convert_tmp_dir is not None:
                     shutil.rmtree(convert_tmp_dir, ignore_errors=True)
+                if not converted_ok and upgrade_dir is not None:
+                    shutil.rmtree(upgrade_dir, ignore_errors=True)
                 voice_jobs_state["converting_song_id"] = None
                 voice_jobs_state["converting_voice_id"] = None
                 voice_jobs_state["converting_stage"] = None
 
         if converted_ok:
-            asyncio.create_task(_upload_voice_cover_drive_bg(out_path, mime_type, voice_name))
+            asyncio.create_task(
+                _upload_voice_cover_drive_bg(
+                    out_path,
+                    mime_type,
+                    voice_name,
+                    promoted_lead,
+                    promoted_backing,
+                    upgrade_dir,
+                )
+            )
 
     asyncio.create_task(_run_convert_bg())
     return {

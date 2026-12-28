@@ -80,6 +80,7 @@ function fingerprintQueueItem(item: QueueItem | null): string {
     s.errorMessage || '',
     df?.vocals?.fileId || '',
     df?.backing_vocals?.fileId || '',
+    df?.backing_vocals?.localOnly ? '1' : '0',
     df?.leadSplitDone ? '1' : '0',
     df?.localCached ? '1' : '0',
     df?.vocals?.localOnly ? '1' : '0',
@@ -136,6 +137,7 @@ export default function HostStagePage() {
   const activeQueueItemIdRef = useRef<string | null>(null);
   const loadedStemsKeyRef = useRef<string | null>(null);
   const loadingStemsKeyRef = useRef<string | null>(null);
+  const backingUpgradedKeyRef = useRef<string | null>(null);
   const pendingUnloadPromiseRef = useRef<Promise<void> | null>(null);
   const fetchedSubtitlesKeyRef = useRef<string | null>(null);
   const syncSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -928,6 +930,14 @@ export default function HostStagePage() {
   const playingSongId = playingSongRecord?.id ?? null;
   const playingCanonicalKey = playingSongRecord?.canonicalKey ?? null;
   const playingAudioFormat = playingSongRecord?.audioFormat ?? null;
+  const playingBackingMeta =
+    playingSongRecord && playingAudioFormat
+      ? playingSongRecord.driveFiles?.formats?.[playingAudioFormat]?.backing_vocals ??
+        playingSongRecord.driveFiles?.backing_vocals
+      : undefined;
+  const playingBackingKey = playingBackingMeta
+    ? playingBackingMeta.fileId || (playingBackingMeta.localOnly ? 'local' : '')
+    : '';
   const playingHasRemoteStems = Boolean(
     playingSongRecord &&
       playingSongRecord.status === 'ready' &&
@@ -951,6 +961,7 @@ export default function HostStagePage() {
     activeQueueItemIdRef.current = playingId;
     loadedStemsKeyRef.current = null;
     loadingStemsKeyRef.current = null;
+    backingUpgradedKeyRef.current = null;
     fetchedSubtitlesKeyRef.current = null;
     originalVocalsBlobRef.current = null;
     voiceVocalBlobsRef.current.clear();
@@ -1389,6 +1400,99 @@ export default function HostStagePage() {
     refreshCacheStats,
     showToast,
     syncEngineSnapshot,
+  ]);
+
+  // 4.5) Hot-upgrade a playing 4-stem song to 5-stem live when RVC splits & promotes `backing_vocals`
+  useEffect(() => {
+    if (
+      !playingId ||
+      !playingCanonicalKey ||
+      !playingAudioFormat ||
+      !playingBackingKey ||
+      !engineLoaded ||
+      hasBackingVocalLoaded ||
+      !engineRef.current
+    ) {
+      return;
+    }
+    const upKey = `${playingId}:${playingCanonicalKey}:${playingAudioFormat}:${playingBackingKey}`;
+    if (backingUpgradedKeyRef.current === upKey) return;
+    backingUpgradedKeyRef.current = upKey;
+
+    const song = playingRef.current?.song as SongRecord | undefined;
+    if (!song) return;
+    const fmtMap = song.driveFiles?.formats?.[playingAudioFormat];
+    const backingMeta = fmtMap?.backing_vocals ?? song.driveFiles?.backing_vocals;
+    const vocalsMeta = fmtMap?.vocals ?? song.driveFiles?.vocals;
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
+        const backingBlob = await adapter.downloadStemViaProxy(
+          {
+            canonicalKey: playingCanonicalKey,
+            format: playingAudioFormat,
+            stem: 'backing_vocals',
+            fileId: backingMeta?.fileId || undefined,
+          },
+          hostToken
+        );
+        if (cancelled || activeQueueItemIdRef.current !== playingId || !engineRef.current) return;
+
+        await engineRef.current.setBackingVocalBlob(backingBlob);
+        const stemPatch: Partial<Record<StemName | 'backing_vocals', Blob>> = {
+          backing_vocals: backingBlob,
+        };
+
+        // Also refresh lead-only `vocals` stem so original vocals doesn't double the backing track
+        if (song.driveFiles?.leadSplitDone) {
+          try {
+            const cleanLeadBlob = await adapter.downloadStemViaProxy(
+              {
+                canonicalKey: playingCanonicalKey,
+                format: playingAudioFormat,
+                stem: 'vocals',
+                fileId: vocalsMeta?.fileId || undefined,
+              },
+              hostToken
+            );
+            if (!cancelled && activeQueueItemIdRef.current === playingId && engineRef.current) {
+              originalVocalsBlobRef.current = cleanLeadBlob;
+              await engineRef.current.replaceStemBlob('vocals', cleanLeadBlob);
+              stemPatch.vocals = cleanLeadBlob;
+            }
+          } catch {
+            // Keep existing vocals buffer if clean lead isn't available yet
+          }
+        }
+
+        await karaokeCache.updateStems(playingCanonicalKey, stemPatch);
+        if (!cancelled && activeQueueItemIdRef.current === playingId) {
+          syncEngineSnapshot();
+          showToast('แยกแทร็กเสียงคอรัส (BACKING) เพิ่มเข้ามิกเซอร์แล้ว!');
+        }
+      } catch {
+        if (backingUpgradedKeyRef.current === upKey) {
+          backingUpgradedKeyRef.current = null;
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    playingId,
+    playingCanonicalKey,
+    playingAudioFormat,
+    playingBackingKey,
+    engineLoaded,
+    hasBackingVocalLoaded,
+    roomCode,
+    hostToken,
+    syncEngineSnapshot,
+    showToast,
   ]);
 
   const handleUpdateSettings = useCallback(

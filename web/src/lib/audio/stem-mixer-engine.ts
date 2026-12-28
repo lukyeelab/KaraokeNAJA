@@ -382,6 +382,43 @@ export class StemMixerEngine {
     });
   }
 
+  /**
+   * Hot-loads a newly separated `backing_vocals` (chorus/harmony) track onto the dedicated
+   * BACKING channel while playing — used when an older 4-stem song auto-upgrades to 5-stem.
+   */
+  setBackingVocalBlob(blob: Blob): Promise<MixerEngineState> {
+    const gen = this.loadGeneration;
+    return this.enqueueOp(async () => {
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
+      }
+      const ctx = this.getAudioContext();
+      const decoded = await this.decodeBlobToBuffer(ctx, blob);
+      if (this.disposed || gen !== this.loadGeneration) {
+        return this.getState();
+      }
+
+      this.buffers.backing_vocals = decoded;
+      this.durationSec = Math.max(this.durationSec, decoded.duration);
+
+      if (this.isPlaying && this.backend !== 'idle') {
+        const resumePos = this.getRawSourceTime();
+        const startAt = ctx.currentTime + 0.02;
+        this.anchorInputSec = resumePos;
+        this.anchorCtxTime = startAt;
+        this.stopActiveSources();
+        this.startActiveSources(startAt, resumePos);
+      }
+
+      if (this.levels.backing_vocals === 0) {
+        this.levels.backing_vocals = 100;
+      }
+      this.muted.backing_vocals = false;
+      this.applyGains();
+      return this.getState();
+    });
+  }
+
   clearAiVocal(): Promise<MixerEngineState> {
     return this.enqueueOp(async () => {
       const src = this.activeSources.ai_vocals;
