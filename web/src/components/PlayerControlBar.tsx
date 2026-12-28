@@ -379,7 +379,7 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                 <span className="truncate">{artist || 'BandBox Karaoke'}</span>
                 {hasAudioLoaded && mode === 'stem_ai' && (
                   <span className="hidden shrink-0 rounded bg-white/8 px-1.5 py-0.5 font-mono-tech text-xs text-emerald-300 md:inline">
-                    4-CH AI
+                    5-CH AI
                   </span>
                 )}
               </div>
@@ -433,7 +433,7 @@ export const PlayerControlBar = memo(function PlayerControlBar({
               type="button"
               aria-pressed={mixerOpen}
               onClick={onToggleMixer}
-              title="เปิด/ปิดมิกเซอร์ 4+1 แทร็ก, คีย์ และความเร็ว (คีย์ลัด X)"
+              title="เปิด/ปิดมิกเซอร์ 5+1 แทร็ก, คีย์ และความเร็ว (คีย์ลัด X)"
               className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
                 mixerOpen
                   ? 'bg-fuchsia-500/25 text-fuchsia-200 ring-1 ring-fuchsia-400/50'

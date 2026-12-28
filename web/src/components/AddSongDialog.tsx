@@ -439,7 +439,7 @@ export function AddSongDialog({
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="h-4 w-4 text-emerald-300" />
                 <p className="text-xs font-bold text-emerald-200 sm:text-sm">
-                  คลังเพลงที่แยก 4 แทร็กพร้อมร้องทันที ({readyTotal} เพลง)
+                  คลังเพลงที่แยก 5 แทร็กพร้อมร้องทันที ({readyTotal} เพลง)
                 </p>
               </div>
               <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-white/15 bg-black/35 px-2.5 py-1 text-xs text-slate-200">

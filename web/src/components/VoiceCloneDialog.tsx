@@ -750,7 +750,7 @@ export function VoiceCloneDialog({
           : isConvertingOtherSong
             ? 'กำลังสร้างเสียงโคลนเพลงอื่นอยู่ กรุณารอให้เสร็จก่อนครับ'
             : !hasStemsReady
-              ? `เพลงนี้ยังแยก 4 แทร็กไม่เสร็จ (สถานะ: ${playingSong.status}) — กดปุ่มแยก 4 แทร็กก่อนแล้วค่อยแปลงเสียงครับ`
+              ? `เพลงนี้ยังแยก 5 แทร็กไม่เสร็จ (สถานะ: ${playingSong.status}) — กดปุ่มแยก 5 แทร็กก่อนแล้วค่อยแปลงเสียงครับ`
               : null;
 
   return (
@@ -850,7 +850,7 @@ export function VoiceCloneDialog({
               {missingRvcPackages.length > 0 ? `• ขาดแพ็กเกจ: ${missingRvcPackages.join(', ')}` : ''}
             </div>
             <div className="mt-1 text-amber-100/90">
-              เครื่องนี้ช่วยแยก 4 แทร็กได้ตามปกติครับ — ส่วนการโคลนเสียง ระบบจะสลับไปใช้เครื่องที่มี RVC/Applio ให้อัตโนมัติเมื่อเครื่องนั้นออนไลน์อยู่
+              เครื่องนี้ช่วยแยก 5 แทร็กได้ตามปกติครับ — ส่วนการโคลนเสียง ระบบจะสลับไปใช้เครื่องที่มี RVC/Applio ให้อัตโนมัติเมื่อเครื่องนั้นออนไลน์อยู่
             </div>
           </div>
         )}
@@ -868,7 +868,7 @@ export function VoiceCloneDialog({
                   <p className="text-xs text-slate-300">
                     {playingSong
                       ? `${playingSong.title}${playingSong.artist ? ` • ${playingSong.artist}` : ''}`
-                      : 'ยังไม่ได้เปิดเพลง — เลือกเพลงจากคิวและแยก 4 แทร็กก่อนครับ'}
+                      : 'ยังไม่ได้เปิดเพลง — เลือกเพลงจากคิวและแยก 5 แทร็กก่อนครับ'}
                   </p>
                 </div>
                 {(isConvertingThisSong || isConvertingOtherSong) && (

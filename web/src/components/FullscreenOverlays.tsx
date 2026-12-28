@@ -344,9 +344,7 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
             <AudioLines className="h-4 w-4" />
           </span>
           <div>
-            <p className="text-xs font-bold text-white">
-              สตูดิโอมิกเซอร์ ({hasBackingVocalLoaded ? '5+1' : '4+1'} CH)
-            </p>
+            <p className="text-xs font-bold text-white">สตูดิโอมิกเซอร์ (5+1 CH)</p>
             <p className="text-[11px] text-slate-400">
               {canMix ? 'ปรับสเต็ม คีย์ และความเร็วสดได้ทันที' : 'รอเสียง Stem AI พร้อมใช้งาน'}
             </p>
@@ -390,17 +388,17 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
             ) : (
               <Sparkles className="h-3.5 w-3.5" />
             )}
-            {isDispatchingAi ? 'กำลังส่งคิวแยกเสียง AI...' : 'สั่ง AI แยกเสียง 4 แทร็กเพลงนี้'}
+            {isDispatchingAi ? 'กำลังส่งคิวแยกเสียง AI...' : 'สั่ง AI แยกเสียง 5 แทร็กเพลงนี้'}
           </button>
         )}
 
         {/* Channel Faders */}
         <div className="space-y-2.5">
-          {CHANNEL_META.filter(
-            (ch) => ch.key !== 'backing_vocals' || hasBackingVocalLoaded
-          ).map((ch) => {
+          {CHANNEL_META.map((ch) => {
             const isAi = ch.key === 'ai_vocals';
-            const channelDisabled = !canMix || (isAi && !hasAiVocalLoaded);
+            const isBacking = ch.key === 'backing_vocals';
+            const channelDisabled =
+              !canMix || (isAi && !hasAiVocalLoaded) || (isBacking && !hasBackingVocalLoaded);
             const val = levels[ch.key] ?? 0;
             const isMuted = muted[ch.key] ?? false;
             const isSolo = solo[ch.key] ?? false;
@@ -425,7 +423,11 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
                       {ch.label}
                     </span>
                     <span className="truncate text-[11px] text-slate-400">
-                      {isAi && !hasAiVocalLoaded ? 'ยังไม่โหลดเวอร์ชันเสียง' : ch.sub}
+                      {isAi && !hasAiVocalLoaded
+                        ? 'ยังไม่โหลดเวอร์ชันเสียง'
+                        : isBacking && !hasBackingVocalLoaded
+                          ? 'ยังไม่มีแทร็กคอรัส'
+                          : ch.sub}
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">

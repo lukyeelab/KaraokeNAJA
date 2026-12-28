@@ -135,7 +135,7 @@ const SideLyricsTab = memo(function SideLyricsTab({
         <div className="py-12 text-center">
           <p className="text-sm font-medium text-slate-300">ยังไม่มีเนื้อเพลงซิงค์สำหรับเพลงนี้</p>
           <p className="mt-1 text-xs text-slate-400">
-            รอแยก 4 แทร็กเสร็จ หรือกดปุ่ม &quot;ซิงค์เนื้อ → AI จับซับคอนเสิร์ต&quot; ด้านล่าง
+            รอแยก 5 แทร็กเสร็จ หรือกดปุ่ม &quot;ซิงค์เนื้อ → AI จับซับคอนเสิร์ต&quot; ด้านล่าง
           </p>
         </div>
       ) : (

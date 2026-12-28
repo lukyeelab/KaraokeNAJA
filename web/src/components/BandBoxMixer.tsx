@@ -21,7 +21,6 @@ import {
 import {
   AUDIO_FORMAT_META,
   MIXER_CHANNELS,
-  STEM_NAMES,
   getVoiceCoverKey,
   getVoiceCoverLabel,
   type AudioFormat,
@@ -232,9 +231,13 @@ export const BandBoxMixer = memo(function BandBoxMixer({
     if (ch === 'backing_vocals') return hasBackingVocalLoaded && solo[ch];
     return solo[ch];
   });
-  const visibleStems: StripStemKey[] = hasBackingVocalLoaded
-    ? ['vocals', 'backing_vocals', 'guitar', 'drums', 'others']
-    : STEM_NAMES;
+  const allConsoleStems: StripStemKey[] = [
+    'vocals',
+    'backing_vocals',
+    'guitar',
+    'drums',
+    'others',
+  ];
   const formatMeta = AUDIO_FORMAT_META[audioFormat];
   const stemsDisabled = Boolean(disabled || !engineLoaded);
   const aiTrackDisabled = Boolean(stemsDisabled || !hasAiVocalLoaded);
@@ -256,8 +259,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
           </div>
           <div>
             <h2 className="font-display text-base font-bold tracking-wide text-white">
-              STEM AI CONSOLE{' '}
-              <span className="text-[#ff7a2f]">{hasBackingVocalLoaded ? '5+1 CH' : '4+1 CH'}</span>
+              STEM AI CONSOLE <span className="text-[#ff7a2f]">5+1 CH</span>
             </h2>
             <p className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
               <span>ปรับอิสระ 0–100% + แทร็กเสียงโคลน AI ร้องคู่ศิลปิน • Engine:</span>
@@ -295,7 +297,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
           <div className="flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>
-              โหมด <strong>Karaoke Direct</strong> (คลิปนี้เป็นคาราโอเกะอยู่แล้ว — ข้ามการแยกเสียง 4 แทร็ก)
+              โหมด <strong>Karaoke Direct</strong> (คลิปนี้เป็นคาราโอเกะอยู่แล้ว — ข้ามการแยกเสียง 5 แทร็ก)
             </span>
           </div>
         ) : audioUnlockNeeded && engineLoaded ? (
@@ -305,7 +307,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
             className="flex w-full animate-pulse items-center justify-center gap-2 rounded-xl border border-[#ff5a1f]/60 bg-[#ff5a1f]/20 px-4 py-3 text-sm font-bold text-amber-100 shadow-lg hover:bg-[#ff5a1f]/30"
           >
             <Zap className="h-4 w-4 text-[#ff8c3a]" />
-            แยกเสียงเสร็จแล้ว! กดเพื่อเปิดเสียง 4 แทร็กและเริ่มปรับเสียง
+            แยกเสียงเสร็จแล้ว! กดเพื่อเปิดเสียง 5 แทร็กและเริ่มปรับเสียง
           </button>
         ) : engineLoaded ? (
           <div className="space-y-1.5">
@@ -313,8 +315,8 @@ export const BandBoxMixer = memo(function BandBoxMixer({
               <span className="inline-flex items-center gap-2 font-semibold">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                 {hasBackingVocalLoaded
-                  ? '5-CH STEM AI พร้อมใช้งาน — แยกเสียงร้องหลัก / คอรัส (Backing) / Guitar / Drums / Others แล้ว!'
-                  : '4-CH STEM AI พร้อมใช้งาน — ปรับเสียง Vocals / Guitar / Drums / Others ได้ทันที!'}
+                  ? '5-CH STEM AI พร้อมใช้งาน — ปรับเสียงร้องหลัก / คอรัส (Backing) / Guitar / Drums / Others ได้ทันที!'
+                  : 'STEM AI พร้อมใช้งาน — ปรับเสียง Vocals / Guitar / Drums / Others ได้ทันที (เพลงนี้ไม่มีแทร็กคอรัสแยก)'}
               </span>
               {engineBackend === 'web-audio-fallback' &&
                 (localhostUpgradeUrl ? (
@@ -334,7 +336,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
               <div className="flex items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-200">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                 <span className="truncate">
-                  แยก 4 แทร็กเล่นได้แล้ว (เก็บในคอมบ้าน) — ยังอัปขึ้น Google Drive ไม่ได้: {driveUploadWarning}
+                  แยก 5 แทร็กเล่นได้แล้ว (เก็บในคอมบ้าน) — ยังอัปขึ้น Google Drive ไม่ได้: {driveUploadWarning}
                 </span>
               </div>
             )}
@@ -342,13 +344,13 @@ export const BandBoxMixer = memo(function BandBoxMixer({
         ) : isLoadingStems ? (
           <div className="flex items-center gap-2.5 rounded-xl border border-cyan-400/35 bg-cyan-500/10 px-3.5 py-2.5 text-xs text-cyan-200">
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-cyan-300" />
-            <span>กำลังโหลดไฟล์ 4 แทร็ก ({formatMeta.badge}) เข้าเครื่อง...</span>
+            <span>กำลังโหลดไฟล์ 5 แทร็ก ({formatMeta.badge}) เข้าเครื่อง...</span>
           </div>
         ) : isProcessing ? (
           <div className="flex items-center gap-2.5 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />
             <span>
-              กำลังแยกเสียง 4 แทร็ก (~30–50 วินาที)... เสร็จแล้วจะสลับมาปรับเสียงได้ทันที!
+              กำลังแยกเสียง 5 แทร็ก (รวมคอรัส ~35–60 วินาที)... เสร็จแล้วจะสลับมาปรับเสียงได้ทันที!
             </span>
           </div>
         ) : hasActiveSong ? (
@@ -368,8 +370,8 @@ export const BandBoxMixer = memo(function BandBoxMixer({
               <div className="min-w-0">
                 <p className="font-semibold">
                   {workerOnline === false
-                    ? 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE — เปิดแอป BandBox AI Studio บนคอมเพื่อเริ่มแยก 4 แทร็ก'
-                    : 'ตอนนี้กำลังเล่นเสียงจาก YouTube ปกติ จึงยังปรับแยกชิ้นไม่ได้ (รอแยก 4 แทร็กก่อน)'}
+                    ? 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE — เปิดแอป BandBox AI Studio บนคอมเพื่อเริ่มแยก 5 แทร็ก'
+                    : 'ตอนนี้กำลังเล่นเสียงจาก YouTube ปกติ จึงยังปรับแยกชิ้นไม่ได้ (รอแยก 5 แทร็กก่อน)'}
                 </p>
                 {workerOnline === true && workerCurrentTask && (
                   <p className="mt-0.5 truncate text-[11px] text-amber-200/90">
@@ -392,30 +394,32 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                 <Zap className="h-3.5 w-3.5" />
                 {workerOnline === false
                   ? 'ฝากคิวไว้แยกเมื่อเปิดคอม'
-                  : 'แยก 4 แทร็กตอนนี้'}
+                  : 'แยก 5 แทร็กตอนนี้'}
               </button>
             )}
           </div>
         ) : (
           <div className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-slate-400">
-            เพิ่มเพลงจากคิวด้านขวา ระบบจะแยกเสียง 4 ช่องให้ปรับอิสระอัตโนมัติ
+            เพิ่มเพลงจากคิวด้านขวา ระบบจะแยกเสียง 5 แทร็ก (ร้องหลัก / คอรัส / กีตาร์ / กลอง / อื่นๆ) ให้อัตโนมัติ
           </div>
         )}
       </div>
 
-      {/* 4 or 5 Stem Channel Strips (auto-expands with Backing Chorus track when separated) */}
+      {/* 5 Stem Channel Strips (VOCALS / BACKING / GUITAR / DRUMS / OTHERS) */}
       <div
-        className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${
-          hasBackingVocalLoaded ? 'xl:grid-cols-5' : 'xl:grid-cols-4'
-        } ${stemsDisabled ? 'opacity-55' : ''}`}
+        className={`grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5 ${
+          stemsDisabled ? 'opacity-55' : ''
+        }`}
       >
-        {visibleStems.map((stem) => {
+        {allConsoleStems.map((stem) => {
           const ui = STEM_UI[stem];
           const Icon = ui.icon;
+          const isMissingBacking = stem === 'backing_vocals' && !hasBackingVocalLoaded;
+          const stripDisabled = stemsDisabled || isMissingBacking;
           const level = levels[stem];
           const isMuted = muted[stem];
           const isSolo = solo[stem];
-          const dimmed = isMuted || (anySolo && !isSolo);
+          const dimmed = isMissingBacking || isMuted || (anySolo && !isSolo);
 
           return (
             <div
@@ -427,9 +431,9 @@ export const BandBoxMixer = memo(function BandBoxMixer({
               }`}
             >
               <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <span
-                    className="flex h-8 w-8 items-center justify-center rounded-lg"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
                     style={{
                       backgroundColor: `${ui.color}22`,
                       color: ui.color,
@@ -437,18 +441,20 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                   >
                     <Icon className="h-4 w-4" />
                   </span>
-                  <div>
+                  <div className="min-w-0">
                     <div className="font-display text-xs font-bold tracking-wider text-white">
                       {ui.label}
                     </div>
-                    <div className="text-xs text-slate-400">{ui.thai}</div>
+                    <div className="truncate text-xs text-slate-400">
+                      {engineLoaded && isMissingBacking ? 'ไม่มีคอรัสแยกในเพลงนี้' : ui.thai}
+                    </div>
                   </div>
                 </div>
                 <span
-                  className="font-mono-tech text-lg font-bold tabular-nums"
+                  className="shrink-0 font-mono-tech text-lg font-bold tabular-nums"
                   style={{ color: dimmed ? '#64748b' : ui.color }}
                 >
-                  {level}%
+                  {engineLoaded && isMissingBacking ? '—' : `${level}%`}
                 </span>
               </div>
 
@@ -456,7 +462,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
               <StemVuMeter
                 channel={stem}
                 clockStore={clockStore}
-                active={visible && !stemsDisabled && !dimmed}
+                active={visible && !stripDisabled && !dimmed}
                 color={ui.color}
               />
 
@@ -471,7 +477,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                 max={100}
                 step={1}
                 value={level}
-                disabled={stemsDisabled}
+                disabled={stripDisabled}
                 aria-valuetext={`${level}%`}
                 onChange={(e) => onLevelChange(stem, Number(e.target.value))}
                 className="studio-slider"
@@ -483,7 +489,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                 <div className="flex gap-1">
                   <button
                     type="button"
-                    disabled={stemsDisabled}
+                    disabled={stripDisabled}
                     onClick={() => onLevelChange(stem, 0)}
                     className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
                   >
@@ -491,7 +497,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                   </button>
                   <button
                     type="button"
-                    disabled={stemsDisabled}
+                    disabled={stripDisabled}
                     onClick={() => onLevelChange(stem, 50)}
                     className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
                   >
@@ -499,7 +505,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                   </button>
                   <button
                     type="button"
-                    disabled={stemsDisabled}
+                    disabled={stripDisabled}
                     onClick={() => onLevelChange(stem, 100)}
                     className="rounded bg-white/5 px-1.5 py-1 font-mono-tech text-[10px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
                   >
@@ -510,7 +516,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                 <div className="flex gap-1">
                   <button
                     type="button"
-                    disabled={stemsDisabled}
+                    disabled={stripDisabled}
                     onClick={() => onToggleMute(stem)}
                     className={`rounded px-2 py-1 font-mono-tech text-xs font-bold transition disabled:opacity-40 ${
                       isMuted
@@ -522,7 +528,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                   </button>
                   <button
                     type="button"
-                    disabled={stemsDisabled}
+                    disabled={stripDisabled}
                     onClick={() => onToggleSolo(stem)}
                     className={`rounded px-2 py-1 font-mono-tech text-xs font-bold transition disabled:opacity-40 ${
                       isSolo
@@ -539,7 +545,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
         })}
       </div>
 
-      {/* Track 5: Independent AI Cloned Vocals Channel Strip (Play simultaneously with Original Artist!) */}
+      {/* Track 6: Independent AI Cloned Vocals Channel Strip (Play simultaneously with Original Artist!) */}
       {engineLoaded && !disabled && (
         <div
           className={`mt-3 rounded-xl border p-3.5 transition ${
@@ -562,7 +568,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                     AI VOCALS
                   </span>
                   <span className="rounded bg-fuchsia-500/20 px-1.5 py-0.5 font-mono-tech text-xs font-semibold text-fuchsia-200">
-                    TRACK 5
+                    TRACK 6
                   </span>
                 </div>
                 <p className="text-xs text-slate-400">

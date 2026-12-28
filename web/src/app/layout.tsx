@@ -21,7 +21,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'BandBox Karaoke — Stem AI 4-Channel Studio',
+  title: 'BandBox Karaoke — Stem AI 5-Channel Studio',
   description:
     'JBL BandBox Trio-inspired Web Karaoke with 4-Stem AI (Vocals/Guitar/Drums/Others), real-time Pitch/Tempo, MV Karaoke Lyrics, QR Queue, and Google Drive 5TB FLAC Cache.',
 };

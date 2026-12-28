@@ -870,7 +870,7 @@ class StudioSupervisor:
             return "กำลังเทรนโมเดลเสียง RVC v2..."
         if h.get("busy_lane1") or h.get("busy_lane2"):
             gpu_name = h.get("gpu") or self.gpu_stats.get("name") or "GPU"
-            return f"กำลังแยกเสียง 4 แทร็กบน {gpu_name}..."
+            return f"กำลังแยกเสียง 5 แทร็กบน {gpu_name}..."
         return None
 
     def _stream_pipe(self, proc: subprocess.Popen[str], prefix: str, parse_tunnel: bool = False) -> None:

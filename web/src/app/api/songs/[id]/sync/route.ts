@@ -78,7 +78,7 @@ export async function POST(
     }
     if (song.status !== 'ready') {
       return NextResponse.json(
-        { ok: false, error: 'กรุณาแยก 4 แทร็กของเพลงนี้ให้เสร็จก่อนสั่ง AI จับซับคอนเสิร์ตครับ' },
+        { ok: false, error: 'กรุณาแยก 5 แทร็กของเพลงนี้ให้เสร็จก่อนสั่ง AI จับซับคอนเสิร์ตครับ' },
         { status: 400 }
       );
     }

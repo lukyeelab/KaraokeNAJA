@@ -380,7 +380,7 @@
         <img src="/icon.png" alt="BandBox AI Studio" class="logo-img" />
         <div>
           <h1>BandBox AI Studio</h1>
-          <p>ควบคุมตัวแยกเสียง 4 แทร็ก &amp; โคลนเสียง RVC บนคอมที่บ้าน</p>
+          <p>ควบคุมตัวแยกเสียง 5 แทร็ก &amp; โคลนเสียง RVC บนคอมที่บ้าน</p>
         </div>
       </div>
       <div class="top-actions">
@@ -442,7 +442,7 @@
           <button id="btnInstallRvc" class="btn-xs" type="button" onclick="installRvcEngine()" style="display:none;border-color:rgba(217,70,239,0.45);background:rgba(217,70,239,0.16);color:#f0abfc" title="ติดตั้ง Applio RVC v2 อัตโนมัติเพื่อให้เครื่องนี้โคลนเสียงได้">
             ✨ ติดตั้งโคลนเสียง RVC
           </button>
-          <button id="btnUninstallRvc" class="btn-xs" type="button" onclick="uninstallRvcEngine()" style="display:none;border-color:rgba(244,63,94,0.4);background:rgba(244,63,94,0.12);color:#fda4af" title="ลบโฟลเดอร์ Applio RVC และโมเดลเสียงในเครื่องนี้เพื่อคืนพื้นที่ (ไม่ลบไฟล์บน Google Drive และยังแยก 4 แทร็กได้ปกติ)">
+          <button id="btnUninstallRvc" class="btn-xs" type="button" onclick="uninstallRvcEngine()" style="display:none;border-color:rgba(244,63,94,0.4);background:rgba(244,63,94,0.12);color:#fda4af" title="ลบโฟลเดอร์ Applio RVC และโมเดลเสียงในเครื่องนี้เพื่อคืนพื้นที่ (ไม่ลบไฟล์บน Google Drive และยังแยก 5 แทร็กได้ปกติ)">
             🗑 ถอนติดตั้ง RVC
           </button>
         </div>
@@ -501,7 +501,7 @@
           <div id="taskBar" class="bar-fill" style="width: 0%"></div>
         </div>
         <div id="taskMeta" class="card-meta">
-          รองรับทั้งแยก 4 แทร็ก FLAC, เทรนโมเดลเสียง และแปลงเสียง RVC จากข้างนอกบ้าน
+          รองรับทั้งแยก 5 แทร็ก FLAC, เทรนโมเดลเสียง และแปลงเสียง RVC จากข้างนอกบ้าน
         </div>
       </article>
 
@@ -689,7 +689,7 @@
 
     async function uninstallRvcEngine() {
       if (actionBusy) return;
-      if (!confirm('ถอนติดตั้งระบบโคลนเสียง RVC/Applio ออกจากเครื่องนี้ใช่ไหมครับ?\n\n• ลบเฉพาะ worker\\applio และสำเนาโมเดลเสียงในเครื่องนี้เพื่อคืนพื้นที่ (~2–7 GB)\n• ไม่ลบโมเดลเสียงที่สำรองไว้บน Google Drive 5TB (กลับมาติดตั้งใหม่ได้ตลอด)\n• ระบบแยกเสียง 4 แทร็ก FLAC ยังทำงานต่อได้ปกติ 100%')) return;
+      if (!confirm('ถอนติดตั้งระบบโคลนเสียง RVC/Applio ออกจากเครื่องนี้ใช่ไหมครับ?\n\n• ลบเฉพาะ worker\\applio และสำเนาโมเดลเสียงในเครื่องนี้เพื่อคืนพื้นที่ (~2–7 GB)\n• ไม่ลบโมเดลเสียงที่สำรองไว้บน Google Drive 5TB (กลับมาติดตั้งใหม่ได้ตลอด)\n• ระบบแยกเสียง 5 แทร็ก FLAC ยังทำงานต่อได้ปกติ 100%')) return;
       actionBusy = true;
       updateButtons();
       showToast('กำลังหยุด AI ชั่วคราวและถอนติดตั้ง RVC/Applio...');
@@ -846,7 +846,7 @@
         orb.className = 'status-orb orb-online';
         heroTitle.textContent = 'ออนไลน์ • พร้อมรับงานจากเว็บ Vercel';
         heroSub.textContent = s.tunnel.url
-          ? 'เชื่อมต่อ Vercel สำเร็จ — กดแยก 4 แทร็ก, เทรนเสียง และแปลงเสียง RVC จากนอกบ้านได้ทันที'
+          ? 'เชื่อมต่อ Vercel สำเร็จ — กดแยก 5 แทร็ก, เทรนเสียง และแปลงเสียง RVC จากนอกบ้านได้ทันที'
           : 'AI Worker พร้อมใช้งานบนเครื่อง (กำลังเชื่อม Cloudflare Tunnel...)';
       } else if (s.status === 'busy') {
         orb.className = 'status-orb orb-busy';

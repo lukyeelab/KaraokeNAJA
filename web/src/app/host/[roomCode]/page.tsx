@@ -911,7 +911,7 @@ export default function HostStagePage() {
         const okData = (await res.json().catch(() => ({}))) as { note?: string };
         showToast(
           okData.note ||
-            'ส่งแยก 4 แทร็กแล้ว (~30–50 วิ เสร็จแล้วจะสลับให้อัตโนมัติ)'
+            'ส่งแยก 5 แทร็กแล้ว (~35–60 วิ เสร็จแล้วจะสลับให้อัตโนมัติ)'
         );
         await fetchHostQueue();
       } catch {
@@ -1241,15 +1241,15 @@ export default function HostStagePage() {
 
       if (shouldStart && !started && eng.getState().audioContextState !== 'running') {
         setAudioUnlockNeeded(true);
-        showToast('แยก 4 แทร็กเสร็จแล้ว! กดปุ่มเปิดเสียง 4 แทร็กด้านล่างเพื่อเริ่มปรับเสียง');
+        showToast('แยก 5 แทร็กเสร็จแล้ว! กดปุ่มเปิดเสียง 5 แทร็กด้านล่างเพื่อเริ่มปรับเสียง');
       } else {
         setAudioUnlockNeeded(false);
         showToast(
           sourceKind === 'ram'
-            ? `เปิด 4 แทร็กทันทีแบบไร้สะดุด (${formatLabel})`
+            ? `เปิด 5 แทร็กทันทีแบบไร้สะดุด (${formatLabel})`
             : sourceKind === 'cache'
-              ? `เปิด 4 แทร็กจากแคชในเครื่อง (${formatLabel})`
-              : `แยก 4 แทร็กเสร็จแล้ว — สลับเสียงแบบ Smooth Crossfade (${formatLabel})`
+              ? `เปิด 5 แทร็กจากแคชในเครื่อง (${formatLabel})`
+              : `แยก 5 แทร็กเสร็จแล้ว — สลับเสียงแบบ Smooth Crossfade (${formatLabel})`
         );
       }
     };
@@ -1333,7 +1333,7 @@ export default function HostStagePage() {
 
         // Path C: Parallel 4-Stem Download -> Cache -> Smooth Crossfade Handoff
         setIsLoadingStems(true);
-        showToast(`กำลังโหลด 4 แทร็ก (${playingAudioFormat.toUpperCase()}) แบบขนาน...`);
+        showToast(`กำลังโหลด 5 แทร็ก (${playingAudioFormat.toUpperCase()}) แบบขนาน...`);
         const blobs = await downloadAllStemsParallel(song);
         if (cancelled || activeQueueItemIdRef.current !== playingId) {
           if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
@@ -1372,7 +1372,7 @@ export default function HostStagePage() {
       } catch (err) {
         if (loadingStemsKeyRef.current === stemsKey) loadingStemsKeyRef.current = null;
         if (!cancelled) {
-          showToast(err instanceof Error ? err.message : 'โหลดไฟล์ 4 แทร็กไม่สำเร็จ');
+          showToast(err instanceof Error ? err.message : 'โหลดไฟล์ 5 แทร็กไม่สำเร็จ');
         }
       } finally {
         if (!cancelled) setIsLoadingStems(false);

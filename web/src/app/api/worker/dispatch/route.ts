@@ -47,7 +47,7 @@ export async function POST(req: NextRequest) {
             ok: true,
             tier: 'already_on_drive',
             lane,
-            note: 'เพลงนี้แยก 4 แทร็กและอยู่บน Google Drive 5TB เรียบร้อยแล้ว',
+            note: 'เพลงนี้แยก 5 แทร็กและอยู่บน Google Drive 5TB เรียบร้อยแล้ว',
           });
         }
       }
@@ -206,7 +206,7 @@ export async function POST(req: NextRequest) {
               onlineNodes.length > 1
                 ? `ส่งเข้าคิวกลาง Supabase แล้ว — เครื่องที่ว่างก่อนจากทั้งหมด ${onlineNodes.length} เครื่องจะดึงไปแยกอัตโนมัติใน ~4 วินาที`
                 : onlineNodes.length === 1
-                  ? 'ส่งเข้าคิวกลาง Supabase แล้ว — คอมที่บ้านจะดึงไปแยก 4 แทร็กให้อัตโนมัติใน ~4 วินาที (~40 วิเสร็จ)'
+                  ? 'ส่งเข้าคิวกลาง Supabase แล้ว — คอมที่บ้านจะดึงไปแยก 5 แทร็กให้อัตโนมัติใน ~4 วินาที (~45 วิเสร็จ)'
                   : 'AI แยกเสียงบนคอมที่บ้านกำลัง OFFLINE — บันทึกเพลงลงคิวแล้ว จะแยกเสียงทันทีที่เปิดแอป BandBox AI Studio บนคอมครับ',
           },
           { status: 202 }

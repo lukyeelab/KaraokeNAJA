@@ -1342,7 +1342,7 @@ export const StagePlayer = memo(
             </p>
             <p className="mt-1 max-w-md text-xs text-slate-400">
               {hasAudioLoaded
-                ? artist || 'กำลังใช้เสียง 4 แทร็กแบบ Real-time'
+                ? artist || 'กำลังใช้เสียง 5 แทร็กแบบ Real-time'
                 : 'ค้นหาเพลงจากแถบด้านบน หรือกด "+ เพิ่มเพลง" ที่คิวทางขวาเพื่อเริ่มร้องได้เลย'}
             </p>
             {isMiniActive && onRestoreFromMini && (

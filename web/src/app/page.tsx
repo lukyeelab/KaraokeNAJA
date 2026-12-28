@@ -84,7 +84,7 @@ export default function HomePage() {
             </div>
             <h2 className="font-display text-2xl font-bold text-white">เปิดเครื่อง Host (Tablet / PC)</h2>
             <p className="mt-1.5 text-sm text-slate-400">
-              หน้าจอหลักสำหรับเปิด MV, มิกซ์ 4 แทร็ก, แคชเพลงลง IndexedDB และโชว์ QR ให้เพื่อนสแกนขอเพลง
+              หน้าจอหลักสำหรับเปิด MV, มิกซ์ 5 แทร็ก, แคชเพลงลง IndexedDB และโชว์ QR ให้เพื่อนสแกนขอเพลง
             </p>
 
             <div className="mt-5">

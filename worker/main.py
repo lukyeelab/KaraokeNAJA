@@ -1204,7 +1204,7 @@ async def _lane1_worker_loop() -> None:
         async with lane1_lock:
             state["busy_lane1"] = True
             state["current_song_id"] = req.song_id
-            state["current_task_label"] = f"กำลังแยก 4 แทร็ก: {req.title or req.canonical_key}"
+            state["current_task_label"] = f"กำลังแยก 5 แทร็ก: {req.title or req.canonical_key}"
             work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
             try:
                 already = await asyncio.to_thread(
@@ -1277,7 +1277,7 @@ async def _lane2_idle_loop() -> None:
                     else:
                         state["busy_lane2"] = True
                     state["current_song_id"] = job["song_id"]
-                    state["current_task_label"] = f"กำลังแยก 4 แทร็ก: {job.get('title') or job.get('canonical_key') or ''}"
+                    state["current_task_label"] = f"กำลังแยก 5 แทร็ก: {job.get('title') or job.get('canonical_key') or ''}"
                     work_dir = config.temp_dir / f"fetch_{uuid.uuid4().hex[:8]}"
                     try:
                         fmt: AudioFormat = job.get("audio_format") or config.default_audio_format
@@ -2123,7 +2123,7 @@ async def convert_song_to_voice(req: ConvertSongVoiceRequest) -> dict:
             shutil.rmtree(convert_tmp_dir, ignore_errors=True)
         raise HTTPException(
             status_code=404,
-            detail="ยังไม่มีไฟล์เสียงร้องแยกแทร็ก (vocals) ของเพลงนี้ทั้งในเครื่องและบน Google Drive กรุณาแยก 4 แทร็กก่อนครับ",
+            detail="ยังไม่มีไฟล์เสียงร้องแยกแทร็ก (vocals) ของเพลงนี้ทั้งในเครื่องและบน Google Drive กรุณาแยก 5 แทร็กก่อนครับ",
         )
 
     already_lead_split = bool(
