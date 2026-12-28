@@ -572,6 +572,17 @@ def find_existing_stems_on_drive(
         if not all_present:
             continue
 
+        # Optional 5th stem: upfront UVR backing/chorus track
+        backing_fname = f"backing_vocals.{ext}"
+        backing_f = by_name.get(backing_fname.lower())
+        if backing_f and int(backing_f.get("size") or 0) > 0:
+            stems_found["backing_vocals"] = {
+                "fileId": str(backing_f["id"]),
+                "name": str(backing_f.get("name") or backing_fname),
+                "bytes": int(backing_f.get("size") or 0),
+                "mimeType": str(backing_f.get("mimeType") or default_mime),
+            }
+
         json_f = by_name.get("lyrics_synced.json")
         lrc_f = by_name.get("lyrics.lrc")
         subtitles = (

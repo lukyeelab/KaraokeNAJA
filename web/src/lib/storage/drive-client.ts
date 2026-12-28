@@ -188,7 +188,7 @@ export class GoogleDriveGasAdapter implements StorageAdapter {
     params: {
       canonicalKey: string;
       format: AudioFormat;
-      stem: StemName;
+      stem: StemName | 'backing_vocals';
       fileId?: string;
       voiceId?: string;
     },

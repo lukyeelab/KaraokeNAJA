@@ -9,6 +9,7 @@ import {
   ListVideo,
   Loader2,
   Maximize2,
+  Mic,
   Minimize2,
   Music2,
   Pause,
@@ -42,6 +43,7 @@ export interface PlayerControlBarProps {
   isRealigningLyrics?: boolean;
   canRealignLyrics?: boolean;
   syncSavedToCloud?: boolean;
+  currentLyricsText?: string;
   embeddedInFullscreen?: boolean;
   hiddenInFullscreen?: boolean;
   searchOpen?: boolean;
@@ -64,7 +66,7 @@ export interface PlayerControlBarProps {
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
   onSyncFirstLineHere?: () => void;
-  onAiRealignLyrics?: (customLyrics?: string) => void;
+  onAiRealignLyrics?: (customLyrics?: string, mode?: 'concert' | 'whisper') => void;
 }
 
 function formatClock(sec: number): string {
@@ -235,6 +237,7 @@ export const PlayerControlBar = memo(function PlayerControlBar({
   isRealigningLyrics = false,
   canRealignLyrics = false,
   syncSavedToCloud = false,
+  currentLyricsText = '',
   embeddedInFullscreen = false,
   hiddenInFullscreen = false,
   searchOpen = false,
@@ -482,7 +485,7 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                 className={`inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition ${
                   isRealigningLyrics
                     ? 'bg-cyan-500/20 text-cyan-200'
-                    : hasCustomOffset || lyricsMode === 'concert'
+                    : hasCustomOffset || lyricsMode === 'concert' || lyricsMode === 'whisper'
                       ? 'bg-white/10 text-amber-200 hover:bg-white/15'
                       : 'text-slate-300 hover:bg-white/10 hover:text-white'
                 }`}
@@ -517,6 +520,11 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                       {lyricsMode === 'concert' && (
                         <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-xs font-semibold text-emerald-200">
                           AI คอนเสิร์ต ✓
+                        </span>
+                      )}
+                      {lyricsMode === 'whisper' && (
+                        <span className="rounded bg-fuchsia-500/20 px-2 py-0.5 text-xs font-semibold text-fuchsia-200">
+                          AI ถอดเสียง ✓
                         </span>
                       )}
                       {syncSavedToCloud && (
@@ -582,7 +590,7 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                     </button>
                   </div>
 
-                  {/* Quick 1-Tap & AI Concert Actions */}
+                  {/* Quick 1-Tap, AI Hybrid Concert & Pure Whisper Actions */}
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {hasLyrics && onSyncFirstLineHere && (
                       <button
@@ -597,8 +605,8 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                       <button
                         type="button"
                         disabled={!canRealignLyrics || isRealigningLyrics}
-                        onClick={() => onAiRealignLyrics()}
-                        title="AI จับคลื่นเสียงร้องทุกคำด้วย Forced Alignment (ตรงทั้งทำนองและเสียงเอื้อน)"
+                        onClick={() => onAiRealignLyrics(undefined, 'concert')}
+                        title="ผสมเนื้อเพลงจริงเป็นหลัก + AI เติมท่อนที่ขาดและตัดเสียงคุยคอนเสิร์ต + ซิงค์ทุกคำ"
                         className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-40"
                       >
                         {isRealigningLyrics ? (
@@ -609,15 +617,45 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                         {isRealigningLyrics ? 'AI กำลังซิงค์...' : 'AI ซิงค์เสียงร้อง'}
                       </button>
                     )}
+                    {onAiRealignLyrics && (
+                      <button
+                        type="button"
+                        disabled={!canRealignLyrics || isRealigningLyrics}
+                        onClick={() => onAiRealignLyrics(undefined, 'whisper')}
+                        title="ให้ AI ฟังเสียงร้องที่แยกแล้วและถอดเป็นเนื้อเพลงคาราโอเกะใหม่โดยตรง (เหมาะกับคอนเสิร์ต/เปลี่ยนเนื้อ/หาเนื้อไม่เจอ)"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-fuchsia-400/35 bg-fuchsia-500/15 px-3 py-2 text-xs font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/25 disabled:opacity-40 sm:col-span-2"
+                      >
+                        {isRealigningLyrics ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Mic className="h-3.5 w-3.5" />
+                        )}
+                        {isRealigningLyrics ? 'AI กำลังถอดเสียง...' : 'AI ถอดเนื้อจากเสียงร้อง'}
+                      </button>
+                    )}
                   </div>
 
-                  {/* Per-Song Custom Lyrics Input (Forced Alignment directly on pasted lyrics) */}
+                  {/* Per-Song Custom Lyrics Input (Forced Alignment directly on pasted/edited lyrics) */}
                   {onAiRealignLyrics && (
                     <details className="rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-xs">
                       <summary className="cursor-pointer select-none font-semibold text-slate-300 hover:text-white">
-                        วางเนื้อเพลงเฉพาะเพลงนี้ (ถ้าเนื้อไม่ตรง)
+                        วางหรือแก้เนื้อเพลงเฉพาะเพลงนี้ (ถ้าเนื้อไม่ตรง)
                       </summary>
                       <div className="mt-2 space-y-2">
+                        {currentLyricsText.trim().length > 0 && (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-400">
+                              แก้คำผิดจากเนื้อที่ AI ถอดแล้วซิงค์ใหม่ได้ทันที
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setCustomLyricsText(currentLyricsText)}
+                              className="shrink-0 rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 text-[11px] font-semibold text-slate-200 transition hover:bg-white/16 hover:text-white"
+                            >
+                              ดึงเนื้อปัจจุบันมาแก้
+                            </button>
+                          </div>
+                        )}
                         <textarea
                           rows={4}
                           value={customLyricsText}
@@ -635,7 +673,7 @@ export const PlayerControlBar = memo(function PlayerControlBar({
                           onClick={() => {
                             const cleaned = customLyricsText.trim();
                             if (!cleaned) return;
-                            onAiRealignLyrics(cleaned);
+                            onAiRealignLyrics(cleaned, 'concert');
                           }}
                           className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-500/20 px-3 py-1.5 text-xs font-bold text-cyan-100 ring-1 ring-cyan-400/35 transition hover:bg-cyan-500/30 disabled:opacity-40"
                         >

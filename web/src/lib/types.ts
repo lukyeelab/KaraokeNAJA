@@ -6,7 +6,7 @@ export type StemLevels = Record<StemName, number>; // 0..100
 
 export type StemFlags = Record<StemName, boolean>;
 
-export type MixerChannelName = StemName | 'ai_vocals';
+export type MixerChannelName = StemName | 'backing_vocals' | 'ai_vocals';
 
 export type MixerLevels = Record<MixerChannelName, number>; // 0..100
 
@@ -14,6 +14,7 @@ export type MixerFlags = Record<MixerChannelName, boolean>;
 
 export const MIXER_CHANNELS: MixerChannelName[] = [
   'vocals',
+  'backing_vocals',
   'ai_vocals',
   'guitar',
   'drums',
@@ -94,6 +95,7 @@ export interface VoiceCoverFile {
   addStudioReverb?: boolean;
   separateBackingVocals?: boolean;
   matchLoudness?: boolean;
+  banterMutedCount?: number;
   createdAt?: string;
   fileId: string;
   name: string;
@@ -144,12 +146,14 @@ export interface VoiceWorkerStatus {
   };
 }
 
-export type DriveFilesMap = Partial<Record<StemName, DriveStemFile>> & {
-  formats?: Partial<Record<AudioFormat, Partial<Record<StemName, DriveStemFile>>>>;
+export type DriveFilesMap = Partial<Record<StemName | 'backing_vocals', DriveStemFile>> & {
+  formats?: Partial<Record<AudioFormat, Partial<Record<StemName | 'backing_vocals', DriveStemFile>>>>;
   voiceCovers?: Record<string, VoiceCoverFile>;
   lyricsOffsetMs?: number;
   subtitles?: SubtitlesDriveManifest;
   localCached?: boolean;
+  leadSplitDone?: boolean;
+  banterSpans?: Array<[number, number]>;
   driveUploadError?: string | null;
 };
 

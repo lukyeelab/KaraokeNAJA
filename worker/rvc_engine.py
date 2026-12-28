@@ -975,6 +975,7 @@ def convert_song_vocals_sync(
     match_loudness: bool = True,
     backing_vocals_gain: float = 0.92,
     lead_split_cache_dir: Path | None = None,
+    banter_spans: list[tuple[float, float]] | None = None,
 ) -> Path:
     """Converts a full separated vocals stem into the target RVC v2 voice model.
 
@@ -1121,6 +1122,15 @@ def convert_song_vocals_sync(
         if res_in.returncode != 0:
             raise RuntimeError(f"FFmpeg input prep failed: {res_in.stderr.strip()[:300]}")
 
+        # Cut MC stage banter ONLY on the RVC cloned track (original vocals stem stays 100% untouched!)
+        if banter_spans:
+            try:
+                from lyrics_engine import mute_audio_spans
+
+                mute_audio_spans(in_wav, in_wav, banter_spans)
+            except Exception as exc:
+                print(f"[WARN] RVC pre-infer banter mute skipped: {exc}", file=sys.stderr, flush=True)
+
         cmd = [
             sys.executable,
             str(fast_infer_py),
@@ -1239,6 +1249,20 @@ def convert_song_vocals_sync(
         )
         print(f"[RVC] LOUDNESS_MATCH: {loud_metrics}", flush=True)
 
+        # Ensure final cloned output is cleanly silent across MC banter spans (no reverb tail or bleed)
+        if banter_spans:
+            try:
+                from lyrics_engine import mute_audio_spans
+
+                muted_n = mute_audio_spans(final_mixed_wav, final_mixed_wav, banter_spans)
+                if muted_n > 0:
+                    print(
+                        f"[RVC] Muted {muted_n} MC stage banter span(s) on cloned vocal track",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[WARN] RVC post-mix banter mute skipped: {exc}", file=sys.stderr, flush=True)
+
         _report(f"กำลังบันทึกไฟล์เสียง {audio_format.upper()}...")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         ff_args = FORMAT_SPEC[audio_format]["ffmpeg_args"]
@@ -1278,8 +1302,9 @@ def mix_full_cover_sync(
     others_path: Path,
     out_path: Path,
     export_format: str = "mp3",
+    backing_vocals_path: Path | None = None,
 ) -> Path:
-    """Mixes converted AI voice vocals + guitar + drums + others into a full downloadable cover."""
+    """Mixes converted AI voice vocals (+ optional backing chorus) + guitar + drums + others."""
     ffmpeg = resolve_binary("ffmpeg")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1288,22 +1313,23 @@ def mix_full_cover_sync(
         if export_format == "flac"
         else ["-c:a", "libmp3lame", "-b:a", "320k"]
     )
+    inputs: list[Path] = [vocals_voice_path, guitar_path, drums_path, others_path]
+    if backing_vocals_path is not None and backing_vocals_path.exists():
+        inputs.append(backing_vocals_path)
+
+    ffmpeg_inputs: list[str] = []
+    for p in inputs:
+        ffmpeg_inputs.extend(["-i", str(p)])
+
     cmd = [
         ffmpeg,
         "-y",
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        str(vocals_voice_path),
-        "-i",
-        str(guitar_path),
-        "-i",
-        str(drums_path),
-        "-i",
-        str(others_path),
+        *ffmpeg_inputs,
         "-filter_complex",
-        "amix=inputs=4:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50",
+        f"amix=inputs={len(inputs)}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50",
         *codec_args,
         str(out_path),
     ]

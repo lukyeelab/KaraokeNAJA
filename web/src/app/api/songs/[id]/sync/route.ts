@@ -59,7 +59,7 @@ export async function POST(
     const body = (await req.json().catch(() => ({}))) as {
       roomCode?: string;
       hostToken?: string;
-      mode?: 'concert' | 'auto' | 'studio';
+      mode?: 'concert' | 'auto' | 'studio' | 'whisper';
       customLyrics?: string;
     };
     const roomCode = String(body.roomCode || '').trim().toUpperCase();
@@ -102,7 +102,10 @@ export async function POST(
     }
 
     const mode =
-      body.mode === 'studio' || body.mode === 'auto' || body.mode === 'concert'
+      body.mode === 'studio' ||
+      body.mode === 'auto' ||
+      body.mode === 'concert' ||
+      body.mode === 'whisper'
         ? body.mode
         : 'concert';
     const customLyrics =

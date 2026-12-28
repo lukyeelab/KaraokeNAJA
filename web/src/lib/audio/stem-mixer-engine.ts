@@ -10,14 +10,19 @@ import {
 
 export interface StemMeterSnapshot {
   vocals: number;
+  backing_vocals: number;
   ai_vocals: number;
   guitar: number;
   drums: number;
   others: number;
 }
 
+export type DecodableStemBlobs = Record<StemName, Blob> & { backing_vocals?: Blob };
+export type DecodedStemBuffers = Record<StemName, AudioBuffer> & { backing_vocals?: AudioBuffer };
+
 export interface MixerEngineState {
   loaded: boolean;
+  hasBackingVocalLoaded: boolean;
   hasAiVocalLoaded: boolean;
   engineBackend: 'signalsmith-stretch' | 'web-audio-native' | 'web-audio-fallback' | 'idle';
   audioContextState: AudioContextState | 'uninitialized';
@@ -80,6 +85,7 @@ export class StemMixerEngine {
 
   private levels: MixerLevels = {
     vocals: 100,
+    backing_vocals: 100,
     ai_vocals: 0,
     guitar: 100,
     drums: 100,
@@ -87,6 +93,7 @@ export class StemMixerEngine {
   };
   private muted: MixerFlags = {
     vocals: false,
+    backing_vocals: false,
     ai_vocals: false,
     guitar: false,
     drums: false,
@@ -94,6 +101,7 @@ export class StemMixerEngine {
   };
   private solo: MixerFlags = {
     vocals: false,
+    backing_vocals: false,
     ai_vocals: false,
     guitar: false,
     drums: false,
@@ -246,16 +254,22 @@ export class StemMixerEngine {
    * WITHOUT touching currently playing nodes or buffers (safe for background RAM pre-decode).
    */
   async decodeBlobsToBuffers(
-    blobs: Record<StemName, Blob>,
+    blobs: DecodableStemBlobs,
     opts?: { sequential?: boolean }
-  ): Promise<Record<StemName, AudioBuffer>> {
+  ): Promise<DecodedStemBuffers> {
     const ctx = this.getAudioContext();
+    const keys: Array<StemName | 'backing_vocals'> = blobs.backing_vocals
+      ? [...STEM_NAMES, 'backing_vocals']
+      : [...STEM_NAMES];
+
     if (opts?.sequential) {
-      const out = {} as Record<StemName, AudioBuffer>;
-      for (let i = 0; i < STEM_NAMES.length; i++) {
-        const stem = STEM_NAMES[i];
-        out[stem] = await this.decodeBlobToBuffer(ctx, blobs[stem]);
-        if (i < STEM_NAMES.length - 1) {
+      const out = {} as DecodedStemBuffers;
+      for (let i = 0; i < keys.length; i++) {
+        const stem = keys[i];
+        const blob = blobs[stem];
+        if (!blob) continue;
+        out[stem] = await this.decodeBlobToBuffer(ctx, blob);
+        if (i < keys.length - 1) {
           await new Promise<void>((r) => setTimeout(r, 0));
         }
       }
@@ -263,21 +277,25 @@ export class StemMixerEngine {
     }
 
     const decodedEntries = await Promise.all(
-      STEM_NAMES.map(async (stem) => {
-        const decoded = await this.decodeBlobToBuffer(ctx, blobs[stem]);
+      keys.map(async (stem) => {
+        const blob = blobs[stem];
+        if (!blob) return null;
+        const decoded = await this.decodeBlobToBuffer(ctx, blob);
         return [stem, decoded] as const;
       })
     );
-    return Object.fromEntries(decodedEntries) as Record<StemName, AudioBuffer>;
+    return Object.fromEntries(
+      decodedEntries.filter((e): e is readonly [StemName | 'backing_vocals', AudioBuffer] => e !== null)
+    ) as DecodedStemBuffers;
   }
 
-  loadBuffers(stems: Record<StemName, AudioBuffer>): Promise<MixerEngineState> {
+  loadBuffers(stems: DecodedStemBuffers): Promise<MixerEngineState> {
     const gen = ++this.loadGeneration;
     return this.enqueueOp(() => this.loadBuffersInternal(stems, gen));
   }
 
   loadBlobs(
-    blobs: Record<StemName, Blob>,
+    blobs: DecodableStemBlobs,
     opts?: { sequential?: boolean }
   ): Promise<MixerEngineState> {
     const gen = ++this.loadGeneration;
@@ -286,28 +304,37 @@ export class StemMixerEngine {
         return this.getState();
       }
       const ctx = this.getAudioContext();
-      let map: Record<StemName, AudioBuffer>;
+      const keys: Array<StemName | 'backing_vocals'> = blobs.backing_vocals
+        ? [...STEM_NAMES, 'backing_vocals']
+        : [...STEM_NAMES];
+      let map: DecodedStemBuffers;
       if (opts?.sequential) {
-        const out = {} as Record<StemName, AudioBuffer>;
-        for (let i = 0; i < STEM_NAMES.length; i++) {
+        const out = {} as DecodedStemBuffers;
+        for (let i = 0; i < keys.length; i++) {
           if (this.disposed || gen !== this.loadGeneration) {
             return this.getState();
           }
-          const stem = STEM_NAMES[i];
-          out[stem] = await this.decodeBlobToBuffer(ctx, blobs[stem]);
-          if (i < STEM_NAMES.length - 1) {
+          const stem = keys[i];
+          const blob = blobs[stem];
+          if (!blob) continue;
+          out[stem] = await this.decodeBlobToBuffer(ctx, blob);
+          if (i < keys.length - 1) {
             await new Promise<void>((r) => setTimeout(r, 0));
           }
         }
         map = out;
       } else {
         const decodedEntries = await Promise.all(
-          STEM_NAMES.map(async (stem) => {
-            const decoded = await this.decodeBlobToBuffer(ctx, blobs[stem]);
+          keys.map(async (stem) => {
+            const blob = blobs[stem];
+            if (!blob) return null;
+            const decoded = await this.decodeBlobToBuffer(ctx, blob);
             return [stem, decoded] as const;
           })
         );
-        map = Object.fromEntries(decodedEntries) as Record<StemName, AudioBuffer>;
+        map = Object.fromEntries(
+          decodedEntries.filter((e): e is readonly [StemName | 'backing_vocals', AudioBuffer] => e !== null)
+        ) as DecodedStemBuffers;
       }
 
       if (this.disposed || gen !== this.loadGeneration) {
@@ -626,6 +653,7 @@ export class StemMixerEngine {
     return this.enqueueOp(async () => {
       this.levels = {
         vocals: 100,
+        backing_vocals: 100,
         ai_vocals: this.buffers.ai_vocals ? 100 : 0,
         guitar: 100,
         drums: 100,
@@ -633,6 +661,7 @@ export class StemMixerEngine {
       };
       this.muted = {
         vocals: false,
+        backing_vocals: false,
         ai_vocals: false,
         guitar: false,
         drums: false,
@@ -640,6 +669,7 @@ export class StemMixerEngine {
       };
       this.solo = {
         vocals: false,
+        backing_vocals: false,
         ai_vocals: false,
         guitar: false,
         drums: false,
@@ -677,6 +707,7 @@ export class StemMixerEngine {
   getMeterLevels(): StemMeterSnapshot {
     const snapshot: StemMeterSnapshot = {
       vocals: 0,
+      backing_vocals: 0,
       ai_vocals: 0,
       guitar: 0,
       drums: 0,
@@ -702,6 +733,7 @@ export class StemMixerEngine {
   getState(): MixerEngineState {
     return {
       loaded: this.backend !== 'idle',
+      hasBackingVocalLoaded: Boolean(this.buffers.backing_vocals),
       hasAiVocalLoaded: Boolean(this.buffers.ai_vocals),
       engineBackend: this.backend,
       audioContextState: this.ctx ? this.ctx.state : 'uninitialized',
@@ -796,7 +828,7 @@ export class StemMixerEngine {
   }
 
   private async loadBuffersInternal(
-    stems: Record<StemName, AudioBuffer>,
+    stems: DecodedStemBuffers,
     gen: number
   ): Promise<MixerEngineState> {
     if (this.disposed || gen !== this.loadGeneration) {
@@ -810,12 +842,18 @@ export class StemMixerEngine {
     }
 
     this.buffers = { ...stems };
+    if (!stems.backing_vocals) {
+      delete this.buffers.backing_vocals;
+      this.muted.backing_vocals = false;
+      this.solo.backing_vocals = false;
+    }
     this.levels.ai_vocals = 0;
     this.muted.ai_vocals = false;
     this.solo.ai_vocals = false;
 
     this.durationSec = Math.max(
       stems.vocals.duration,
+      stems.backing_vocals?.duration ?? 0,
       stems.guitar.duration,
       stems.drums.duration,
       stems.others.duration
@@ -1127,9 +1165,11 @@ export class StemMixerEngine {
   }
 
   private applyGains(): void {
-    const activeChannels = MIXER_CHANNELS.filter(
-      (ch) => ch !== 'ai_vocals' || Boolean(this.buffers.ai_vocals)
-    );
+    const activeChannels = MIXER_CHANNELS.filter((ch) => {
+      if (ch === 'ai_vocals') return Boolean(this.buffers.ai_vocals);
+      if (ch === 'backing_vocals') return Boolean(this.buffers.backing_vocals);
+      return true;
+    });
     const anySolo = activeChannels.some((ch) => this.solo[ch]);
     const now = this.ctx?.currentTime ?? 0;
 

@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Sliders,
   Sparkles,
+  Users,
   Volume2,
   Zap,
 } from 'lucide-react';
@@ -46,6 +47,7 @@ interface BandBoxMixerProps {
   audioFormat: AudioFormat;
   engineBackend: string;
   engineLoaded: boolean;
+  hasBackingVocalLoaded?: boolean;
   hasAiVocalLoaded?: boolean;
   audioUnlockNeeded?: boolean;
   songStatus?: SongStatus | null;
@@ -80,11 +82,14 @@ interface BandBoxMixerProps {
   localhostUpgradeUrl?: string | null;
 }
 
+type StripStemKey = StemName | 'backing_vocals';
+
 const STEM_UI: Record<
-  StemName,
+  StripStemKey,
   { label: string; thai: string; color: string; icon: typeof Mic2 }
 > = {
-  vocals: { label: 'VOCALS', thai: 'เสียงศิลปินต้นฉบับ', color: '#ff7a2f', icon: Mic2 },
+  vocals: { label: 'VOCALS', thai: 'เสียงนักร้องหลัก', color: '#ff7a2f', icon: Mic2 },
+  backing_vocals: { label: 'BACKING', thai: 'เสียงคอรัส/ประสาน', color: '#a78bfa', icon: Users },
   guitar: { label: 'GUITAR', thai: 'กีตาร์', color: '#22d3ee', icon: Guitar },
   drums: { label: 'DRUMS', thai: 'กลอง', color: '#fb7185', icon: Drum },
   others: { label: 'OTHERS', thai: 'เบส/คีย์บอร์ด/อื่นๆ', color: '#34d399', icon: Disc3 },
@@ -188,6 +193,7 @@ export const BandBoxMixer = memo(function BandBoxMixer({
   audioFormat,
   engineBackend,
   engineLoaded,
+  hasBackingVocalLoaded = false,
   hasAiVocalLoaded = false,
   audioUnlockNeeded,
   songStatus,
@@ -221,7 +227,14 @@ export const BandBoxMixer = memo(function BandBoxMixer({
   onExportFullCover,
   localhostUpgradeUrl,
 }: BandBoxMixerProps) {
-  const anySolo = MIXER_CHANNELS.some((ch) => (ch === 'ai_vocals' ? hasAiVocalLoaded && solo[ch] : solo[ch]));
+  const anySolo = MIXER_CHANNELS.some((ch) => {
+    if (ch === 'ai_vocals') return hasAiVocalLoaded && solo[ch];
+    if (ch === 'backing_vocals') return hasBackingVocalLoaded && solo[ch];
+    return solo[ch];
+  });
+  const visibleStems: StripStemKey[] = hasBackingVocalLoaded
+    ? ['vocals', 'backing_vocals', 'guitar', 'drums', 'others']
+    : STEM_NAMES;
   const formatMeta = AUDIO_FORMAT_META[audioFormat];
   const stemsDisabled = Boolean(disabled || !engineLoaded);
   const aiTrackDisabled = Boolean(stemsDisabled || !hasAiVocalLoaded);
@@ -243,7 +256,8 @@ export const BandBoxMixer = memo(function BandBoxMixer({
           </div>
           <div>
             <h2 className="font-display text-base font-bold tracking-wide text-white">
-              STEM AI CONSOLE <span className="text-[#ff7a2f]">4+1 CH</span>
+              STEM AI CONSOLE{' '}
+              <span className="text-[#ff7a2f]">{hasBackingVocalLoaded ? '5+1 CH' : '4+1 CH'}</span>
             </h2>
             <p className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
               <span>ปรับอิสระ 0–100% + แทร็กเสียงโคลน AI ร้องคู่ศิลปิน • Engine:</span>
@@ -298,7 +312,9 @@ export const BandBoxMixer = memo(function BandBoxMixer({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
               <span className="inline-flex items-center gap-2 font-semibold">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                4-CH STEM AI พร้อมใช้งาน — ปรับเสียง Vocals / Guitar / Drums / Others ได้ทันที!
+                {hasBackingVocalLoaded
+                  ? '5-CH STEM AI พร้อมใช้งาน — แยกเสียงร้องหลัก / คอรัส (Backing) / Guitar / Drums / Others แล้ว!'
+                  : '4-CH STEM AI พร้อมใช้งาน — ปรับเสียง Vocals / Guitar / Drums / Others ได้ทันที!'}
               </span>
               {engineBackend === 'web-audio-fallback' &&
                 (localhostUpgradeUrl ? (
@@ -387,9 +403,13 @@ export const BandBoxMixer = memo(function BandBoxMixer({
         )}
       </div>
 
-      {/* 4 Stem Channel Strips */}
-      <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 ${stemsDisabled ? 'opacity-55' : ''}`}>
-        {STEM_NAMES.map((stem) => {
+      {/* 4 or 5 Stem Channel Strips (auto-expands with Backing Chorus track when separated) */}
+      <div
+        className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${
+          hasBackingVocalLoaded ? 'xl:grid-cols-5' : 'xl:grid-cols-4'
+        } ${stemsDisabled ? 'opacity-55' : ''}`}
+      >
+        {visibleStems.map((stem) => {
           const ui = STEM_UI[stem];
           const Icon = ui.icon;
           const level = levels[stem];

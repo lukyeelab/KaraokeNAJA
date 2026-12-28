@@ -211,6 +211,7 @@ export interface FullscreenMixerControlProps {
   solo: MixerFlags;
   pitchSemitones: number;
   lockDrumsPitch: boolean;
+  hasBackingVocalLoaded?: boolean;
   hasAiVocalLoaded: boolean;
   songStatus: SongStatus | null;
   isDispatchingAi?: boolean;
@@ -252,14 +253,21 @@ const CHANNEL_META: Array<{
   {
     key: 'vocals',
     label: 'VOCALS',
-    sub: 'เสียงนักร้องต้นฉบับ',
+    sub: 'เสียงนักร้องหลัก',
     color: '#ff7a2f',
     textClass: 'text-orange-300',
   },
   {
+    key: 'backing_vocals',
+    label: 'BACKING',
+    sub: 'เสียงคอรัส/ประสาน',
+    color: '#a78bfa',
+    textClass: 'text-violet-300',
+  },
+  {
     key: 'ai_vocals',
     label: 'AI VOCALS',
-    sub: 'เสียงโคลน (แทร็ก 5)',
+    sub: 'เสียงโคลน AI',
     color: '#e879f9',
     textClass: 'text-fuchsia-300',
   },
@@ -294,6 +302,7 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
   tempoRate,
   lockDrumsPitch,
   engineLoaded,
+  hasBackingVocalLoaded = false,
   hasAiVocalLoaded,
   disabled,
   songStatus,
@@ -335,7 +344,9 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
             <AudioLines className="h-4 w-4" />
           </span>
           <div>
-            <p className="text-xs font-bold text-white">สตูดิโอมิกเซอร์ (4+1 CH)</p>
+            <p className="text-xs font-bold text-white">
+              สตูดิโอมิกเซอร์ ({hasBackingVocalLoaded ? '5+1' : '4+1'} CH)
+            </p>
             <p className="text-[11px] text-slate-400">
               {canMix ? 'ปรับสเต็ม คีย์ และความเร็วสดได้ทันที' : 'รอเสียง Stem AI พร้อมใช้งาน'}
             </p>
@@ -383,9 +394,11 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
           </button>
         )}
 
-        {/* 5-Channel Faders */}
+        {/* Channel Faders */}
         <div className="space-y-2.5">
-          {CHANNEL_META.map((ch) => {
+          {CHANNEL_META.filter(
+            (ch) => ch.key !== 'backing_vocals' || hasBackingVocalLoaded
+          ).map((ch) => {
             const isAi = ch.key === 'ai_vocals';
             const channelDisabled = !canMix || (isAi && !hasAiVocalLoaded);
             const val = levels[ch.key] ?? 0;

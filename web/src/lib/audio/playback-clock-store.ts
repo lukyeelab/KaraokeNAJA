@@ -25,6 +25,7 @@ const MIN_FRAME_INTERVAL_MS = 32; // ~30fps throttle for tablet CPU/battery effi
 function createZeroMeters(): StemMeterSnapshot {
   return {
     vocals: 0,
+    backing_vocals: 0,
     ai_vocals: 0,
     guitar: 0,
     drums: 0,
@@ -33,7 +34,14 @@ function createZeroMeters(): StemMeterSnapshot {
 }
 
 function hasNonZeroMeters(m: StemMeterSnapshot): boolean {
-  return m.vocals !== 0 || m.ai_vocals !== 0 || m.guitar !== 0 || m.drums !== 0 || m.others !== 0;
+  return (
+    m.vocals !== 0 ||
+    m.backing_vocals !== 0 ||
+    m.ai_vocals !== 0 ||
+    m.guitar !== 0 ||
+    m.drums !== 0 ||
+    m.others !== 0
+  );
 }
 
 function sanitizeTime(value: number): number {

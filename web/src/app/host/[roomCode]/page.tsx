@@ -13,7 +13,11 @@ import { InlineSearchResultsView } from '@/components/InlineSearchResultsView';
 import { QrShareDialog } from '@/components/QrShareDialog';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { VoiceCloneDialog } from '@/components/VoiceCloneDialog';
-import { StemMixerEngine } from '@/lib/audio/stem-mixer-engine';
+import {
+  StemMixerEngine,
+  type DecodableStemBlobs,
+  type DecodedStemBuffers,
+} from '@/lib/audio/stem-mixer-engine';
 import {
   createPlaybackClockStore,
   type PlaybackClockStore,
@@ -75,6 +79,8 @@ function fingerprintQueueItem(item: QueueItem | null): string {
     s.lyricsSynced?.length || 0,
     s.errorMessage || '',
     df?.vocals?.fileId || '',
+    df?.backing_vocals?.fileId || '',
+    df?.leadSplitDone ? '1' : '0',
     df?.localCached ? '1' : '0',
     df?.vocals?.localOnly ? '1' : '0',
     df?.subtitles?.updatedAt || '',
@@ -171,14 +177,16 @@ export default function HostStagePage() {
   const [isDispatchingAi, setIsDispatchingAi] = useState(false);
   const [audioUnlockNeeded, setAudioUnlockNeeded] = useState(false);
 
-  // Mixer UI state synced from StemMixerEngine (4 core stems + independent 5th AI Vocals track)
+  // Mixer UI state synced from StemMixerEngine (4 core stems + optional Backing Chorus + independent AI Vocals track)
   const [engineLoaded, setEngineLoaded] = useState(false);
+  const [hasBackingVocalLoaded, setHasBackingVocalLoaded] = useState(false);
   const [hasAiVocalLoaded, setHasAiVocalLoaded] = useState(false);
   const [engineBackend, setEngineBackend] = useState('idle');
   const [isPlaying, setIsPlaying] = useState(false);
   const [durationSec, setDurationSec] = useState(0);
   const [levels, setLevels] = useState<MixerLevels>({
     vocals: 100,
+    backing_vocals: 100,
     ai_vocals: 0,
     guitar: 100,
     drums: 100,
@@ -186,6 +194,7 @@ export default function HostStagePage() {
   });
   const [muted, setMuted] = useState<MixerFlags>({
     vocals: false,
+    backing_vocals: false,
     ai_vocals: false,
     guitar: false,
     drums: false,
@@ -193,6 +202,7 @@ export default function HostStagePage() {
   });
   const [solo, setSolo] = useState<MixerFlags>({
     vocals: false,
+    backing_vocals: false,
     ai_vocals: false,
     guitar: false,
     drums: false,
@@ -236,7 +246,7 @@ export default function HostStagePage() {
   const preloadedNextRef = useRef<{
     canonicalKey: string;
     audioFormat: AudioFormat;
-    buffers: Record<StemName, AudioBuffer>;
+    buffers: DecodedStemBuffers;
     originalVocalsBlob: Blob;
     lyricsSynced: SyncedLine[];
   } | null>(null);
@@ -277,6 +287,7 @@ export default function HostStagePage() {
     clockStore.syncFromEngine();
     const st = eng.getState();
     setEngineLoaded(st.loaded);
+    setHasBackingVocalLoaded(st.hasBackingVocalLoaded);
     setHasAiVocalLoaded(st.hasAiVocalLoaded);
     setEngineBackend(st.engineBackend);
     setIsPlaying(st.isPlaying);
@@ -623,15 +634,18 @@ export default function HostStagePage() {
   );
 
   const handleAiRealignLyrics = useCallback(
-    async (customLyrics?: string) => {
+    async (customLyrics?: string, mode: 'concert' | 'whisper' = 'concert') => {
       const song = playing ? (playing.song as SongRecord) : null;
       if (!song || song.status !== 'ready') return;
       const trimmedCustom = customLyrics?.trim() || '';
+      const effectiveMode = trimmedCustom ? 'concert' : mode;
       setIsRealigningLyrics(true);
       showToast(
         trimmedCustom
           ? 'AI กำลังซิงค์เนื้อเพลงที่คุณวางกับคลื่นเสียงร้อง (~6–15 วินาที)...'
-          : 'AI กำลังจับคลื่นเสียงร้องทุกคำ (Forced Alignment ~6–15 วินาที)...'
+          : effectiveMode === 'whisper'
+            ? 'AI กำลังถอดเนื้อเพลงจากเสียงร้องโดยตรง (~10–20 วินาที)...'
+            : 'AI กำลังจับคลื่นเสียงร้องทุกคำและตัดเสียงคุย (~6–15 วินาที)...'
       );
       try {
         const res = await fetch(`/api/songs/${encodeURIComponent(song.id)}/sync`, {
@@ -643,7 +657,7 @@ export default function HostStagePage() {
           body: JSON.stringify({
             roomCode,
             hostToken,
-            mode: 'concert',
+            mode: effectiveMode,
             ...(trimmedCustom ? { customLyrics: trimmedCustom } : {}),
           }),
         });
@@ -651,6 +665,7 @@ export default function HostStagePage() {
           ok?: boolean;
           lines?: number;
           mode?: LyricsAlignmentMode;
+          banter_removed?: number;
           subtitles?: { updatedAt?: string };
           lyrics_synced?: SyncedLine[];
           error?: string;
@@ -664,7 +679,7 @@ export default function HostStagePage() {
         if (nextLines.length > 0) {
           setStageLyrics(nextLines);
           setLyricsAlignedByWorker(true);
-          setLyricsMode(data.mode || 'concert');
+          setLyricsMode(data.mode || effectiveMode);
           setSyncOffsetMs(0);
           localStorage.removeItem(`bandbox_lyrics_offset_${song.canonicalKey}_aligned`);
           await karaokeCache.updateLyrics(
@@ -674,8 +689,14 @@ export default function HostStagePage() {
           );
         }
         await fetchHostQueue();
+        const banterNote =
+          typeof data.banter_removed === 'number' && data.banter_removed > 0
+            ? ` (ตัดช่วงพูดคุย ${data.banter_removed} ช่วง)`
+            : '';
         showToast(
-          `AI ซิงค์เนื้อร้องตรงกับคลื่นเสียงแล้ว (${data.lines ?? nextLines.length} ท่อน) และบันทึกขึ้น Drive + Supabase เรียบร้อย!`
+          effectiveMode === 'whisper'
+            ? `AI ถอดเนื้อจากเสียงร้องเสร็จแล้ว (${data.lines ?? nextLines.length} ท่อน)${banterNote} — บันทึกขึ้น Drive + Supabase เรียบร้อย!`
+            : `AI ซิงค์เนื้อร้องตรงกับคลื่นเสียงแล้ว (${data.lines ?? nextLines.length} ท่อน)${banterNote} — บันทึกขึ้น Drive + Supabase เรียบร้อย!`
         );
       } catch {
         showToast('เชื่อมต่อ AI Worker เพื่อจับซับไม่สำเร็จ');
@@ -687,11 +708,14 @@ export default function HostStagePage() {
   );
 
   const downloadAllStemsParallel = useCallback(
-    async (song: SongRecord): Promise<Record<StemName, Blob>> => {
+    async (song: SongRecord): Promise<DecodableStemBlobs> => {
       const adapter = new GoogleDriveGasAdapter(roomCode, hostToken);
-      const entries = await Promise.all(
+      const fmtMap = song.driveFiles?.formats?.[song.audioFormat];
+      const backingMeta = fmtMap?.backing_vocals ?? song.driveFiles?.backing_vocals;
+
+      const corePromise = Promise.all(
         STEM_NAMES.map(async (stem) => {
-          const fileMeta = song.driveFiles?.[stem];
+          const fileMeta = fmtMap?.[stem] ?? song.driveFiles?.[stem];
           const blob = await adapter.downloadStemViaProxy(
             {
               canonicalKey: song.canonicalKey,
@@ -704,7 +728,27 @@ export default function HostStagePage() {
           return [stem, blob] as const;
         })
       );
-      return Object.fromEntries(entries) as Record<StemName, Blob>;
+
+      const backingPromise: Promise<Blob | undefined> = backingMeta
+        ? adapter
+            .downloadStemViaProxy(
+              {
+                canonicalKey: song.canonicalKey,
+                format: song.audioFormat,
+                stem: 'backing_vocals',
+                fileId: backingMeta.fileId || undefined,
+              },
+              hostToken
+            )
+            .catch(() => undefined)
+        : Promise.resolve(undefined);
+
+      const [entries, backingBlob] = await Promise.all([corePromise, backingPromise]);
+      const result = Object.fromEntries(entries) as DecodableStemBlobs;
+      if (backingBlob) {
+        result.backing_vocals = backingBlob;
+      }
+      return result;
     },
     [roomCode, hostToken]
   );
@@ -1236,11 +1280,17 @@ export default function HostStagePage() {
           return;
         }
 
-        // Fast Path B: IndexedDB Cache Hit (zero network!)
+        // Fast Path B: IndexedDB Cache Hit (zero network! Re-fetches if song gained a new backing_vocals track)
         const cached = await karaokeCache.get(playingCanonicalKey);
+        const serverHasBacking = Boolean(
+          song.driveFiles?.formats?.[playingAudioFormat]?.backing_vocals ||
+            song.driveFiles?.backing_vocals
+        );
+        const cacheHasBacking = Boolean(cached?.stems?.backing_vocals);
         if (
           cached &&
           cached.audioFormat === playingAudioFormat &&
+          (!serverHasBacking || cacheHasBacking) &&
           !cancelled &&
           activeQueueItemIdRef.current === playingId &&
           engineRef.current
@@ -2217,8 +2267,8 @@ export default function HostStagePage() {
   }, [handleTriggerAiSeparation]);
 
   const handleAiRealignSync = useCallback(
-    (custom?: string) => {
-      void handleAiRealignLyrics(custom);
+    (custom?: string, mode?: 'concert' | 'whisper') => {
+      void handleAiRealignLyrics(custom, mode);
     },
     [handleAiRealignLyrics]
   );
@@ -2288,6 +2338,11 @@ export default function HostStagePage() {
     [settings.audioFormat, settings.replaceExistingFormat, requestedBy, handleAddSongSubmit]
   );
 
+  const currentLyricsText = useMemo(
+    () => stageLyrics.map((l) => l.text).join('\n'),
+    [stageLyrics]
+  );
+
   const mixerProps = useMemo(
     () => ({
       levels,
@@ -2295,6 +2350,7 @@ export default function HostStagePage() {
       solo,
       pitchSemitones,
       lockDrumsPitch,
+      hasBackingVocalLoaded,
       hasAiVocalLoaded,
       songStatus: playingSongRecord ? playingSongRecord.status : null,
       isDispatchingAi,
@@ -2319,6 +2375,7 @@ export default function HostStagePage() {
       solo,
       pitchSemitones,
       lockDrumsPitch,
+      hasBackingVocalLoaded,
       hasAiVocalLoaded,
       playingSongRecord,
       isDispatchingAi,
@@ -2550,6 +2607,7 @@ export default function HostStagePage() {
               isRealigningLyrics={isRealigningLyrics}
               canRealignLyrics={canRealignLyrics}
               syncSavedToCloud={syncSavedToCloud}
+              currentLyricsText={currentLyricsText}
               mvIntroEndSec={mvIntroEndSec}
               statusBanner={statusBanner}
               miniMode={searchViewOpen}
@@ -2594,6 +2652,7 @@ export default function HostStagePage() {
               audioFormat={settings.audioFormat}
               engineBackend={engineBackend}
               engineLoaded={engineLoaded}
+              hasBackingVocalLoaded={hasBackingVocalLoaded}
               hasAiVocalLoaded={hasAiVocalLoaded}
               audioUnlockNeeded={audioUnlockNeeded}
               songStatus={playingSongRecord ? playingSongRecord.status : null}
@@ -2685,6 +2744,7 @@ export default function HostStagePage() {
           isRealigningLyrics={isRealigningLyrics}
           canRealignLyrics={canRealignLyrics}
           syncSavedToCloud={syncSavedToCloud}
+          currentLyricsText={currentLyricsText}
           onPlayPause={handlePlayPause}
           onSeek={handleSeek}
           onSkipNext={handleSkipNextSync}

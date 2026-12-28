@@ -7,7 +7,7 @@ import { resolveAllHomePcWorkers } from '@/lib/worker-registry';
 const SAFE_KEY_RE = /^[a-zA-Z0-9._-]{1,100}$/;
 const SAFE_VOICE_RE = /^[a-z0-9_-]{2,64}$/;
 const VALID_FORMATS = new Set<AudioFormat>(['flac', 'opus', 'wav']);
-const VALID_STEMS = new Set<StemName>(STEM_NAMES);
+const VALID_STEMS = new Set<string>([...STEM_NAMES, 'backing_vocals']);
 
 /**
  * Fetches with a timeout strictly on establishing connection + receiving headers.
@@ -35,7 +35,7 @@ export async function GET(req: NextRequest) {
   const roomCode = (sp.get('roomCode') || '').trim().toUpperCase();
   const canonicalKey = (sp.get('canonicalKey') || '').trim();
   const format = (sp.get('format') || 'flac').trim().toLowerCase() as AudioFormat;
-  const stem = (sp.get('stem') || '').trim().toLowerCase() as StemName;
+  const stem = (sp.get('stem') || '').trim().toLowerCase();
   const voiceId = (sp.get('voiceId') || '').trim().toLowerCase();
   const fileId = (sp.get('fileId') || '').trim();
   const hostToken = req.headers.get('x-host-token') || sp.get('hostToken') || '';

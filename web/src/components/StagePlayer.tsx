@@ -64,6 +64,7 @@ interface StagePlayerProps {
   isRealigningLyrics?: boolean;
   canRealignLyrics?: boolean;
   syncSavedToCloud?: boolean;
+  currentLyricsText?: string;
   mvIntroEndSec?: number;
   statusBanner?: string | null;
   onPlayPause: () => void;
@@ -74,7 +75,7 @@ interface StagePlayerProps {
   onAdjustSyncOffset: (deltaMs: number) => void;
   onResetSyncOffset: () => void;
   onSyncFirstLineHere?: () => void;
-  onAiRealignLyrics?: (customLyrics?: string) => void;
+  onAiRealignLyrics?: (customLyrics?: string, mode?: 'concert' | 'whisper') => void;
   onSkipMvIntro?: () => void;
   onFullscreenChange?: (isFs: boolean) => void;
   onExternalDuration?: (durationSec: number) => void;
@@ -470,6 +471,7 @@ export const StagePlayer = memo(
       isRealigningLyrics = false,
       canRealignLyrics = false,
       syncSavedToCloud = false,
+      currentLyricsText = '',
       mvIntroEndSec = 0,
       statusBanner,
       onPlayPause,
@@ -1523,6 +1525,7 @@ export const StagePlayer = memo(
           isRealigningLyrics={isRealigningLyrics}
           canRealignLyrics={canRealignLyrics}
           syncSavedToCloud={syncSavedToCloud}
+          currentLyricsText={currentLyricsText}
           onPlayPause={onPlayPause}
           onSeek={onSeek}
           onSkipNext={onSkipNext}

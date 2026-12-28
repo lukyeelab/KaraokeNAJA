@@ -34,6 +34,226 @@ LIVE_CONCERT_RE = re.compile(
     re.IGNORECASE,
 )
 NORM_KEEP_RE = re.compile(r"[^\u0E00-\u0E7Fa-z0-9]+")
+_THAI_TONE_RE = re.compile(r"[\u0E48-\u0E4C]")
+_PUNCT_SPLIT_RE = re.compile(r"[\s,.;:!?~♪♫\-_/\"'()\[\]「」『』]+")
+
+# Pure vocalizations / hype cries / melisma ad-libs (never real lyric lines)
+_ALWAYS_ADLIB_TOKENS = {
+    # Thai (after tone-mark removal & consecutive-char collapse)
+    "โว", "โวว", "โอ", "โอว", "เฮ", "เฮฮ", "ฮฮ", "เย", "เยฮ", "อู", "อูว",
+    "ฮู", "ฮูว", "ฮา", "ฮะ", "วู", "วูว", "วาว", "อืม", "อือ", "เออ",
+    "โฮ", "โฮว", "โย", "โยว", "อะ", "อึ", "หือ", "หืม", "เหอ", "เหย",
+    # English (after consecutive-letter collapse)
+    "woah", "whoa", "woa", "woh", "oh", "o", "ah", "a", "uh", "u",
+    "yeah", "yeh", "ya", "yah", "hey", "he", "yo", "wo", "woo", "hoo",
+    "hu", "huh", "hm", "m", "ha", "hah", "ooh", "aah", "aye", "ay",
+}
+_REPEAT_ONLY_ADLIB_TOKENS = {"ลา", "นา", "ดา", "อา", "la", "na", "da", "ba", "do", "du", "pa"}
+
+_STRONG_BANTER_PATTERNS = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"สวัสดี\s*ครับ",
+        r"สวัสดี\s*ค่ะ",
+        r"พวกเรา\s*วง",
+        r"วงดนตรี",
+        r"น้องใหม่",
+        r"ชื่อ\s*วง\s*ว่า",
+        r"ขอ\s*เสียง\s*(?:หน่อย|ปรบมือ|กรี๊ด|ดัง)",
+        r"ปรบมือ\s*(?:ให้|หน่อย|ดัง)",
+        r"ยกมือ\s*ขึ้น",
+        r"ร้อง\s*(?:ตาม|ด้วยกัน|พร้อมกัน)",
+        r"เพลง\s*(?:ต่อไป|ถัดไป|นี้|สุดท้าย|แรก)",
+        r"ขอบคุณ\s*(?:ครับ|ค่ะ|ทุก\s*คน|ทุก\s*ท่าน)",
+        r"ขอบคุณ\s*มาก\s*(?:ครับ|ค่ะ)",
+        r"เจอกัน\s*(?:ใหม่|ครั้งหน้า)",
+        r"สนุก\s*(?:มั้ย|ไหม|กัน)",
+        r"พร้อม\s*(?:มั้ย|ไหม|หรือยัง|รึยัง)",
+        r"เช็ก\s*เสียง",
+        r"ซาวด์\s*เช็ก",
+        r"แนะนำ\s*ตัว",
+        r"\bladies\s+and\s+gentlemen\b",
+        r"\bmake\s+some\s+noise\b",
+        r"\bput\s+your\s+hands\s+up\b",
+        r"\bsing\s+(?:it\s+)?with\s+me\b",
+        r"\bthank\s+you\s+(?:so\s+much|everybody|everyone|guys)\b",
+        r"\bhow\s+(?:are\s+)?you\s+doing\b",
+        r"\bare\s+you\s+ready\b",
+        r"\bgive\s+it\s+up\s+for\b",
+        r"\bnext\s+song\b",
+        r"\bwe\s+are\s+the\s+band\b",
+        r"\bclap\s+your\s+hands\b",
+    )
+]
+
+_SOFT_BANTER_PATTERNS = [
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"ครับผม",
+        r"นะครับ",
+        r"นะคะ",
+        r"ขอบคุณ",
+        r"สวัสดี",
+        r"ทุกคน",
+        r"ทุกท่าน",
+        r"(?:^|\s)1\s*2\s*3(?:\s|$)",
+        r"หนึ่ง\s*สอง\s*สาม",
+    )
+]
+
+
+def _collapse_adlib_token(tok: str) -> tuple[str, bool]:
+    """Normalizes an elongated vocalization token -> (collapsed_base, was_elongated)."""
+    raw = tok.strip().lower().replace("ๆ", "")
+    if not raw:
+        return "", False
+    # Elongated if any char repeats 3+ times or Thai/Latin vowel/consonant repeats
+    was_elongated = bool(re.search(r"(.)\1{2,}", raw)) or "ๆ" in tok
+    no_tone = _THAI_TONE_RE.sub("", raw)
+    collapsed = re.sub(r"(.)\1+", r"\1", no_tone)
+    return collapsed, was_elongated
+
+
+def _is_vocalization_or_adlib(text: str) -> bool:
+    """Returns True when text consists purely of vocalizations/hype cries (e.g. โว้ววววว, เฮฮฮฮ้, Woah oh oh)."""
+    cleaned = BRACKET_NOISE_RE.sub(" ", (text or "").strip())
+    if not cleaned:
+        return True
+    tokens = [t for t in _PUNCT_SPLIT_RE.split(cleaned) if t]
+    if not tokens:
+        return True
+
+    # Also support joined Thai cries like "โว้ววววเฮ้" by checking token-by-token
+    adlib_count = 0
+    repeat_only_count = 0
+    for tok in tokens:
+        base, was_elongated = _collapse_adlib_token(tok)
+        if not base:
+            continue
+        if base in _ALWAYS_ADLIB_TOKENS:
+            adlib_count += 1
+            continue
+        if base in _REPEAT_ONLY_ADLIB_TOKENS:
+            if was_elongated or len(tokens) >= 2:
+                repeat_only_count += 1
+                continue
+            return False
+        # Handle compound joined vocalizations without spaces (e.g. "โว้วววเฮ้", "อูวววอาาา")
+        if len(base) <= 8:
+            rem = base
+            matched_compound = True
+            while rem:
+                found_piece = None
+                for piece in sorted(_ALWAYS_ADLIB_TOKENS | _REPEAT_ONLY_ADLIB_TOKENS, key=len, reverse=True):
+                    if len(piece) >= 2 and rem.startswith(piece):
+                        found_piece = piece
+                        break
+                if not found_piece:
+                    matched_compound = False
+                    break
+                rem = rem[len(found_piece) :]
+            if matched_compound and base != "":
+                adlib_count += 1
+                continue
+        return False
+
+    return (adlib_count + repeat_only_count) > 0
+
+
+def _is_stage_banter(text: str, sing_ratio: float = 0.0, strong_only: bool = False) -> bool:
+    """Detects live concert MC talk / band introductions / crowd hype so it can be cut from lyrics & vocals."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+
+    for pat in _STRONG_BANTER_PATTERNS:
+        if pat.search(cleaned):
+            # Guard against ultra-short sung hooks that happen to share a word at very high sing ratio
+            if sing_ratio >= 0.72 and len(_norm_lyric_text(cleaned)) < 10:
+                continue
+            return True
+
+    if not strong_only and sing_ratio < 0.35:
+        for pat in _SOFT_BANTER_PATTERNS:
+            if pat.search(cleaned):
+                return True
+
+    return False
+
+
+def mute_audio_spans(
+    input_wav: Path,
+    output_wav: Path,
+    spans: list[tuple[float, float]],
+    fade_sec: float = 0.06,
+) -> int:
+    """Smoothly fades out verified MC banter `(start, end)` spans in a WAV file with cosine ramps.
+
+    Writes atomically (safe when `output_wav == input_wav`) and returns the number of muted spans.
+    """
+    if not spans:
+        return 0
+    import soundfile as sf
+
+    data, sr = sf.read(str(input_wav), dtype="float32")
+    if sr <= 0 or len(data) == 0:
+        return 0
+    dur = len(data) / float(sr)
+
+    # Sort & merge overlapping or closely adjacent spans (gap <= 0.25s)
+    cleaned: list[tuple[float, float]] = []
+    for raw_st, raw_en in sorted(spans, key=lambda x: float(x[0])):
+        st = max(0.0, min(dur, float(raw_st)))
+        en = max(st, min(dur, float(raw_en)))
+        if en - st < 0.25:
+            continue
+        if cleaned and st <= cleaned[-1][1] + 0.25:
+            cleaned[-1] = (cleaned[-1][0], max(cleaned[-1][1], en))
+        else:
+            cleaned.append((st, en))
+
+    if not cleaned:
+        return 0
+
+    gain = np.ones(len(data), dtype=np.float32)
+    for st, en in cleaned:
+        eff_fade = min(max(0.005, float(fade_sec)), (en - st) * 0.4)
+        i_st = max(0, int(round(st * sr)))
+        i_en = min(len(data), int(round(en * sr)))
+        fade_samples = max(1, int(round(eff_fade * sr)))
+
+        fo_end = min(i_en, i_st + fade_samples)
+        fi_start = max(fo_end, i_en - fade_samples)
+
+        if fo_end > i_st:
+            t_out = np.linspace(0.0, 1.0, fo_end - i_st, dtype=np.float32)
+            ramp_out = 0.5 * (1.0 + np.cos(np.pi * t_out))
+            gain[i_st:fo_end] = np.minimum(gain[i_st:fo_end], ramp_out)
+        if fi_start > fo_end:
+            gain[fo_end:fi_start] = 0.0
+        if i_en > fi_start:
+            t_in = np.linspace(0.0, 1.0, i_en - fi_start, dtype=np.float32)
+            ramp_in = 0.5 * (1.0 - np.cos(np.pi * t_in))
+            gain[fi_start:i_en] = np.minimum(gain[fi_start:i_en], ramp_in)
+
+    if data.ndim > 1:
+        muted = data * gain[:, None]
+    else:
+        muted = data * gain
+
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_wav.with_name(output_wav.name + ".mute_part.wav")
+    try:
+        sf.write(str(tmp_path), np.clip(muted, -1.0, 1.0), sr, subtype="PCM_16")
+        os.replace(tmp_path, output_wav)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return len(cleaned)
 
 
 def is_likely_live_or_unofficial(
@@ -437,10 +657,12 @@ def _align_lyrics_to_vocal_waveform_scored(
             coarse_d = d_f / float(fps)
 
     # Stage 2: Fine onset-edge lock (±2.5s at 0.05s precision)
+    # Require sustained singing (>= 0.55s within 0.90s) so short isolated hype cries ("โว้ว!", "เฮ้!")
+    # before verse 1 never steal the first line's onset anchor.
     edges: list[float] = []
-    for k in range(30, n - 12):
+    for k in range(30, n - 18):
         if sing[k] and not sing[k - 1]:
-            if not sing[max(0, k - 30) : k].any() and int(sing[k : k + 12].sum()) >= 8:
+            if not sing[max(0, k - 30) : k].any() and int(sing[k : k + 18].sum()) >= 11:
                 edges.append(k / float(fps))
 
     anchors: list[float] = [float(lines[0]["start"])]
@@ -1059,13 +1281,14 @@ def _align_lrclib_to_whisper_stream(
     max_dur: float = 0.0,
     sing_mask: np.ndarray | None = None,
     sing_fps: int = 20,
+    banter_spans_out: list[tuple[float, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     """Audio-First Rearrangement-Safe Aligner for live concerts, acoustic & rearranged versions.
 
     Walks the ACTUAL sung acoustic phrases in chronological order and maps each sung phrase
     to the best matching clean canonical LRCLIB lyric line (with continuity bonus for normal
     verse/chorus flow, while natively supporting repeated choruses, skipped bridges, tempo
-    rubato, and 45s+ concert fan banter — never jumping 88s ahead or leaving 33s stuck lines!).
+    rubato, ad-lib rejection, hybrid extra-verse fill-in, and MC stage banter cutting!).
     """
     if not lrclib_lines or not whisper_words:
         return [], 0.0
@@ -1117,9 +1340,16 @@ def _align_lrclib_to_whisper_stream(
 
     while p_idx < n_phrases:
         p = phrases[p_idx]
+        p_text = str(p["text"]).strip()
         p_norm = str(p["norm"])
         p_st = float(p["start"])
         p_en = float(p["end"])
+        p_sr = _phrase_sing_ratio(p_st, p_en)
+
+        # 0. Reject pure vocalizations / hype cries ("โว้ววววว", "เฮฮฮฮ้", "Woah oh oh")
+        if _is_vocalization_or_adlib(p_text):
+            p_idx += 1
+            continue
 
         # 1. Score single LRCLIB lines against current acoustic phrase
         best_j = -1
@@ -1135,6 +1365,15 @@ def _align_lrclib_to_whisper_stream(
                 best_score = score
                 best_raw = raw
                 best_j = j
+
+        # 1.5 Cut live MC stage banter (drop from lyrics + record strong MC spans for audio muting)
+        if _is_stage_banter(p_text, sing_ratio=p_sr, strong_only=False) and best_raw < 0.28:
+            if banter_spans_out is not None and _is_stage_banter(
+                p_text, sing_ratio=p_sr, strong_only=True
+            ):
+                banter_spans_out.append((p_st, p_en))
+            p_idx += 1
+            continue
 
         # 2. Check if singer merged TWO adjacent LRCLIB lines into one breath (common in ballads!)
         best_pair: tuple[int, float, float] | None = None
@@ -1171,9 +1410,15 @@ def _align_lrclib_to_whisper_stream(
         # 3. Check if ONE long LRCLIB line was split across two adjacent acoustic phrases (p + p+1)
         if p_idx + 1 < n_phrases:
             p_next = phrases[p_idx + 1]
+            p_next_text = str(p_next["text"]).strip()
             gap_next = float(p_next["start"]) - p_en
             comb_dur = float(p_next["end"]) - p_st
-            if 0.0 <= gap_next <= 1.6 and comb_dur <= 9.5:
+            if (
+                0.0 <= gap_next <= 1.6
+                and comb_dur <= 9.5
+                and not _is_vocalization_or_adlib(p_next_text)
+                and not _is_stage_banter(p_next_text, sing_ratio=_phrase_sing_ratio(float(p_next["start"]), float(p_next["end"])), strong_only=True)
+            ):
                 merged_norm = p_norm + str(p_next["norm"])
                 best_mj = -1
                 best_mraw = 0.0
@@ -1218,13 +1463,15 @@ def _align_lrclib_to_whisper_stream(
             p_idx += 1
             continue
 
-        # 5. Unmatched acoustic phrase: keep ONLY if real sustained singing (rearranged extra verse),
-        #    drop dry spoken concert banter so crowd talk never pollutes lyrics!
+        # 5. Hybrid unmatched phrase: fill genuinely sung missing/changed verse from Whisper
+        #    while strictly dropping spoken stage banter & ad-libs!
         if (
             sing_mask is not None
-            and len(p_norm) >= 8
-            and (p_en - p_st) >= 1.2
-            and _phrase_sing_ratio(p_st, p_en) >= 0.48
+            and len(p_norm) >= 6
+            and (p_en - p_st) >= 1.0
+            and p_sr >= 0.42
+            and not _is_vocalization_or_adlib(p_text)
+            and not _is_stage_banter(p_text, sing_ratio=p_sr, strong_only=False)
         ):
             clean_words = [
                 {
@@ -1238,7 +1485,7 @@ def _align_lrclib_to_whisper_stream(
                 {
                     "start": p_st,
                     "end": p_en,
-                    "text": str(p["text"]).strip(),
+                    "text": p_text,
                     "words": clean_words,
                 }
             )
@@ -1277,6 +1524,126 @@ def _align_lrclib_to_whisper_stream(
     return final_lines, match_ratio
 
 
+def transcribe_vocals_pure_whisper(
+    vocals_wav_path: str,
+    config: WorkerConfig,
+    inst_paths: list[str] | None = None,
+    actual_duration_sec: float = 0.0,
+    lead_vocals_path: str | None = None,
+    title_hint: str = "",
+    banter_spans_out: list[tuple[float, float]] | None = None,
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Pure Whisper AI transcription directly from isolated vocals (skips LRCLIB completely).
+
+    Strips vocalizations/ad-libs and MC stage banter (recording high-confidence banter spans
+    for audio muting), then refines word timestamps via MMS_FA CTC Forced Alignment.
+    """
+    sing, _v_rms, _i_rms, wav_dur, fps = _compute_stem_envelopes(
+        vocals_wav_path, inst_paths=inst_paths, fps=20
+    )
+    max_dur = actual_duration_sec if actual_duration_sec > 0 else wav_dur
+    lang_hint = _detect_primary_language(title_hint)
+
+    whisper_words, whisper_segs = _transcribe_vocals_words(
+        vocals_wav_path,
+        config,
+        language_hint=lang_hint,
+        initial_prompt=None,
+    )
+
+    raw_phrases = (
+        _group_whisper_words_into_phrases(whisper_words) if whisper_words else []
+    )
+    if not raw_phrases and whisper_segs:
+        for seg in whisper_segs:
+            txt = str(seg.get("text") or "").strip()
+            if txt:
+                raw_phrases.append(
+                    {
+                        "start": float(seg["start"]),
+                        "end": float(seg["end"]),
+                        "text": txt,
+                        "norm": _norm_lyric_text(txt),
+                        "words": seg.get("words") or [],
+                    }
+                )
+
+    def _sr(st: float, en: float) -> float:
+        if len(sing) == 0:
+            return 0.0
+        i0 = max(0, int(round(st * fps)))
+        i1 = min(len(sing), int(round(en * fps)))
+        if i1 <= i0:
+            return 0.0
+        return float(sing[i0:i1].mean())
+
+    cleaned_lines: list[dict[str, Any]] = []
+    for p in raw_phrases:
+        txt = str(p.get("text") or "").strip()
+        if not txt or _is_vocalization_or_adlib(txt):
+            continue
+        st = max(0.0, float(p["start"]))
+        en = max(st + 0.35, float(p["end"]))
+        sr = _sr(st, en)
+        if _is_stage_banter(txt, sing_ratio=sr, strong_only=False):
+            if banter_spans_out is not None and _is_stage_banter(
+                txt, sing_ratio=sr, strong_only=True
+            ):
+                banter_spans_out.append((st, en))
+            continue
+        if max_dur > 0:
+            if st >= max_dur - 0.3:
+                continue
+            en = min(en, max_dur)
+        if en - st > 10.5:
+            en = st + 10.5
+        if cleaned_lines:
+            prev = cleaned_lines[-1]
+            if st < prev["start"] + 0.2:
+                st = prev["start"] + 0.2
+            if prev["end"] > st:
+                prev["end"] = round(max(prev["start"] + 0.25, st - 0.03), 3)
+        words = [
+            {
+                "start": round(max(st, float(w["start"])), 3),
+                "end": round(min(en, max(float(w["start"]) + 0.05, float(w["end"]))), 3),
+                "text": str(w["text"]),
+            }
+            for w in (p.get("words") or [])
+            if str(w.get("text") or "").strip()
+        ]
+        cleaned_lines.append(
+            {
+                "start": round(st, 3),
+                "end": round(max(st + 0.35, en), 3),
+                "text": txt,
+                "words": words,
+            }
+        )
+
+    if not cleaned_lines:
+        return [], "none", "whisper"
+
+    _release_whisper_cuda()
+    fa_res = align_lines_to_vocals(
+        cleaned_lines,
+        vocals_wav_path,
+        lead_vocals_path=lead_vocals_path,
+        allow_local_repair=False,
+        unload_after=config.unload_between_stages,
+    )
+    if fa_res is not None:
+        fa_lines, fa_meta = fa_res
+        if fa_lines and float(fa_meta.get("median_score") or 0.0) >= 0.03:
+            return fa_lines, "web_whisper", "whisper"
+
+    if len(sing) > 0 and sing.any():
+        cleaned_lines = _snap_line_boundaries_to_sing_mask(
+            cleaned_lines, sing, fps, max_dur, snap_starts=False
+        )
+    return cleaned_lines, "web_whisper", "whisper"
+
+
 def align_concert_lyrics_with_whisper(
     lrclib_lines: list[dict[str, Any]],
     plain_lyrics: str | None,
@@ -1285,10 +1652,11 @@ def align_concert_lyrics_with_whisper(
     inst_paths: list[str] | None = None,
     actual_duration_sec: float = 0.0,
     lead_vocals_path: str | None = None,
+    banter_spans_out: list[tuple[float, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
     """2-Stage Concert AI Aligner:
       Stage 1: Whisper (`large-v3-turbo`) discovers which lines are sung and in what order
-               (handling repeated choruses, skipped verses, and 45s+ fan banter).
+               (handling repeated choruses, skipped verses, ad-libs, and 45s+ fan banter).
       Stage 2: CTC Forced Alignment (`MMS_FA`) locks every word & syllable directly to the
                clean vocal waveform so melisma and pauses follow the singer tightly.
 
@@ -1327,6 +1695,7 @@ def align_concert_lyrics_with_whisper(
             max_dur=max_dur,
             sing_mask=sing,
             sing_fps=fps,
+            banter_spans_out=banter_spans_out,
         )
         if aligned and (match_ratio >= 0.18 or len(aligned) >= 6):
             fa_res = align_lines_to_vocals(
@@ -1347,12 +1716,33 @@ def align_concert_lyrics_with_whisper(
                 )
             return aligned, "lrclib", "concert"
 
-    # Fallback: Whisper's own word-level karaoke segments (filtered against dry non-music speech)
+    # Fallback: Whisper's own word-level karaoke segments (filtering ad-libs & MC banter)
     if whisper_segs:
-        chosen = whisper_segs
+        filtered_segs: list[dict[str, Any]] = []
+        for seg in whisper_segs:
+            txt = str(seg.get("text") or "").strip()
+            if not txt or _is_vocalization_or_adlib(txt):
+                continue
+            st = float(seg["start"])
+            en = float(seg["end"])
+            sr = 0.0
+            if len(sing) > 0:
+                i0 = max(0, int(round(st * fps)))
+                i1 = min(len(sing), int(round(en * fps)))
+                if i1 > i0:
+                    sr = float(sing[i0:i1].mean())
+            if _is_stage_banter(txt, sing_ratio=sr, strong_only=False):
+                if banter_spans_out is not None and _is_stage_banter(
+                    txt, sing_ratio=sr, strong_only=True
+                ):
+                    banter_spans_out.append((st, en))
+                continue
+            filtered_segs.append(seg)
+
+        chosen = filtered_segs
         if len(sing) > 0 and sing.any():
             sung_only = []
-            for seg in whisper_segs:
+            for seg in filtered_segs:
                 i0 = max(0, int(round(float(seg["start"]) * fps)))
                 i1 = min(len(sing), int(round(float(seg["end"]) * fps)))
                 if i1 > i0 and float(sing[i0:i1].mean()) >= 0.10:
@@ -1360,23 +1750,24 @@ def align_concert_lyrics_with_whisper(
             if len(sung_only) >= 4:
                 chosen = sung_only
 
-        fa_res = align_lines_to_vocals(
-            chosen,
-            vocals_wav_path,
-            lead_vocals_path=lead_vocals_path,
-            allow_local_repair=False,
-            unload_after=config.unload_between_stages,
-        )
-        if fa_res is not None:
-            fa_lines, fa_meta = fa_res
-            if fa_lines and float(fa_meta.get("median_score") or 0.0) >= 0.03:
-                return fa_lines, "web_whisper", "whisper"
-
-        if len(sing) > 0 and sing.any():
-            chosen = _snap_line_boundaries_to_sing_mask(
-                chosen, sing, fps, max_dur, snap_starts=False
+        if chosen:
+            fa_res = align_lines_to_vocals(
+                chosen,
+                vocals_wav_path,
+                lead_vocals_path=lead_vocals_path,
+                allow_local_repair=False,
+                unload_after=config.unload_between_stages,
             )
-        return chosen, "web_whisper", "whisper"
+            if fa_res is not None:
+                fa_lines, fa_meta = fa_res
+                if fa_lines and float(fa_meta.get("median_score") or 0.0) >= 0.03:
+                    return fa_lines, "web_whisper", "whisper"
+
+            if len(sing) > 0 and sing.any():
+                chosen = _snap_line_boundaries_to_sing_mask(
+                    chosen, sing, fps, max_dur, snap_starts=False
+                )
+            return chosen, "web_whisper", "whisper"
 
     return [], "none", "studio"
 
@@ -1389,11 +1780,12 @@ def build_synced_lyrics_with_meta(
     youtube_id: str | None = None,
     actual_duration_sec: float = 0.0,
     inst_paths: list[str] | None = None,
-    mode: Literal["auto", "studio", "concert"] = "auto",
+    mode: Literal["auto", "studio", "concert", "whisper"] = "auto",
     lead_vocals_path: str | None = None,
     custom_lyrics: str | None = None,
+    banter_spans_out: list[tuple[float, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
-    """Runs the per-song lyrics waterfall + Forced Vocal Alignment (Studio / Concert / Custom).
+    """Runs the per-song lyrics waterfall + Forced Vocal Alignment (Studio / Concert / Whisper / Custom).
 
     Returns `(lyrics_synced, lyrics_source, alignment_mode)` where:
     - `lyrics_source` is strictly one of `'lrclib' | 'web_whisper' | 'none'` (DB constraint safe)
@@ -1415,11 +1807,23 @@ def build_synced_lyrics_with_meta(
                     return fa_res[0], "lrclib", "concert"
             return custom_lines, "lrclib", "concert"
 
+    # Path 0.5: Explicit Pure Whisper Transcription mode (skips LRCLIB completely)
+    if vocals_wav_path and mode == "whisper":
+        return transcribe_vocals_pure_whisper(
+            vocals_wav_path,
+            config,
+            inst_paths=inst_paths,
+            actual_duration_sec=actual_duration_sec,
+            lead_vocals_path=lead_vocals_path,
+            title_hint=f"{title or ''} {artist or ''}".strip(),
+            banter_spans_out=banter_spans_out,
+        )
+
     synced_lines, plain_lyrics, studio_dur = fetch_lrclib(title, artist)
     title_looks_live = bool(LIVE_CONCERT_RE.search(f"{title or ''} {artist or ''}"))
 
-    # Path 1: Genuine live/concert/acoustic/rearranged title -> Whisper structure discovery + MMS_FA
-    if vocals_wav_path and title_looks_live and mode != "studio":
+    # Path 1: Genuine live/concert/acoustic/rearranged title OR explicit concert mode -> Whisper Hybrid + MMS_FA
+    if vocals_wav_path and (title_looks_live or mode == "concert") and mode != "studio":
         try:
             concert_lines, concert_src, concert_mode = align_concert_lyrics_with_whisper(
                 synced_lines,
@@ -1429,6 +1833,7 @@ def build_synced_lyrics_with_meta(
                 inst_paths=inst_paths,
                 actual_duration_sec=actual_duration_sec,
                 lead_vocals_path=lead_vocals_path,
+                banter_spans_out=banter_spans_out,
             )
             if concert_lines:
                 return concert_lines, concert_src, concert_mode
@@ -1507,6 +1912,7 @@ def build_synced_lyrics_with_meta(
                         inst_paths=inst_paths,
                         actual_duration_sec=actual_duration_sec,
                         lead_vocals_path=lead_vocals_path,
+                        banter_spans_out=banter_spans_out,
                     )
                     if c_lines:
                         return c_lines, c_src, c_mode
@@ -1533,6 +1939,7 @@ def build_synced_lyrics_with_meta(
                         inst_paths=inst_paths,
                         actual_duration_sec=actual_duration_sec,
                         lead_vocals_path=lead_vocals_path,
+                        banter_spans_out=banter_spans_out,
                     )
                     if c_lines:
                         return c_lines, c_src, c_mode
@@ -1560,44 +1967,19 @@ def build_synced_lyrics_with_meta(
 
         return synced_lines, "lrclib", "studio"
 
-    # Path 3: No LRCLIB match -> Whisper transcription on vocals + MMS_FA word refinement
+    # Path 3: No LRCLIB match -> Pure Whisper transcription (with ad-lib & banter filtering) + MMS_FA
     if vocals_wav_path:
-        start_offset = 0.0
-        sing_mask = None
-        wav_dur = actual_duration_sec
-        fps = 20
-        try:
-            sing_mask, _v_rms, i_rms, wav_dur, fps = _compute_stem_envelopes(
-                vocals_wav_path, inst_paths=inst_paths, fps=20
-            )
-            music_start = _detect_music_start_sec(i_rms, fps)
-            if music_start > 3.0:
-                start_offset = max(0.0, music_start - 0.5)
-        except Exception:
-            pass
-
-        aligned = align_with_whisper_vocals(
+        pure_lines, pure_src, pure_mode = transcribe_vocals_pure_whisper(
             vocals_wav_path,
             config,
-            plain_lyrics_hint=plain_lyrics,
-            start_offset_sec=start_offset,
+            inst_paths=inst_paths,
+            actual_duration_sec=actual_duration_sec,
+            lead_vocals_path=lead_vocals_path,
+            title_hint=f"{title or ''} {artist or ''}".strip(),
+            banter_spans_out=banter_spans_out,
         )
-        if aligned:
-            _release_whisper_cuda()
-            fa_res = align_lines_to_vocals(
-                aligned,
-                vocals_wav_path,
-                lead_vocals_path=lead_vocals_path,
-                allow_local_repair=False,
-                unload_after=config.unload_between_stages,
-            )
-            if fa_res is not None and fa_res[0] and float(fa_res[1].get("median_score") or 0.0) >= 0.03:
-                return fa_res[0], "web_whisper", "whisper"
-            if sing_mask is not None and len(sing_mask) > 0:
-                aligned = _snap_line_boundaries_to_sing_mask(
-                    aligned, sing_mask, fps, actual_duration_sec or wav_dur, snap_starts=False
-                )
-            return aligned, "web_whisper", "whisper"
+        if pure_lines:
+            return pure_lines, pure_src, pure_mode
 
     if plain_lyrics:
         fallback = parse_custom_lyrics(plain_lyrics)
@@ -1615,9 +1997,10 @@ def build_synced_lyrics(
     youtube_id: str | None = None,
     actual_duration_sec: float = 0.0,
     inst_paths: list[str] | None = None,
-    mode: Literal["auto", "studio", "concert"] = "auto",
+    mode: Literal["auto", "studio", "concert", "whisper"] = "auto",
     lead_vocals_path: str | None = None,
     custom_lyrics: str | None = None,
+    banter_spans_out: list[tuple[float, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     lines, source, _mode = build_synced_lyrics_with_meta(
         title,
@@ -1630,5 +2013,6 @@ def build_synced_lyrics(
         mode=mode,
         lead_vocals_path=lead_vocals_path,
         custom_lyrics=custom_lyrics,
+        banter_spans_out=banter_spans_out,
     )
     return lines, source

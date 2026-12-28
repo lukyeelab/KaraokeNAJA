@@ -24,7 +24,7 @@ export interface CachedSongEntry {
   artist: string;
   audioFormat: AudioFormat;
   durationSec: number;
-  stems: Record<StemName, Blob>;
+  stems: Record<StemName, Blob> & { backing_vocals?: Blob };
   lyricsSynced: SyncedLine[];
   lyricsUpdatedAt?: string;
   totalBytes: number;
@@ -195,7 +195,8 @@ export class KaraokeIndexedDbCache {
       entry.stems.vocals.size +
       entry.stems.guitar.size +
       entry.stems.drums.size +
-      entry.stems.others.size;
+      entry.stems.others.size +
+      (entry.stems.backing_vocals?.size ?? 0);
 
     const now = Date.now();
     const record: CachedSongEntry = {

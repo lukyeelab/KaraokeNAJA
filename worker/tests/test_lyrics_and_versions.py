@@ -1377,6 +1377,173 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
                 self.assertEqual(rvc_infer_fast._import_applio_converter(a26), ("B_CFG", "B_VC"))
                 self.assertEqual(rvc_infer_fast._import_applio_converter(aleg), ("R_CFG", "R_VC"))
 
+    def test_adlib_vocalization_filter_rejects_hype_and_keeps_lyrics(self) -> None:
+        from lyrics_engine import _is_vocalization_or_adlib
+
+        # Pure Thai & English vocalizations / hype cries must be rejected
+        for adlib in (
+            "โว้วววววววว",
+            "เฮฮฮฮ้",
+            "อูววว อาาา",
+            "Woah oh oh",
+            "Yeah yeah hey!",
+            "โอ้ว โอ้ว เย้",
+            "โว้ววววเฮ้",
+            "ลา ลา ลา",
+        ):
+            self.assertTrue(_is_vocalization_or_adlib(adlib), f"Expected ad-lib: {adlib}")
+
+        # Real Thai & English lyrics must NEVER be rejected
+        for real_line in (
+            "จำได้ไหมในวันที่รักของเรานั้นหอมหวาน",
+            "เธอคือเหตุผลที่ยังอยู่ตรงนี้",
+            "ขอบคุณที่ยังรักกันเสมอมา",
+            "ลาก่อนนะคนดี",
+            "I will always love you",
+            "Oh baby please stay with me",
+        ):
+            self.assertFalse(_is_vocalization_or_adlib(real_line), f"False ad-lib: {real_line}")
+
+    def test_stage_banter_detector_cuts_mc_talk_without_harming_lyrics(self) -> None:
+        from lyrics_engine import _is_stage_banter
+
+        self.assertTrue(
+            _is_stage_banter(
+                "สวัสดีครับพวกเราวงดนตรีน้องใหม่ชื่อวงว่า THREE MAN DOWN ครับ",
+                sing_ratio=0.1,
+                strong_only=True,
+            )
+        )
+        self.assertTrue(
+            _is_stage_banter("ขอบคุณครับ ขอเสียงหน่อยครับ", sing_ratio=0.15, strong_only=True)
+        )
+        self.assertTrue(
+            _is_stage_banter("Make some noise everybody! Put your hands up!", sing_ratio=0.2, strong_only=True)
+        )
+
+        # Real singing lyrics must NOT be flagged as strong MC banter
+        self.assertFalse(
+            _is_stage_banter("ขอบคุณที่ยังรักกันจนถึงวันนี้", sing_ratio=0.65, strong_only=True)
+        )
+        self.assertFalse(
+            _is_stage_banter("ขอบคุณที่ยังรักกันจนถึงวันนี้", sing_ratio=0.65, strong_only=False)
+        )
+        self.assertFalse(
+            _is_stage_banter("ฝนตกไหมทางนั้นหนาวไหม", sing_ratio=0.70, strong_only=False)
+        )
+
+    def test_hybrid_concert_aligner_fills_extra_verse_drops_adlibs_and_records_banter_spans(self) -> None:
+        import numpy as np
+        from lyrics_engine import _align_lrclib_to_whisper_stream
+
+        lrclib_lines = [
+            {"start": 10.0, "end": 14.0, "text": "ฝนตกไหมทางนั้นหนาวไหม", "words": []},
+            {"start": 15.0, "end": 19.0, "text": "เธอยังคิดถึงฉันอยู่หรือเปล่า", "words": []},
+            {"start": 20.0, "end": 24.0, "text": "ถ้าเหงาก็โทรมาหาได้เสมอ", "words": []},
+        ]
+
+        # Build a 40s sing_mask at 20 fps:
+        # 1..5s: MC stage banter (spoken, low sing_ratio)
+        # 6..7.5s: Hype ad-lib "โว้วววววววว"
+        # 10..24s: 3 canonical LRCLIB lines (high sing_ratio)
+        # 26..29s: Extra live concert sung line missing from LRCLIB (high sing_ratio)
+        fps = 20
+        sing_mask = np.zeros(40 * fps, dtype=bool)
+        sing_mask[10 * fps : 24 * fps] = True
+        sing_mask[26 * fps : 29 * fps] = True
+
+        whisper_words = [
+            # Spoken MC banter (1.0s - 4.8s)
+            {"start": 1.0, "end": 2.0, "text": "สวัสดีครับพวกเราวงดนตรีน้องใหม่"},
+            {"start": 2.1, "end": 3.5, "text": "ชื่อวงว่า"},
+            {"start": 3.6, "end": 4.8, "text": "THREE MAN DOWN ครับ"},
+            # Ad-lib shout (6.2s - 7.3s)
+            {"start": 6.2, "end": 7.3, "text": "โว้วววววววว"},
+            # Line 1 (10.0s - 13.5s)
+            {"start": 10.0, "end": 13.5, "text": "ฝนตกไหมทางนั้นหนาวไหม"},
+            # Line 2 (15.0s - 18.5s)
+            {"start": 15.0, "end": 18.5, "text": "เธอยังคิดถึงฉันอยู่หรือเปล่า"},
+            # Line 3 (20.0s - 23.5s)
+            {"start": 20.0, "end": 23.5, "text": "ถ้าเหงาก็โทรมาหาได้เสมอ"},
+            # Extra genuinely sung live verse NOT in LRCLIB (26.0s - 28.8s)
+            {"start": 26.0, "end": 27.3, "text": "คืนนี้ดาวเต็มฟ้า"},
+            {"start": 27.4, "end": 28.8, "text": "อยากกอดเธอไว้ให้นาน"},
+        ]
+
+        banter_spans: list[tuple[float, float]] = []
+        aligned, match_ratio = _align_lrclib_to_whisper_stream(
+            lrclib_lines,
+            whisper_words,
+            max_dur=40.0,
+            sing_mask=sing_mask,
+            sing_fps=fps,
+            banter_spans_out=banter_spans,
+        )
+
+        texts = [ln["text"] for ln in aligned]
+        self.assertGreaterEqual(match_ratio, 0.99)
+        self.assertEqual(len(texts), 4)
+        self.assertEqual(texts[0], "ฝนตกไหมทางนั้นหนาวไหม")
+        self.assertEqual(texts[1], "เธอยังคิดถึงฉันอยู่หรือเปล่า")
+        self.assertEqual(texts[2], "ถ้าเหงาก็โทรมาหาได้เสมอ")
+        self.assertIn("คืนนี้ดาวเต็มฟ้า", texts[3])
+        # Banter and ad-libs must NOT appear in karaoke lyrics
+        for t in texts:
+            self.assertNotIn("สวัสดี", t)
+            self.assertNotIn("THREE MAN DOWN", t)
+            self.assertNotIn("โว้ว", t)
+        # Strong MC banter span must be captured for vocal audio muting!
+        self.assertEqual(len(banter_spans), 1)
+        self.assertAlmostEqual(banter_spans[0][0], 1.0, places=1)
+        self.assertAlmostEqual(banter_spans[0][1], 4.8, places=1)
+
+    def test_mute_audio_spans_zeroes_banter_window_smoothly(self) -> None:
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+        from lyrics_engine import mute_audio_spans
+
+        sr = 16000
+        dur = 6.0
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        wave = 0.5 * np.sin(2.0 * np.pi * 440.0 * t)
+        stereo = np.stack([wave, wave], axis=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "vocals.wav"
+            sf.write(str(wav_path), stereo, sr, subtype="PCM_16")
+
+            muted_count = mute_audio_spans(wav_path, wav_path, [(1.5, 3.5)], fade_sec=0.06)
+            self.assertEqual(muted_count, 1)
+
+            out, out_sr = sf.read(str(wav_path), dtype="float32")
+            self.assertEqual(out_sr, sr)
+            self.assertEqual(out.shape, stereo.shape)
+
+            # Outside banter span (0.2s..1.2s and 4.0s..5.5s): audio preserved intact
+            pre_rms = float(np.sqrt(np.mean(out[int(0.2 * sr) : int(1.2 * sr)] ** 2)))
+            post_rms = float(np.sqrt(np.mean(out[int(4.0 * sr) : int(5.5 * sr)] ** 2)))
+            # Inside center of muted banter span (1.8s..3.2s): strictly silenced
+            mid_rms = float(np.sqrt(np.mean(out[int(1.8 * sr) : int(3.2 * sr)] ** 2)))
+
+            self.assertGreater(pre_rms, 0.30)
+            self.assertGreater(post_rms, 0.30)
+            self.assertLess(mid_rms, 1e-4)
+
+    def test_banter_spans_serialize_and_parse_for_rvc_only_muting(self) -> None:
+        import main as worker_main
+
+        raw_spans = [(12.3456, 18.9012), (1.0, 1.1), (2.5, 5.25)]
+        serialized = worker_main._serialize_banter_spans(raw_spans)
+        # Tiny <0.25s span dropped, sorted chronologically and rounded to 3 decimals
+        self.assertEqual(serialized, [[2.5, 5.25], [12.346, 18.901]])
+
+        parsed = worker_main._parse_banter_spans(
+            serialized + [["bad", "row"], [30.0, 30.1], "invalid"]
+        )
+        self.assertEqual(parsed, [(2.5, 5.25), (12.346, 18.901)])
+        self.assertEqual(worker_main._parse_banter_spans(None), [])
+
 
 if __name__ == "__main__":
     unittest.main()

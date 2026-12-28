@@ -26,7 +26,12 @@ import {
   patchSongDriveFiles,
   resetDevStateForTests,
 } from '../data/room-store';
-import { getVoiceCoverKey, getVoiceCoverLabel } from '../types';
+import {
+  MIXER_CHANNELS,
+  STEM_NAMES,
+  getVoiceCoverKey,
+  getVoiceCoverLabel,
+} from '../types';
 import { createPlaybackClockStore } from '../audio/playback-clock-store';
 import {
   createYoutubeDriftSyncState,
@@ -747,7 +752,14 @@ describe('MV playback sync & 2-3s intro loop prevention (Tablet & PC)', () => {
       isClockAdvancing: () => mockAdvancing,
       getCurrentTime: () => mockTime,
       getDurationSec: () => 240,
-      getMeterLevels: () => ({ vocals: 10, ai_vocals: 0, guitar: 10, drums: 10, others: 10 }),
+      getMeterLevels: () => ({
+        vocals: 10,
+        backing_vocals: 0,
+        ai_vocals: 0,
+        guitar: 10,
+        drums: 10,
+        others: 10,
+      }),
     } as unknown as StemMixerEngine;
 
     const store = createPlaybackClockStore();
@@ -917,5 +929,24 @@ describe('hasCompleteDriveStems (Drive-backed deduplication after local purge)',
     ).toBe(false);
     expect(hasCompleteDriveStems({ localCached: false })).toBe(false);
     expect(hasCompleteDriveStems(undefined)).toBe(false);
+  });
+
+  it('keeps STEM_NAMES at the 4 required stems while exposing optional backing_vocals in MIXER_CHANNELS', () => {
+    expect(STEM_NAMES).toEqual(['vocals', 'guitar', 'drums', 'others']);
+    expect(MIXER_CHANNELS).toContain('backing_vocals');
+    expect(MIXER_CHANNELS).toContain('ai_vocals');
+    const fiveStemDrive = {
+      leadSplitDone: true,
+      formats: {
+        flac: {
+          vocals: { fileId: 'fv', name: 'vocals.flac', bytes: 10, mimeType: 'audio/flac' },
+          backing_vocals: { fileId: 'fb', name: 'backing_vocals.flac', bytes: 8, mimeType: 'audio/flac' },
+          guitar: { fileId: 'fg', name: 'guitar.flac', bytes: 10, mimeType: 'audio/flac' },
+          drums: { fileId: 'fd', name: 'drums.flac', bytes: 10, mimeType: 'audio/flac' },
+          others: { fileId: 'fo', name: 'others.flac', bytes: 10, mimeType: 'audio/flac' },
+        },
+      },
+    };
+    expect(hasCompleteDriveStems(fiveStemDrive, 'flac')).toBe(true);
   });
 });

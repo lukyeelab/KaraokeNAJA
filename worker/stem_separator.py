@@ -8,6 +8,8 @@ and ready to scale up on a 12GB GPU via VRAM_PROFILE=12gb.
 from __future__ import annotations
 
 import gc
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -157,17 +159,118 @@ def _run_ffmpeg(args: list[str]) -> None:
         raise RuntimeError(f"FFmpeg failed: {res.stderr.strip()}")
 
 
-def separate_to_four_stems(
+def encode_stem_wav(src_wav: Path, dest_path: Path, audio_format: AudioFormat) -> Path:
+    """Encodes a WAV stem into the requested output format (`flac` / `opus` / `wav`)."""
+    spec = FORMAT_SPEC[audio_format]
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if audio_format == "wav":
+        if src_wav.resolve() != dest_path.resolve():
+            shutil.copy2(src_wav, dest_path)
+    else:
+        _run_ffmpeg(["-i", str(src_wav), *spec["ffmpeg_args"], str(dest_path)])
+    return dest_path
+
+
+def split_vocals_upfront(
+    vocals_wav: Path,
+    work_dir: Path,
+    config: WorkerConfig,
+) -> tuple[Path, Path | None, bool]:
+    """Splits Demucs `vocals.wav` into clean monophonic Lead Vocals + Backing Chorus once upfront.
+
+    Runs `vocal_splitter.py` (`6_HP-Karaoke-UVR.pth`) in an isolated CUDA subprocess when
+    `audio_separator` is installed. If backing energy is real (`backing_rms >= 0.0025` and
+    not fallback), returns `(lead_wav, backing_wav, True)` so lyrics alignment AND RVC voice
+    cloning use clean solo lead vocals with zero duplicate UVR work!
+    """
+    vocal_splitter_py = Path(__file__).resolve().parent / "vocal_splitter.py"
+    if not vocal_splitter_py.exists():
+        return vocals_wav, None, False
+    if importlib.util.find_spec("audio_separator") is None:
+        return vocals_wav, None, False
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    lead_wav = work_dir / "lead_vocals.wav"
+    backing_wav = work_dir / "backing_vocals.wav"
+    uvr_models_dir = config.voices_dir.parent / "uvr_models"
+
+    cmd = [
+        sys.executable,
+        str(vocal_splitter_py),
+        "--input",
+        str(vocals_wav),
+        "--lead-out",
+        str(lead_wav),
+        "--backing-out",
+        str(backing_wav),
+        "--models-dir",
+        str(uvr_models_dir),
+        "--model",
+        "6_HP-Karaoke-UVR.pth",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            env=_build_demucs_env(config, offline=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=300,
+        )
+    except Exception as exc:
+        print(
+            f"[WARN] Upfront UVR Lead/Backing split failed (using full vocals): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return vocals_wav, None, False
+
+    if config.unload_between_stages:
+        release_gpu_memory()
+
+    if res.returncode != 0 or not lead_wav.exists() or not backing_wav.exists():
+        print(
+            f"[WARN] Upfront UVR Lead/Backing split skipped (rc={res.returncode}): "
+            f"{(res.stderr or res.stdout or '')[-300:]}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return vocals_wav, None, False
+
+    split_info: dict = {}
+    for ln in (res.stdout or "").splitlines():
+        if ln.startswith("SPLIT_RESULT:"):
+            try:
+                split_info = json.loads(ln.split("SPLIT_RESULT:", 1)[1].strip())
+            except Exception:
+                split_info = {}
+            print(f"[stem-split] {ln}", flush=True)
+
+    fallback_used = bool(split_info.get("fallback_used", False))
+    backing_rms = float(split_info.get("backing_rms") or 0.0)
+    if fallback_used or backing_rms < 0.0025:
+        print(
+            f"[stem-split] Minimal backing chorus detected (rms={backing_rms:.5f}, fallback={fallback_used}) — keeping standard 4 stems",
+            flush=True,
+        )
+        return vocals_wav, None, False
+
+    return lead_wav, backing_wav, True
+
+
+def separate_stems_with_backing(
     input_audio: Path,
     output_dir: Path,
     config: WorkerConfig,
     audio_format: AudioFormat | None = None,
-) -> tuple[Dict[str, Path], Path]:
-    """Separates audio into Vocals, Guitar, Drums, and Others (Bass + Piano + Other).
+    split_backing_vocals: bool = True,
+) -> tuple[Dict[str, Path], Path, Path | None, bool]:
+    """Separates audio into Vocals (Lead), optional Backing Chorus, Guitar, Drums, and Others.
 
     Returns:
-        (encoded_stems_map, raw_vocals_wav_path)
-        `raw_vocals_wav_path` is kept for Whisper forced-alignment before temp cleanup.
+        `(encoded_stems_map, lead_vocals_wav, backing_vocals_wav_or_none, lead_split_done)`
     """
     fmt: AudioFormat = audio_format or config.default_audio_format
     spec = FORMAT_SPEC[fmt]
@@ -258,6 +361,14 @@ def separate_to_four_stems(
     piano_wav = track_dir / "piano.wav"
     other_wav = track_dir / "other.wav"
 
+    lead_wav = vocals_wav
+    backing_wav: Path | None = None
+    lead_split_done = False
+    if split_backing_vocals and vocals_wav.exists():
+        lead_wav, backing_wav, lead_split_done = split_vocals_upfront(
+            vocals_wav, output_dir / "vocal_split", config
+        )
+
     final_dir = output_dir / f"stems_{fmt}"
     final_dir.mkdir(parents=True, exist_ok=True)
     ext = spec["ext"]
@@ -265,27 +376,25 @@ def separate_to_four_stems(
 
     encoded: Dict[str, Path] = {}
 
-    # Direct single stems: vocals, guitar, drums
-    for stem_name, src_wav in (
-        ("vocals", vocals_wav),
+    # Direct single stems: vocals (lead), optional backing_vocals, guitar, drums
+    direct_stems: list[tuple[str, Path]] = [
+        ("vocals", lead_wav),
         ("guitar", guitar_wav),
         ("drums", drums_wav),
-    ):
+    ]
+    if lead_split_done and backing_wav is not None and backing_wav.exists():
+        direct_stems.insert(1, ("backing_vocals", backing_wav))
+
+    for stem_name, src_wav in direct_stems:
         dest = final_dir / f"{stem_name}.{ext}"
-        if fmt == "wav":
-            shutil.copy2(src_wav, dest)
-        else:
-            _run_ffmpeg(["-i", str(src_wav), *ff_args, str(dest)])
+        encode_stem_wav(src_wav, dest, fmt)
         encoded[stem_name] = dest
 
     # Merge bass + piano + other into JBL-style "others" with gentle headroom limiter
     other_inputs = [p for p in (bass_wav, piano_wav, other_wav) if p.exists()]
     others_dest = final_dir / f"others.{ext}"
     if len(other_inputs) == 1:
-        if fmt == "wav":
-            shutil.copy2(other_inputs[0], others_dest)
-        else:
-            _run_ffmpeg(["-i", str(other_inputs[0]), *ff_args, str(others_dest)])
+        encode_stem_wav(other_inputs[0], others_dest, fmt)
     else:
         ffmpeg_inputs: list[str] = []
         for path in other_inputs:
@@ -297,4 +406,21 @@ def separate_to_four_stems(
         _run_ffmpeg([*ffmpeg_inputs, "-filter_complex", filter_complex, *ff_args, str(others_dest)])
 
     encoded["others"] = others_dest
-    return encoded, vocals_wav
+    return encoded, lead_wav, backing_wav, lead_split_done
+
+
+def separate_to_four_stems(
+    input_audio: Path,
+    output_dir: Path,
+    config: WorkerConfig,
+    audio_format: AudioFormat | None = None,
+) -> tuple[Dict[str, Path], Path]:
+    """Backward-compatible wrapper separating audio into Vocals, Guitar, Drums, and Others."""
+    encoded, lead_wav, _backing_wav, _split_done = separate_stems_with_backing(
+        input_audio,
+        output_dir,
+        config,
+        audio_format=audio_format,
+        split_backing_vocals=False,
+    )
+    return encoded, lead_wav
