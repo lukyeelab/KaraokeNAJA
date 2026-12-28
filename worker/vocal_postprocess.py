@@ -145,6 +145,7 @@ def match_vocal_loudness_and_mix(
     backing_gain: float = 0.92,
     contour_strength: float = 0.60,
     target_sr: int = 44100,
+    target_gain_boost: float = 1.0,
 ) -> dict[str, float]:
     """Matches RVC cloned vocal loudness & phrase dynamics to the original singer and remixes backing vocals."""
     ref_data, sr = _read_audio_at_sr(ref_lead_wav, target_sr=target_sr)
@@ -164,23 +165,24 @@ def match_vocal_loudness_and_mix(
 
     rvc_stereo = _to_stereo(rvc_data).copy()
     global_gain = 1.0
+    boost = float(np.clip(target_gain_boost, 0.5, 2.0))
 
     if match_loudness and ref_act_before > 0.002 and rvc_act_before > 0.0005:
-        # Stage 1: Global active-vocal RMS lock
-        global_gain = float(np.clip(ref_act_before / max(rvc_act_before, 1e-6), 0.30, 3.50))
+        # Stage 1: Global active-vocal RMS lock (with optional perceptual presence boost)
+        global_gain = float(np.clip((ref_act_before * boost) / max(rvc_act_before, 1e-6), 0.30, 4.50))
         rvc_stereo *= global_gain
 
         # Stage 2: Smooth phrase-level dynamic contour tracking (soft verses vs loud choruses)
         if contour_strength > 0.0 and len(ref_rms) >= 4:
             rvc_rms_scaled = rvc_rms_before * global_gain
-            ref_smooth = _smooth_1d(ref_rms, 4)
+            ref_smooth = _smooth_1d(ref_rms * boost, 4)
             rvc_smooth = _smooth_1d(rvc_rms_scaled, 4)
 
             nz = ref_rms[ref_rms > 0.002]
             thr = max(0.008, float(np.percentile(nz, 20)) * 0.6) if len(nz) > 0 else 0.008
 
             frame_gains = np.ones(len(ref_rms), dtype=np.float32)
-            active_contour = (ref_smooth > thr) & (rvc_smooth > 0.004)
+            active_contour = (ref_smooth > thr * boost) & (rvc_smooth > 0.004)
             if np.any(active_contour):
                 raw_ratio = ref_smooth[active_contour] / np.maximum(rvc_smooth[active_contour], 1e-6)
                 shaped = np.power(raw_ratio, float(np.clip(contour_strength, 0.0, 1.0)))
@@ -197,7 +199,7 @@ def match_vocal_loudness_and_mix(
             rvc_rms_post = _frame_rms(_to_mono(rvc_stereo), hop)
             ref_act2, rvc_act2, _ = _active_vocal_rms(ref_rms, rvc_rms_post)
             if ref_act2 > 0.002 and rvc_act2 > 0.0005:
-                trim_gain = float(np.clip(ref_act2 / rvc_act2, 0.70, 1.45))
+                trim_gain = float(np.clip((ref_act2 * boost) / rvc_act2, 0.65, 1.60))
                 rvc_stereo *= trim_gain
 
     combined = rvc_stereo
@@ -208,7 +210,7 @@ def match_vocal_loudness_and_mix(
         back_stereo = _to_stereo(_fit_length(back_data, target_len))
         combined = combined + back_stereo * float(backing_gain)
 
-    # Stage 4: Final gentle RMS lock against full original Demucs vocals (ensures 1:1 toggle level!)
+    # Stage 4: Final gentle RMS lock against full original Demucs vocals (preserving target_gain_boost)
     if match_loudness and full_orig_wav is not None and full_orig_wav.exists():
         orig_data, _ = _read_audio_at_sr(full_orig_wav, target_sr=target_sr)
         orig_mono = _to_mono(_fit_length(orig_data, target_len))
@@ -216,10 +218,10 @@ def match_vocal_loudness_and_mix(
         comb_rms = _frame_rms(_to_mono(combined), hop)
         orig_act, comb_act, _ = _active_vocal_rms(orig_rms, comb_rms)
         if orig_act > 0.002 and comb_act > 0.0005:
-            final_gain = float(np.clip(orig_act / comb_act, 0.72, 1.38))
+            final_gain = float(np.clip((orig_act * boost) / comb_act, 0.72, 1.80))
             combined = combined * final_gain
 
-    combined = _soft_limit_stereo(combined, knee=0.90, ceiling=0.97)
+    combined = _soft_limit_stereo(combined, knee=0.88, ceiling=0.97)
 
     # Measure final accuracy relative to reference (full_orig if available, else ref_lead)
     check_ref_rms = ref_rms
@@ -238,6 +240,7 @@ def match_vocal_loudness_and_mix(
         "before_delta_db": round(before_delta_db, 2),
         "after_delta_db": round(after_delta_db, 2),
         "global_gain": round(global_gain, 3),
+        "target_gain_boost": round(boost, 3),
         "peak": round(peak, 4),
         "active_frames": int(np.sum(active_mask)),
     }

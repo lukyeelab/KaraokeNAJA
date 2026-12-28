@@ -620,7 +620,8 @@ export class StemMixerEngine {
   }
 
   setStemLevel(channel: MixerChannelName, value: number): void {
-    this.levels[channel] = Math.max(0, Math.min(100, Math.round(value)));
+    const maxVal = channel === 'ai_vocals' ? 150 : 100;
+    this.levels[channel] = Math.max(0, Math.min(maxVal, Math.round(value)));
     this.applyGains();
   }
 

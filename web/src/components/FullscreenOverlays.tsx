@@ -403,10 +403,11 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
             const isMuted = muted[ch.key] ?? false;
             const isSolo = solo[ch.key] ?? false;
 
+            const maxSlider = isAi ? 150 : 100;
             const sliderStyle = {
               '--control-value': String(val),
               '--attr-min': '0',
-              '--attr-max': '100',
+              '--attr-max': String(maxSlider),
               '--slider-fill-color': ch.color,
             } as CSSProperties;
 
@@ -464,7 +465,7 @@ export const FullscreenMixerDrawer = memo(function FullscreenMixerDrawer({
                 <input
                   type="range"
                   min={0}
-                  max={100}
+                  max={maxSlider}
                   step={1}
                   disabled={channelDisabled}
                   value={val}

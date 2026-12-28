@@ -1262,11 +1262,11 @@ def convert_song_vocals_sync(
             raise RuntimeError(f"RVC infer failed ({rc}): {err_detail}")
 
         _report("กำลังปรับบาลานซ์ความดัง & รวมเสียงคอรัส...")
-        # Apply gentle HPF + optional subtle studio reverb ONLY to the converted lead vocal
+        # Apply gentle HPF + studio vocal presence EQ (3.2kHz) + optional subtle studio reverb ONLY to converted lead
         lead_af = (
-            "highpass=f=75,aecho=0.8:0.88:32:0.14"
+            "highpass=f=75,equalizer=f=3200:t=q:w=1.2:g=1.8,aecho=0.88:0.90:32:0.12"
             if add_studio_reverb
-            else "highpass=f=70"
+            else "highpass=f=70,equalizer=f=3200:t=q:w=1.2:g=1.8"
         )
         res_fx = subprocess.run(
             [
@@ -1294,7 +1294,7 @@ def convert_song_vocals_sync(
         if res_fx.returncode != 0 or not rvc_processed_wav.exists():
             raise RuntimeError(f"FFmpeg lead FX failed: {res_fx.stderr.strip()[:300]}")
 
-        # Match loudness & phrase dynamics to original singer (keep AI VOCALS 100% pure lead when backing is its own 5th track)
+        # Match loudness & phrase dynamics (+28% / ~+2.1 dB perceptual boost so cloned vocals cut through FLAC band cleanly)
         loud_metrics = match_vocal_loudness_and_mix(
             ref_lead_wav=in_wav,
             rvc_lead_wav=rvc_processed_wav,
@@ -1303,6 +1303,7 @@ def convert_song_vocals_sync(
             full_orig_wav=orig_full_wav,
             match_loudness=match_loudness,
             backing_gain=backing_vocals_gain,
+            target_gain_boost=1.28,
         )
         print(f"[RVC] LOUDNESS_MATCH: {loud_metrics}", flush=True)
 

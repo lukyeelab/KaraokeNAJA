@@ -1634,6 +1634,42 @@ class TestConcertLyricsAndVersions(unittest.TestCase):
             self.assertTrue(emit_backing.exists())
             self.assertTrue(out_path.exists())
 
+    def test_vocal_loudness_matcher_applies_28pct_boost_without_clipping(self) -> None:
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+        from vocal_postprocess import match_vocal_loudness_and_mix
+
+        sr = 44100
+        dur = 2.0
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        ref_wave = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+        rvc_wave = 0.15 * np.sin(2.0 * np.pi * 440.0 * t)
+        ref_stereo = np.stack([ref_wave, ref_wave], axis=1)
+        rvc_stereo = np.stack([rvc_wave, rvc_wave], axis=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref_wav = root / "ref.wav"
+            rvc_wav = root / "rvc.wav"
+            out_wav = root / "out.wav"
+            sf.write(str(ref_wav), ref_stereo, sr, subtype="PCM_16")
+            sf.write(str(rvc_wav), rvc_stereo, sr, subtype="PCM_16")
+
+            metrics = match_vocal_loudness_and_mix(
+                ref_lead_wav=ref_wav,
+                rvc_lead_wav=rvc_wav,
+                out_wav=out_wav,
+                full_orig_wav=ref_wav,
+                match_loudness=True,
+                target_gain_boost=1.28,
+            )
+            # 1.28x linear gain = +2.14 dB relative to original reference, zero clipping
+            self.assertGreaterEqual(metrics["after_delta_db"], 1.8)
+            self.assertLessEqual(metrics["after_delta_db"], 2.5)
+            self.assertLessEqual(metrics["peak"], 0.97)
+            self.assertAlmostEqual(metrics["target_gain_boost"], 1.28, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

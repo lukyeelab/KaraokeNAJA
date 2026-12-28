@@ -667,26 +667,30 @@ export const BandBoxMixer = memo(function BandBoxMixer({
                   id="stem-slider-ai_vocals"
                   type="range"
                   min={0}
-                  max={100}
+                  max={150}
                   step={1}
                   value={levels.ai_vocals}
                   disabled={aiTrackDisabled}
                   aria-valuetext={`${levels.ai_vocals}%`}
                   onChange={(e) => onLevelChange('ai_vocals', Number(e.target.value))}
                   className="studio-slider"
-                  style={sliderStyle(levels.ai_vocals, 0, 100, '#e879f9')}
+                  style={sliderStyle(levels.ai_vocals, 0, 150, '#e879f9')}
                 />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 lg:col-span-6">
                 <div className="flex items-center gap-1">
-                  {[0, 50, 100].map((v) => (
+                  {[0, 50, 100, 125, 150].map((v) => (
                     <button
                       key={v}
                       type="button"
                       disabled={aiTrackDisabled}
                       onClick={() => onLevelChange('ai_vocals', v)}
-                      className="rounded bg-white/8 px-2 py-1 font-mono-tech text-xs text-slate-200 hover:bg-white/15 disabled:opacity-40"
+                      className={`rounded px-2 py-1 font-mono-tech text-xs disabled:opacity-40 ${
+                        v > 100
+                          ? 'bg-fuchsia-500/20 font-semibold text-fuchsia-200 hover:bg-fuchsia-500/35'
+                          : 'bg-white/8 text-slate-200 hover:bg-white/15'
+                      }`}
                     >
                       {v}%
                     </button>
